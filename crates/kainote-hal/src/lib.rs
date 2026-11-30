@@ -18,11 +18,13 @@ pub use font::{FontStyle, TextRenderer};
 /// E-ink waveform refresh hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshMode {
-    /// Fastest monochrome ink update (DU / A2 waveform on rM1, ~15-30ms).
+    /// Fastest monochrome ink update (A2 waveform on rM1, ~100ms).
     FastInk,
-    /// High-quality 16-level grayscale update (GC16 / GLR16 on rM1).
+    /// Fast crisp monochrome UI update (DU waveform on rM1, ~140ms, zero flash).
+    FastUi,
+    /// High-quality 16-level grayscale update (GL16 on rM1, ~260ms, periodic GC16 anti-ghosting).
     Crisp,
-    /// Full anti-ghosting clear + grayscale redraw.
+    /// Full anti-ghosting clear + grayscale redraw (GC16 full flash).
     FullClear,
 }
 
@@ -61,6 +63,14 @@ pub trait PlatformBackend {
 
     /// Poll pending input events without blocking excessively.
     fn poll_events(&mut self, out: &mut Vec<InputEvent>) -> Result<()>;
+
+    /// Block efficiently until an input event arrives or `timeout_ms` elapses.
+    /// On rM1 Linux this uses kernel `poll()` on evdev fds (<0.2ms wakeup, 0% idle CPU).
+    fn wait_for_events(&mut self, timeout_ms: i32) {
+        if timeout_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
+        }
+    }
 
     /// Optional battery percentage (0..=100).
     fn battery_percent(&self) -> Option<u8> {

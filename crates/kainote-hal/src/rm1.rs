@@ -26,6 +26,7 @@ const MXCFB_SEND_UPDATE_V1: libc::Ioctl = 0x4040_462e_u32 as libc::Ioctl;
 const WAVEFORM_MODE_INIT: u32 = 0x0;
 const WAVEFORM_MODE_DU: u32 = 0x1;
 const WAVEFORM_MODE_GC16: u32 = 0x2;
+const WAVEFORM_MODE_GL16: u32 = 0x3;
 const WAVEFORM_MODE_A2: u32 = 0x4;
 
 const UPDATE_MODE_PARTIAL: u32 = 0x0;
@@ -235,6 +236,15 @@ pub struct Rm1Backend {
     bpp: u32,
     marker: u32,
     use_v1_ioctl: bool,
+    /// Cached grayscale shadow of what is currently in `/dev/fb0` (enables fast row-diff skipping).
+    shadow_gray: Vec<u8>,
+    shadow_valid: bool,
+    /// L1-cached RGB565 row staging buffer for burst `memcpy` writes to uncached `/dev/fb0`.
+    row_buf: Vec<u16>,
+    /// Counts `GL16` full-ish refreshes since the last `GC16` clean-up to keep ghosting at zero.
+    gl16_since_gc16: u8,
+    /// Reusable evdev buffer to avoid per-tick heap allocations in `poll_events()`.
+    ev_buf: Vec<KernelInputEvent>,
     wacom: Option<WacomState>,
     touch: Option<TouchState>,
     buttons: Option<File>,
@@ -304,6 +314,11 @@ impl Rm1Backend {
             bpp: var.bits_per_pixel,
             marker: 1,
             use_v1_ioctl: false,
+            shadow_gray: vec![255u8; (DISPLAY_WIDTH * DISPLAY_HEIGHT) as usize],
+            shadow_valid: false,
+            row_buf: vec![0u16; DISPLAY_WIDTH as usize],
+            gl16_since_gc16: 0,
+            ev_buf: Vec::with_capacity(64),
             wacom,
             touch,
             buttons,
@@ -324,10 +339,32 @@ impl Rm1Backend {
         };
 
         let (waveform, update_mode, flags) = match mode {
-            // A2 + FORCE_MONOCHROME is the fastest e-ink waveform (~110ms) for silky pen strokes!
-            RefreshMode::FastInk => (WAVEFORM_MODE_A2, UPDATE_MODE_PARTIAL, EPDC_FLAG_FORCE_MONOCHROME),
-            RefreshMode::Crisp => (WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL, 0),
-            RefreshMode::FullClear => (WAVEFORM_MODE_GC16, UPDATE_MODE_FULL, 0),
+            // A2 + FORCE_MONOCHROME is the fastest e-ink waveform (~100ms) for silky pen strokes.
+            RefreshMode::FastInk => (
+                WAVEFORM_MODE_A2,
+                UPDATE_MODE_PARTIAL,
+                EPDC_FLAG_FORCE_MONOCHROME,
+            ),
+            // DU (~140ms) gives razor-sharp monochrome UI transitions with zero flash.
+            RefreshMode::FastUi => (WAVEFORM_MODE_DU, UPDATE_MODE_PARTIAL, 0),
+            // GL16 (~260ms) renders crisp 16-level grayscale text without heavy flash;
+            // periodically promote a large update to GC16 every 8 turns to prevent ghosting.
+            RefreshMode::Crisp => {
+                let large = rect.width * rect.height > (DISPLAY_WIDTH * DISPLAY_HEIGHT) / 3;
+                if large && self.gl16_since_gc16 >= 7 {
+                    self.gl16_since_gc16 = 0;
+                    (WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL, 0)
+                } else {
+                    if large {
+                        self.gl16_since_gc16 = self.gl16_since_gc16.saturating_add(1);
+                    }
+                    (WAVEFORM_MODE_GL16, UPDATE_MODE_PARTIAL, 0)
+                }
+            }
+            RefreshMode::FullClear => {
+                self.gl16_since_gc16 = 0;
+                (WAVEFORM_MODE_GC16, UPDATE_MODE_FULL, 0)
+            }
         };
         self.marker = self.marker.wrapping_add(1).max(1);
 
@@ -383,33 +420,54 @@ impl PlatformBackend for Rm1Backend {
         }
 
         let cw = canvas.width as usize;
+        let force_all = mode == RefreshMode::FullClear || !self.shadow_valid;
+        let can_diff = !force_all && self.shadow_gray.len() == canvas.pixels.len();
+
+        let mut changed_min_y = u32::MAX;
+        let mut changed_max_y = 0u32;
 
         if self.bpp == 16 {
-            let fb_u16 = unsafe {
-                std::slice::from_raw_parts_mut(self.fb_ptr as *mut u16, self.fb_len / 2)
-            };
+            let fb_u16_len = self.fb_len / 2;
             let stride_u16 = self.line_length / 2;
             let x0 = r.x as usize;
             let x1 = r.right() as usize;
             let span = x1 - x0;
+            if self.row_buf.len() < span {
+                self.row_buf.resize(span, 0);
+            }
+
             for y in r.y as usize..r.bottom() as usize {
-                let src_row = &canvas.pixels[y * cw + x0..y * cw + x1];
+                let row_off = y * cw;
+                let src_row = &canvas.pixels[row_off + x0..row_off + x1];
+                let shadow_row = &mut self.shadow_gray[row_off + x0..row_off + x1];
+
+                if can_diff && src_row == shadow_row {
+                    continue;
+                }
+                shadow_row.copy_from_slice(src_row);
+                changed_min_y = changed_min_y.min(y as u32);
+                changed_max_y = changed_max_y.max(y as u32);
+
                 let dst_start = y * stride_u16 + x0;
-                if dst_start + span <= fb_u16.len() {
-                    let dst_row = &mut fb_u16[dst_start..dst_start + span];
-                    // Fast path: 4-pixel unrolled LUT blit minimizes ARMv7 loop overhead.
+                if dst_start + span <= fb_u16_len {
+                    // Convert into L1-cached staging row (4px unrolled LUT), then burst-copy to uncached /dev/fb0!
+                    let staged = &mut self.row_buf[..span];
                     let mut i = 0;
                     let end4 = span & !3;
                     while i < end4 {
-                        dst_row[i] = RGB565_LUT[src_row[i] as usize];
-                        dst_row[i + 1] = RGB565_LUT[src_row[i + 1] as usize];
-                        dst_row[i + 2] = RGB565_LUT[src_row[i + 2] as usize];
-                        dst_row[i + 3] = RGB565_LUT[src_row[i + 3] as usize];
+                        staged[i] = RGB565_LUT[src_row[i] as usize];
+                        staged[i + 1] = RGB565_LUT[src_row[i + 1] as usize];
+                        staged[i + 2] = RGB565_LUT[src_row[i + 2] as usize];
+                        staged[i + 3] = RGB565_LUT[src_row[i + 3] as usize];
                         i += 4;
                     }
                     while i < span {
-                        dst_row[i] = RGB565_LUT[src_row[i] as usize];
+                        staged[i] = RGB565_LUT[src_row[i] as usize];
                         i += 1;
+                    }
+                    unsafe {
+                        let dst_ptr = (self.fb_ptr as *mut u16).add(dst_start);
+                        std::ptr::copy_nonoverlapping(staged.as_ptr(), dst_ptr, span);
                     }
                 }
             }
@@ -417,24 +475,74 @@ impl PlatformBackend for Rm1Backend {
             let fb_slice = unsafe { std::slice::from_raw_parts_mut(self.fb_ptr, self.fb_len) };
             for y in r.y..r.bottom() {
                 let src_start = y as usize * cw + r.x as usize;
-                let dst_start = y as usize * self.line_length + r.x as usize;
                 let len = r.w as usize;
+                let src_row = &canvas.pixels[src_start..src_start + len];
+                let shadow_row = &mut self.shadow_gray[src_start..src_start + len];
+                if can_diff && src_row == shadow_row {
+                    continue;
+                }
+                shadow_row.copy_from_slice(src_row);
+                changed_min_y = changed_min_y.min(y);
+                changed_max_y = changed_max_y.max(y);
+
+                let dst_start = y as usize * self.line_length + r.x as usize;
                 if dst_start + len <= fb_slice.len() {
-                    fb_slice[dst_start..dst_start + len]
-                        .copy_from_slice(&canvas.pixels[src_start..src_start + len]);
+                    fb_slice[dst_start..dst_start + len].copy_from_slice(src_row);
                 }
             }
         }
 
-        self.send_epdc_update(r, mode)
+        if force_all && r == canvas.full_rect() {
+            self.shadow_valid = true;
+        }
+
+        if !force_all && changed_min_y > changed_max_y {
+            // Nothing actually changed on screen; skip EPDC ioctl completely!
+            return Ok(());
+        }
+
+        let epdc_rect = if force_all {
+            r
+        } else {
+            Rect::new(r.x, changed_min_y, r.w, changed_max_y - changed_min_y + 1)
+        };
+        self.send_epdc_update(epdc_rect, mode)
+    }
+
+    fn wait_for_events(&mut self, timeout_ms: i32) {
+        let mut fds = [libc::pollfd {
+            fd: -1,
+            events: libc::POLLIN,
+            revents: 0,
+        }; 3];
+        let mut count = 0usize;
+        if let Some(w) = &self.wacom {
+            fds[count].fd = w.file.as_raw_fd();
+            count += 1;
+        }
+        if let Some(t) = &self.touch {
+            fds[count].fd = t.file.as_raw_fd();
+            count += 1;
+        }
+        if let Some(b) = &self.buttons {
+            fds[count].fd = b.as_raw_fd();
+            count += 1;
+        }
+        if count > 0 {
+            unsafe {
+                libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, timeout_ms);
+            }
+        } else if timeout_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
+        }
     }
 
     fn poll_events(&mut self, out: &mut Vec<InputEvent>) -> Result<()> {
-        // 1. Wacom EMR stylus
+        // 1. Wacom EMR stylus (reuses self.ev_buf -> zero heap allocations!)
         if let Some(w) = &mut self.wacom {
-            let mut events = Vec::new();
-            read_input_events(&mut w.file, &mut events);
-            for ev in events {
+            self.ev_buf.clear();
+            read_input_events(&mut w.file, &mut self.ev_buf);
+            for &ev in &self.ev_buf {
                 match (ev.type_, ev.code) {
                     (EV_ABS, ABS_X) => w.raw_x = ev.value,
                     (EV_ABS, ABS_Y) => w.raw_y = ev.value,
@@ -476,9 +584,9 @@ impl PlatformBackend for Rm1Backend {
 
         // 2. Capacitive touchscreen (cyttsp5_mt)
         if let Some(t) = &mut self.touch {
-            let mut events = Vec::new();
-            read_input_events(&mut t.file, &mut events);
-            for ev in events {
+            self.ev_buf.clear();
+            read_input_events(&mut t.file, &mut self.ev_buf);
+            for &ev in &self.ev_buf {
                 match (ev.type_, ev.code) {
                     (EV_ABS, ABS_MT_POSITION_X) => t.cur_x = ev.value,
                     (EV_ABS, ABS_MT_POSITION_Y) => t.cur_y = ev.value,
@@ -494,10 +602,6 @@ impl PlatformBackend for Rm1Backend {
                             let y = (((t.max_y - t.cur_y as f32) / t.max_y) * DISPLAY_HEIGHT as f32)
                                 .clamp(0.0, (DISPLAY_HEIGHT - 1) as f32)
                                 as u32;
-                            eprintln!(
-                                "[rm1] touch tap raw=({},{}) -> display=({},{})",
-                                t.cur_x, t.cur_y, x, y
-                            );
                             out.push(InputEvent::TouchTap { x, y });
                         }
                     }
@@ -508,11 +612,10 @@ impl PlatformBackend for Rm1Backend {
 
         // 3. Physical GPIO buttons (Left, Home, Right, Power)
         if let Some(b) = &mut self.buttons {
-            let mut events = Vec::new();
-            read_input_events(b, &mut events);
-            for ev in events {
+            self.ev_buf.clear();
+            read_input_events(b, &mut self.ev_buf);
+            for &ev in &self.ev_buf {
                 if ev.type_ == EV_KEY && ev.value == 1 {
-                    eprintln!("[rm1] gpio key code={}", ev.code);
                     match ev.code {
                         KEY_LEFT => out.push(InputEvent::ButtonPress(PhysicalButton::Left)),
                         KEY_HOME => out.push(InputEvent::ButtonPress(PhysicalButton::Home)),
