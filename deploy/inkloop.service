@@ -1,0 +1,16 @@
+[Unit]
+Description=Inkloop Agentic Review Surface for reMarkable 1
+After=home.mount dbus.socket
+Conflicts=xochitl.service
+
+[Service]
+Type=simple
+User=root
+# Default host IP over USB Ethernet is 10.11.99.2; change to your Mac's LAN IP for Wi-Fi.
+Environment="INKLOOP_SERVER=http://10.11.99.2:8787"
+ExecStart=/home/root/inkloop-device --rm1
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
