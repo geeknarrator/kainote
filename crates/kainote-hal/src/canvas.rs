@@ -73,6 +73,13 @@ impl Canvas {
         }
     }
 
+    /// Exact division-free `v / 255` for `v in 0..=65025` (Cortex-A9 has no hardware integer divide).
+    #[inline(always)]
+    fn div255(v: u32) -> u8 {
+        let t = v + 128;
+        ((t + (t >> 8)) >> 8) as u8
+    }
+
     /// Alpha-blends a grayscale ink pixel (`alpha` 0..=255) over the existing pixel.
     #[inline]
     pub fn blend_pixel_raw(&mut self, x: u32, y: u32, color: u8, alpha: u8) {
@@ -86,7 +93,7 @@ impl Canvas {
             let dst = self.pixels[idx] as u32;
             let src = color as u32;
             let a = alpha as u32;
-            self.pixels[idx] = ((src * a + dst * (255 - a) + 127) / 255) as u8;
+            self.pixels[idx] = Self::div255(src * a + dst * (255 - a));
         }
     }
 
@@ -99,7 +106,7 @@ impl Canvas {
         let idx = (y * self.width + x) as usize;
         let cur = self.pixels[idx];
         // Multiply-like blend: dark text stays dark, white paper becomes soft gray `shade`.
-        let out = ((cur as u32 * shade as u32) / 255) as u8;
+        let out = Self::div255(cur as u32 * shade as u32);
         if out < cur {
             self.pixels[idx] = out;
         }
@@ -351,6 +358,7 @@ impl Canvas {
     }
 
     /// Draws a translucent e-ink highlighter segment that leaves dark text readable underneath.
+    /// Uses an allocation-free analytical capsule test (visits each pixel in `dirty` at most once).
     pub fn draw_highlighter_segment(
         &mut self,
         x0: f32,
@@ -364,9 +372,7 @@ impl Canvas {
         let radius = (diameter * 0.5).max(4.0);
         let dx = x1 - x0;
         let dy = y1 - y0;
-        let dist = (dx * dx + dy * dy).sqrt();
-        let steps = (dist / 2.0).ceil().max(1.0) as usize;
-        let r_ceil = radius.ceil() as i32;
+        let len2 = dx * dx + dy * dy;
         let r2 = radius * radius;
 
         let min_x = (x0.min(x1) - radius - 1.0).max(0.0) as u32;
@@ -385,41 +391,29 @@ impl Canvas {
             return dirty;
         }
 
-        // Prevent double-darkening within a single segment by marking pixels once per segment.
-        let rw = dirty.w as usize;
-        let rh = dirty.h as usize;
-        let mut mask = vec![false; rw * rh];
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let cx = x0 + dx * t;
-            let cy = y0 + dy * t;
-            let ix = cx.round() as i32;
-            let iy = cy.round() as i32;
-            for oy in -r_ceil..=r_ceil {
-                let py = iy + oy;
-                if py < dirty.y as i32 || py >= dirty.bottom() as i32 {
-                    continue;
-                }
-                let fy = py as f32 - cy;
-                for ox in -r_ceil..=r_ceil {
-                    let px = ix + ox;
-                    if px < dirty.x as i32 || px >= dirty.right() as i32 {
-                        continue;
+        let inv_len2 = if len2 > 1e-4 { 1.0 / len2 } else { 0.0 };
+        let w = self.width as usize;
+        let shade_u32 = shade as u32;
+        for py in dirty.y..dirty.bottom() {
+            let fy = py as f32 - y0;
+            let row_off = py as usize * w;
+            for px in dirty.x..dirty.right() {
+                let fx = px as f32 - x0;
+                let d2 = if inv_len2 > 0.0 {
+                    let t = ((fx * dx + fy * dy) * inv_len2).clamp(0.0, 1.0);
+                    let ex = fx - dx * t;
+                    let ey = fy - dy * t;
+                    ex * ex + ey * ey
+                } else {
+                    fx * fx + fy * fy
+                };
+                if d2 <= r2 {
+                    let idx = row_off + px as usize;
+                    let cur = self.pixels[idx];
+                    let out = Self::div255(cur as u32 * shade_u32);
+                    if out < cur {
+                        self.pixels[idx] = out;
                     }
-                    let fx = px as f32 - cx;
-                    if fx * fx + fy * fy <= r2 {
-                        let lx = (px as u32 - dirty.x) as usize;
-                        let ly = (py as u32 - dirty.y) as usize;
-                        mask[ly * rw + lx] = true;
-                    }
-                }
-            }
-        }
-        for ly in 0..rh {
-            let py = dirty.y + ly as u32;
-            for lx in 0..rw {
-                if mask[ly * rw + lx] {
-                    self.highlight_pixel_raw(dirty.x + lx as u32, py, shade);
                 }
             }
         }
@@ -430,6 +424,12 @@ impl Canvas {
     /// Blits a grayscale buffer onto this canvas at `(dst_x, dst_y)`.
     pub fn blit_gray(&mut self, dst_x: u32, dst_y: u32, src_w: u32, src_h: u32, src: &[u8]) {
         if src.len() < (src_w * src_h) as usize {
+            return;
+        }
+        if dst_x == 0 && dst_y == 0 && src_w == self.width && src_h == self.height {
+            let len = self.pixels.len();
+            self.pixels.copy_from_slice(&src[..len]);
+            self.mark_dirty(self.full_rect());
             return;
         }
         let copy_w = src_w.min(self.width.saturating_sub(dst_x));

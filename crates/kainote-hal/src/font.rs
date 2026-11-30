@@ -27,6 +27,7 @@ pub struct TextRenderer {
     serif: Option<Rc<Font>>,
     mono: Option<Rc<Font>>,
     glyph_cache: RefCell<HashMap<GlyphKey, (Metrics, Vec<u8>)>>,
+    advance_cache: RefCell<HashMap<GlyphKey, f32>>,
 }
 
 impl Default for TextRenderer {
@@ -106,6 +107,7 @@ impl TextRenderer {
             serif,
             mono,
             glyph_cache: RefCell::new(HashMap::with_capacity(512)),
+            advance_cache: RefCell::new(HashMap::with_capacity(512)),
         }
     }
 
@@ -124,15 +126,26 @@ impl TextRenderer {
 
     pub fn measure_width(&self, text: &str, size_px: f32, style: FontStyle) -> f32 {
         if let Some(font) = self.font_for(style) {
+            let size_key = (size_px * 2.0).round() as u16;
+            let mut adv_cache = self.advance_cache.borrow_mut();
+            if adv_cache.len() > 4096 {
+                adv_cache.clear();
+            }
+            let check_kern = style != FontStyle::Mono;
             let mut width = 0.0f32;
             let mut prev = None;
             for ch in text.chars() {
-                if let Some(p) = prev {
-                    if let Some(kern) = font.horizontal_kern(p, ch, size_px) {
-                        width += kern;
+                if check_kern {
+                    if let Some(p) = prev {
+                        if let Some(kern) = font.horizontal_kern(p, ch, size_px) {
+                            width += kern;
+                        }
                     }
                 }
-                width += font.metrics(ch, size_px).advance_width;
+                let adv = *adv_cache
+                    .entry((style, size_key, ch))
+                    .or_insert_with(|| font.metrics(ch, size_px).advance_width);
+                width += adv;
                 prev = Some(ch);
             }
             width
@@ -175,10 +188,13 @@ impl TextRenderer {
                 cache.clear();
             }
 
+            let check_kern = style != FontStyle::Mono;
             for ch in text.chars() {
-                if let Some(p) = prev {
-                    if let Some(kern) = font.horizontal_kern(p, ch, size_px) {
-                        pen_x += kern;
+                if check_kern {
+                    if let Some(p) = prev {
+                        if let Some(kern) = font.horizontal_kern(p, ch, size_px) {
+                            pen_x += kern;
+                        }
                     }
                 }
                 let key = (style, size_key, ch);
