@@ -1,3 +1,7 @@
 [target.armv7-unknown-linux-musleabihf]
 linker = "rust-lld"
-rustflags = ["-C", "linker-flavor=ld.lld", "-C", "target-feature=+crt-static"]
+rustflags = [
+    "-C", "linker-flavor=ld.lld",
+    "-C", "target-cpu=cortex-a9",
+    "-C", "target-feature=+crt-static",
+]
