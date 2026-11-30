@@ -19,15 +19,18 @@ use crate::{Canvas, InputEvent, PhysicalButton, PlatformBackend, RefreshMode};
 const FBIOGET_VSCREENINFO: libc::Ioctl = 0x4600 as libc::Ioctl;
 const FBIOGET_FSCREENINFO: libc::Ioctl = 0x4602 as libc::Ioctl;
 
-// NXP i.MX6 EPDC MXCFB_SEND_UPDATE ioctl (72-byte v2 struct & 64-byte v1 fallback)
+// NXP i.MX6 EPDC MXCFB_SEND_UPDATE & MXCFB_WAIT_FOR_UPDATE_COMPLETE ioctls
 const MXCFB_SEND_UPDATE_V2: libc::Ioctl = 0x4048_462e_u32 as libc::Ioctl;
 const MXCFB_SEND_UPDATE_V1: libc::Ioctl = 0x4040_462e_u32 as libc::Ioctl;
+const MXCFB_WAIT_COMPLETE_V2: libc::Ioctl = 0xc008_462f_u32 as libc::Ioctl;
+const MXCFB_WAIT_COMPLETE_V1: libc::Ioctl = 0x4004_462f_u32 as libc::Ioctl;
 
 const WAVEFORM_MODE_INIT: u32 = 0x0;
 const WAVEFORM_MODE_DU: u32 = 0x1;
 const WAVEFORM_MODE_GC16: u32 = 0x2;
-const WAVEFORM_MODE_GL16: u32 = 0x3;
-const WAVEFORM_MODE_A2: u32 = 0x4;
+const WAVEFORM_MODE_GC16_FAST: u32 = 0x3;
+/// E-Ink REAGL (`GLR16` = 4 in `epdc_ES103CS1.fw`): ghost-compensating 16-gray with ZERO black flash!
+const WAVEFORM_MODE_GLR16: u32 = 0x4;
 
 const UPDATE_MODE_PARTIAL: u32 = 0x0;
 const UPDATE_MODE_FULL: u32 = 0x1;
@@ -104,6 +107,13 @@ struct MxcfbUpdateDataV2 {
     dither_mode: i32,
     quant_bit: i32,
     alt_buffer_data: MxcfbAltBufferData,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MxcfbUpdateMarkerData {
+    update_marker: u32,
+    collision_test: u32,
 }
 
 #[repr(C)]
@@ -224,8 +234,11 @@ struct WacomState {
 #[derive(Clone, Copy, Default)]
 struct TouchSlot {
     active: bool,
+    initialized: bool,
     raw_x: i32,
     raw_y: i32,
+    smooth_x: f32,
+    smooth_y: f32,
 }
 
 struct TouchState {
@@ -246,13 +259,22 @@ struct TouchState {
 
 impl TouchState {
     #[inline]
-    fn map_slot(&self, s: &TouchSlot) -> (f32, f32) {
-        // rM1 cyttsp5_mt portrait mapping (inverted on both axes).
-        let x = (((self.max_x - s.raw_x as f32) / self.max_x) * DISPLAY_WIDTH as f32)
+    fn update_slot_smooth(max_x: f32, max_y: f32, s: &mut TouchSlot) -> (f32, f32) {
+        // rM1 cyttsp5_mt portrait mapping (inverted on both axes) + EMA low-pass filter
+        // to eliminate raw 767x1023 capacitive sensor quantization jitter.
+        let rx = (((max_x - s.raw_x as f32) / max_x) * DISPLAY_WIDTH as f32)
             .clamp(0.0, (DISPLAY_WIDTH - 1) as f32);
-        let y = (((self.max_y - s.raw_y as f32) / self.max_y) * DISPLAY_HEIGHT as f32)
+        let ry = (((max_y - s.raw_y as f32) / max_y) * DISPLAY_HEIGHT as f32)
             .clamp(0.0, (DISPLAY_HEIGHT - 1) as f32);
-        (x, y)
+        if !s.initialized {
+            s.smooth_x = rx;
+            s.smooth_y = ry;
+            s.initialized = true;
+        } else {
+            s.smooth_x = 0.62 * rx + 0.38 * s.smooth_x;
+            s.smooth_y = 0.62 * ry + 0.38 * s.smooth_y;
+        }
+        (s.smooth_x, s.smooth_y)
     }
 }
 
@@ -263,13 +285,17 @@ pub struct Rm1Backend {
     line_length: usize,
     bpp: u32,
     marker: u32,
+    /// Tracks the most recent large-region EPDC marker so we never overwrite `/dev/fb0` mid-DMA!
+    last_large_marker: Option<u32>,
+    /// True if any pixels were driven with `EPDC_FLAG_FORCE_MONOCHROME` since the last full grayscale pass.
+    monochrome_tainted: bool,
     use_v1_ioctl: bool,
     /// Cached grayscale shadow of what is currently in `/dev/fb0` (enables fast row-diff skipping).
     shadow_gray: Vec<u8>,
     shadow_valid: bool,
     /// L1-cached RGB565 row staging buffer for burst `memcpy` writes to uncached `/dev/fb0`.
     row_buf: Vec<u16>,
-    /// Counts `GL16` full-ish refreshes since the last `GC16` clean-up to keep ghosting at zero.
+    /// Counts `GC16_FAST` full-ish refreshes since the last `GC16` clean-up.
     gl16_since_gc16: u8,
     /// Reusable evdev buffer to avoid per-tick heap allocations in `poll_events()`.
     ev_buf: Vec<KernelInputEvent>,
@@ -341,6 +367,8 @@ impl Rm1Backend {
             line_length: fix.line_length as usize,
             bpp: var.bits_per_pixel,
             marker: 1,
+            last_large_marker: None,
+            monochrome_tainted: false,
             use_v1_ioctl: false,
             shadow_gray: vec![255u8; (DISPLAY_WIDTH * DISPLAY_HEIGHT) as usize],
             shadow_valid: false,
@@ -351,6 +379,29 @@ impl Rm1Backend {
             touch,
             buttons,
         })
+    }
+
+    /// Waits until a previously submitted large EPDC update finishes reading `/dev/fb0`
+    /// and driving its LUT so subsequent frames NEVER tear `/dev/fb0` or pile up collisions!
+    fn wait_for_marker(&self, marker: u32) {
+        if marker == 0 {
+            return;
+        }
+        let fd = self.fb_file.as_raw_fd();
+        if !self.use_v1_ioctl {
+            let mut mdata = MxcfbUpdateMarkerData {
+                update_marker: marker,
+                collision_test: 0,
+            };
+            unsafe {
+                let _ = libc::ioctl(fd, MXCFB_WAIT_COMPLETE_V2, &mut mdata);
+            }
+        } else {
+            let mut m = marker;
+            unsafe {
+                let _ = libc::ioctl(fd, MXCFB_WAIT_COMPLETE_V1, &mut m);
+            }
+        }
     }
 
     fn send_epdc_update(&mut self, region: Rect, mode: RefreshMode) -> Result<()> {
@@ -365,28 +416,33 @@ impl Rm1Backend {
             width: x2.saturating_sub(x1).max(4),
             height: y2.saturating_sub(y1).max(4),
         };
+        let is_large = rect.width * rect.height > (DISPLAY_WIDTH * DISPLAY_HEIGHT) / 4;
 
         let (waveform, update_mode, flags) = match mode {
-            // A2 + FORCE_MONOCHROME is the fastest e-ink waveform (~100ms) for silky pen strokes.
-            RefreshMode::FastInk => (
-                WAVEFORM_MODE_A2,
-                UPDATE_MODE_PARTIAL,
-                EPDC_FLAG_FORCE_MONOCHROME,
-            ),
-            // GL16 (~260ms) renders crisp 16-level grayscale UI/text with zero black flash
-            // (unlike 1-bit DU, GL16 never corrupts anti-aliased fonts or gray card backgrounds).
+            // Fast monochrome (~100ms) strictly for tiny live pen strokes.
+            RefreshMode::FastInk => {
+                self.monochrome_tainted = true;
+                (
+                    WAVEFORM_MODE_GLR16,
+                    UPDATE_MODE_PARTIAL,
+                    EPDC_FLAG_FORCE_MONOCHROME,
+                )
+            }
+            // GC16_FAST (~230ms) renders crisp 16-level grayscale UI/text with zero black flash.
             RefreshMode::FastUi => {
-                let large = rect.width * rect.height > (DISPLAY_WIDTH * DISPLAY_HEIGHT) / 3;
-                if large && self.gl16_since_gc16 >= 7 {
+                if is_large && self.gl16_since_gc16 >= 16 {
                     self.gl16_since_gc16 = 0;
                     (WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL, 0)
                 } else {
-                    if large {
+                    if is_large {
                         self.gl16_since_gc16 = self.gl16_since_gc16.saturating_add(1);
                     }
-                    (WAVEFORM_MODE_GL16, UPDATE_MODE_PARTIAL, 0)
+                    (WAVEFORM_MODE_GC16_FAST, UPDATE_MODE_PARTIAL, 0)
                 }
             }
+            // E-Ink REAGL (`GLR16`, flags = 0): 16-level grayscale with built-in local ghost compensation
+            // and ZERO black-invert flash — ideal for smooth, seamless, blur-free zoom & pan!
+            RefreshMode::Regal => (WAVEFORM_MODE_GLR16, UPDATE_MODE_PARTIAL, 0),
             // GC16 partial (~420ms) guarantees zero ghosting/bleed-through when opening/closing overlays.
             RefreshMode::Crisp => {
                 self.gl16_since_gc16 = 0;
@@ -398,6 +454,9 @@ impl Rm1Backend {
             }
         };
         self.marker = self.marker.wrapping_add(1).max(1);
+        if is_large {
+            self.last_large_marker = Some(self.marker);
+        }
 
         let fd = self.fb_file.as_raw_fd();
         if !self.use_v1_ioctl {
@@ -450,8 +509,24 @@ impl PlatformBackend for Rm1Backend {
             return Ok(());
         }
 
+        let is_large = r.w * r.h > (DISPLAY_WIDTH * DISPLAY_HEIGHT) / 4;
+        // CRITICAL: Never overwrite `/dev/fb0` while a previous large EPDC update is still scanning it!
+        if (is_large || mode != RefreshMode::FastInk) && self.last_large_marker.is_some() {
+            if let Some(prev_marker) = self.last_large_marker.take() {
+                self.wait_for_marker(prev_marker);
+            }
+        }
+
         let cw = canvas.width as usize;
-        let force_all = mode == RefreshMode::FullClear || !self.shadow_valid;
+        let taint_flush = mode != RefreshMode::FastInk && self.monochrome_tainted;
+        if taint_flush {
+            self.monochrome_tainted = false;
+        }
+        let force_all = matches!(
+            mode,
+            RefreshMode::FullClear | RefreshMode::Crisp | RefreshMode::Regal
+        ) || taint_flush
+            || !self.shadow_valid;
         let can_diff = !force_all && self.shadow_gray.len() == canvas.pixels.len();
 
         let mut changed_min_y = u32::MAX;
@@ -628,7 +703,11 @@ impl PlatformBackend for Rm1Backend {
                         }
                     }
                     (EV_ABS, ABS_MT_TRACKING_ID) if t.slot_valid => {
-                        t.slots[t.cur_slot].active = ev.value >= 0;
+                        let now_active = ev.value >= 0;
+                        t.slots[t.cur_slot].active = now_active;
+                        if !now_active {
+                            t.slots[t.cur_slot].initialized = false;
+                        }
                     }
                     (EV_ABS, ABS_MT_POSITION_X) if t.slot_valid => {
                         t.slots[t.cur_slot].raw_x = ev.value;
@@ -639,10 +718,13 @@ impl PlatformBackend for Rm1Backend {
                     (EV_SYN, 0) => {
                         let mut active_pts = [(0.0f32, 0.0f32); 2];
                         let mut active_count = 0usize;
-                        for s in &t.slots {
+                        let max_x = t.max_x;
+                        let max_y = t.max_y;
+                        for s in &mut t.slots {
                             if s.active {
+                                let pt = TouchState::update_slot_smooth(max_x, max_y, s);
                                 if active_count < 2 {
-                                    active_pts[active_count] = t.map_slot(s);
+                                    active_pts[active_count] = pt;
                                 }
                                 active_count += 1;
                             }

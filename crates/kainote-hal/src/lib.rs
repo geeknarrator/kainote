@@ -18,11 +18,13 @@ pub use font::{FontStyle, TextRenderer};
 /// E-ink waveform refresh hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshMode {
-    /// Fastest monochrome ink update (A2 waveform on rM1, ~100ms).
+    /// Fastest monochrome ink update (A2/DU monochrome on rM1, ~100ms — ONLY for small pen strokes).
     FastInk,
-    /// Fast crisp monochrome UI update (DU waveform on rM1, ~140ms, zero flash).
+    /// Fast 16-level grayscale UI update (GC16_FAST on rM1, ~230ms, zero flash).
     FastUi,
-    /// High-quality 16-level grayscale update (GL16 on rM1, ~260ms, periodic GC16 anti-ghosting).
+    /// Ghost-compensated E-Ink REAGL 16-level grayscale update (GLR16 on rM1, zero black flash, zero blur!).
+    Regal,
+    /// High-quality clearing 16-level grayscale update (GC16 partial on rM1, ~420ms, for overlays).
     Crisp,
     /// Full anti-ghosting clear + grayscale redraw (GC16 full flash).
     FullClear,

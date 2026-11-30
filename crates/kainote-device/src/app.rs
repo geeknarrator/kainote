@@ -190,7 +190,10 @@ struct ReaderState {
     pan_x: f32,
     pan_y: f32,
     gesture_active: bool,
+    zoom_dirty: bool,
+    last_gesture_event: Instant,
     last_gesture_flush: Instant,
+    last_hud_flush: Instant,
     /// Decoupled per-comment overlay state (Closed | Single(reply_id) | All).
     comment_view: CommentView,
     /// Actual compact bounding rect of the currently rendered Comments overlay (for tap-outside-to-close).
@@ -234,6 +237,7 @@ impl ReaderState {
         self.pan_x = 0.0;
         self.pan_y = 0.0;
         self.gesture_active = false;
+        self.zoom_dirty = false;
     }
 
     #[inline]
@@ -265,6 +269,8 @@ impl ReaderState {
 enum RefreshScope {
     Full(RefreshMode),
     LeftRailFast,
+    /// Zero-flicker live `[ 1.6x x ]` zoom badge update in the top bar while fingers are pinching!
+    ZoomHudOnly,
     /// Zero-collision edge-only refresh: updates ONLY the 64px top bar + 64px right gutter (`C` pins),
     /// leaving 100% of the reading/writing canvas untouched so pen strokes NEVER stall on EPDC collisions!
     AskChromeOnly,
@@ -432,11 +438,19 @@ impl App {
                             RefreshMode::FastUi,
                         )?;
                     }
+                    RefreshScope::ZoomHudOnly => {
+                        self.render_zoom_hud_only(backend)?;
+                    }
                     RefreshScope::AskChromeOnly => {
                         self.render_ask_chrome_only(backend)?;
                     }
                 }
             }
+
+            let waiting_zoom_settle = matches!(
+                &self.screen,
+                Screen::Reader(r) if r.gesture_active && r.zoom_dirty
+            );
 
             // Kernel poll() wakeup (<0.2ms latency on pen/touch/button, 0% idle CPU!).
             let wait_ms = if !pending_ink_dirty.is_empty() {
@@ -445,6 +459,8 @@ impl App {
                     .max(1) as i32
             } else if actively_drawing {
                 8
+            } else if waiting_zoom_settle {
+                25
             } else {
                 45
             };
@@ -460,6 +476,15 @@ impl App {
                     r.prefetch_inflight.remove(&pidx);
                     r.page_cache.insert(pidx, pixels);
                 }
+            }
+            // If fingers paused smoothly in place for >=115ms during pinch/pan, settle crisply via REAGL!
+            if r.gesture_active
+                && r.zoom_dirty
+                && r.last_gesture_event.elapsed() >= Duration::from_millis(115)
+            {
+                r.zoom_dirty = false;
+                r.last_gesture_flush = Instant::now();
+                self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Regal));
             }
         }
 
@@ -840,7 +865,10 @@ impl App {
                     pan_x: 0.0,
                     pan_y: 0.0,
                     gesture_active: false,
+                    zoom_dirty: false,
+                    last_gesture_event: Instant::now(),
                     last_gesture_flush: Instant::now(),
+                    last_hud_flush: Instant::now(),
                     comment_view: CommentView::Closed,
                     comments_overlay_rect: None,
                     last_pen_activity: None,
@@ -949,16 +977,24 @@ impl App {
                         if new_zoom < 1.03 && scale_ratio < 1.0 {
                             new_zoom = 1.0;
                         }
-                        if (new_zoom - r.zoom).abs() >= 0.005 {
+                        if (new_zoom - r.zoom).abs() >= 0.008 {
                             r.zoom = new_zoom;
                             r.pan_x = doc_cx - center_x / r.zoom;
                             r.pan_y = doc_cy - center_y / r.zoom;
                             r.clamp_pan();
                             r.gesture_active = true;
-                            if r.last_gesture_flush.elapsed() >= Duration::from_millis(115) {
+                            r.zoom_dirty = true;
+                            r.last_gesture_event = Instant::now();
+                            if r.last_gesture_flush.elapsed() >= Duration::from_millis(420) {
                                 r.last_gesture_flush = Instant::now();
+                                r.zoom_dirty = false;
                                 self.pending_refresh =
-                                    Some(RefreshScope::Full(RefreshMode::FastInk));
+                                    Some(RefreshScope::Full(RefreshMode::Regal));
+                            } else if self.pending_refresh.is_none()
+                                && r.last_hud_flush.elapsed() >= Duration::from_millis(75)
+                            {
+                                r.last_hud_flush = Instant::now();
+                                self.pending_refresh = Some(RefreshScope::ZoomHudOnly);
                             }
                         }
                     }
@@ -967,13 +1003,21 @@ impl App {
             InputEvent::TouchPan { dx, dy } => {
                 if let Screen::Reader(r) = &mut self.screen {
                     if r.comment_view == CommentView::Closed && r.is_zoomed() {
+                        let prev_px = r.pan_x;
+                        let prev_py = r.pan_y;
                         r.pan_x -= dx / r.zoom;
                         r.pan_y -= dy / r.zoom;
                         r.clamp_pan();
-                        r.gesture_active = true;
-                        if r.last_gesture_flush.elapsed() >= Duration::from_millis(115) {
-                            r.last_gesture_flush = Instant::now();
-                            self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastInk));
+                        if (r.pan_x - prev_px).abs() >= 0.5 || (r.pan_y - prev_py).abs() >= 0.5 {
+                            r.gesture_active = true;
+                            r.zoom_dirty = true;
+                            r.last_gesture_event = Instant::now();
+                            if r.last_gesture_flush.elapsed() >= Duration::from_millis(420) {
+                                r.last_gesture_flush = Instant::now();
+                                r.zoom_dirty = false;
+                                self.pending_refresh =
+                                    Some(RefreshScope::Full(RefreshMode::Regal));
+                            }
                         }
                     }
                 }
@@ -984,9 +1028,14 @@ impl App {
                         r.gesture_active = false;
                         if r.zoom < 1.03 {
                             r.reset_zoom();
+                            r.zoom_dirty = true;
                         }
-                        // Settle zoomed page with precomputed bilinear GL16 grayscale!
-                        self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
+                        if r.zoom_dirty {
+                            r.zoom_dirty = false;
+                            r.last_gesture_flush = Instant::now();
+                            // Single zero-flash, ghost-compensated REAGL 16-gray settle!
+                            self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Regal));
+                        }
                     }
                 }
             }
@@ -1508,7 +1557,7 @@ impl App {
                 if let Screen::Reader(r) = &mut self.screen {
                     r.reset_zoom();
                     self.status_msg = None;
-                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Regal));
                 }
             }
             UiAction::ToggleCommentsAll => {
@@ -2116,8 +2165,8 @@ impl App {
 
     /// Swiss Hardware Reader with iconic 60px collapsible left vector icon rail & zero bottom bar.
     fn render_reader_swiss(&mut self, _battery: Option<u8>) {
-        // 1. Background page blit: single-memcpy at 1.0x, fast nearest during live pinch/pan,
-        //    and crisp precomputed bilinear grayscale interpolation when settled!
+        // 1. Background page blit: single-memcpy at 1.0x, and ALWAYS razor-sharp precomputed
+        //    bilinear 16-level grayscale interpolation (~10ms) when zoomed!
         if let Screen::Reader(r) = &self.screen {
             let p = r.page_idx;
             if let Some(bg) = r.page_cache.get(&p) {
@@ -2128,7 +2177,7 @@ impl App {
                         r.zoom,
                         r.pan_x,
                         r.pan_y,
-                        !r.gesture_active,
+                        true,
                     );
                 } else {
                     self.canvas.blit_gray(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, bg);
@@ -2521,6 +2570,58 @@ impl App {
         }
         self.canvas.take_dirty();
         backend.present(&self.canvas, gutter, RefreshMode::FastUi)?;
+        Ok(())
+    }
+
+    /// Updates ONLY the live `[ 1.6x x ]` zoom indicator pill in the top strip during active two-finger
+    /// pinching so you get instant tactile scale feedback with zero full-page flicker!
+    fn render_zoom_hud_only(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
+        let (doc_idx_lbl, title, page_idx, page_count, rail_open, zoom, reply_count, is_loading, comments_open) = {
+            let Screen::Reader(r) = &self.screen else {
+                return Ok(());
+            };
+            let p = r.page_idx;
+            let r_cnt = r.replies.iter().filter(|rep| rep.page == p).count();
+            let loading = r.pending_ask.as_ref().is_some_and(|pa| pa.page == p)
+                || r.queued_notes.iter().any(|q| q.page == p);
+            (
+                r.doc_index_label.clone(),
+                r.manifest.summary.title.clone(),
+                p,
+                r.manifest.pages.len().max(1),
+                r.rail_open,
+                r.zoom,
+                r_cnt,
+                loading,
+                r.comment_view != CommentView::Closed,
+            )
+        };
+
+        if rail_open {
+            self.draw_reader_top_bar(
+                &doc_idx_lbl,
+                &title,
+                page_idx,
+                page_count,
+                zoom,
+                reply_count,
+                is_loading,
+                comments_open,
+                false,
+            );
+            self.canvas.take_dirty();
+            backend.present(
+                &self.canvas,
+                Rect::new(RAIL_W + 4, 0, 820, READER_TOP_H - 2),
+                RefreshMode::FastUi,
+            )?;
+        } else if zoom > 1.02 {
+            let pill = Rect::new(DISPLAY_WIDTH - 332, 10, 106, 40);
+            let z_lbl = format!("{zoom:.1}x x");
+            self.draw_swiss_pill_opt(pill, &z_lbl, false, UiAction::ResetZoom, false);
+            self.canvas.take_dirty();
+            backend.present(&self.canvas, pill, RefreshMode::FastUi)?;
+        }
         Ok(())
     }
 
