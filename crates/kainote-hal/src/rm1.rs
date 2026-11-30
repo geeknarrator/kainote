@@ -345,11 +345,9 @@ impl Rm1Backend {
                 UPDATE_MODE_PARTIAL,
                 EPDC_FLAG_FORCE_MONOCHROME,
             ),
-            // DU (~140ms) gives razor-sharp monochrome UI transitions with zero flash.
-            RefreshMode::FastUi => (WAVEFORM_MODE_DU, UPDATE_MODE_PARTIAL, 0),
-            // GL16 (~260ms) renders crisp 16-level grayscale text without heavy flash;
-            // periodically promote a large update to GC16 every 8 turns to prevent ghosting.
-            RefreshMode::Crisp => {
+            // GL16 (~260ms) renders crisp 16-level grayscale UI/text with zero black flash
+            // (unlike 1-bit DU, GL16 never corrupts anti-aliased fonts or gray card backgrounds).
+            RefreshMode::FastUi => {
                 let large = rect.width * rect.height > (DISPLAY_WIDTH * DISPLAY_HEIGHT) / 3;
                 if large && self.gl16_since_gc16 >= 7 {
                     self.gl16_since_gc16 = 0;
@@ -360,6 +358,11 @@ impl Rm1Backend {
                     }
                     (WAVEFORM_MODE_GL16, UPDATE_MODE_PARTIAL, 0)
                 }
+            }
+            // GC16 partial (~420ms) guarantees zero ghosting/bleed-through when opening/closing overlays.
+            RefreshMode::Crisp => {
+                self.gl16_since_gc16 = 0;
+                (WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL, 0)
             }
             RefreshMode::FullClear => {
                 self.gl16_since_gc16 = 0;
