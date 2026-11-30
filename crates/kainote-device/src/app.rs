@@ -12,7 +12,7 @@ use kainote_hal::{
 use kainote_protocol::{
     AskInlineRequest, AskInlineResponse, DocCategory, DocManifest, DocSummary, FeedRefreshResult,
     InlineReply, Rect, ReviewSubmission, Stamp, StampKind, Stroke, StrokePoint, ToolKind,
-    DISPLAY_HEIGHT, DISPLAY_WIDTH, MARGIN_DIVIDER_X,
+    DISPLAY_HEIGHT, DISPLAY_WIDTH,
 };
 use uuid::Uuid;
 
@@ -28,11 +28,12 @@ const INBOX_TAB_H: u32 = 74;
 const INBOX_BOTTOM_Y: u32 = DISPLAY_HEIGHT - 74;
 const INBOX_ROWS_PER_PAGE: usize = 12;
 
-const RIGHT_MARGIN_RECT: Rect = Rect::new(
-    MARGIN_DIVIDER_X + 2,
-    READER_TOP_H,
-    DISPLAY_WIDTH - MARGIN_DIVIDER_X - 2,
-    DISPLAY_HEIGHT - READER_TOP_H,
+/// Collapsible Swiss Hardware comments drawer overlay (opened/closed via the top-bar `C` badge).
+const COMMENTS_OVERLAY_RECT: Rect = Rect::new(
+    748,
+    READER_TOP_H + 12,
+    DISPLAY_WIDTH - 748 - 20,
+    DISPLAY_HEIGHT - READER_TOP_H - 28,
 );
 
 const AUTO_REPLY_IDLE_MS: u64 = 2500;
@@ -136,7 +137,6 @@ struct PendingAsk {
 struct QueuedMarginNote {
     question_id: String,
     page: usize,
-    desired_y: u32,
 }
 
 struct SelectionState {
@@ -170,6 +170,8 @@ struct ReaderState {
     stroke_size: StrokeSize,
     /// Iconic reMarkable collapsible left vector icon rail (false = 100% pure paper!).
     rail_open: bool,
+    /// Collapsible right-side AI Comments overlay (opened/closed via the top-bar `C` badge).
+    comments_open: bool,
     auto_reply: bool,
     answered_stroke_ids: HashSet<String>,
     last_pen_up: Option<Instant>,
@@ -190,7 +192,6 @@ impl ReaderState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RefreshScope {
     Full(RefreshMode),
-    RightMarginCrisp,
     LeftRailFast,
     TopBarFast,
 }
@@ -213,6 +214,7 @@ enum UiAction {
     InboxNext,
     // Reader chrome
     ToggleRail,
+    ToggleComments,
     BackToInbox,
     ToggleAutoReply,
     AskNow,
@@ -344,9 +346,6 @@ impl App {
                             t_total.saturating_sub(t_render)
                         );
                     }
-                    RefreshScope::RightMarginCrisp => {
-                        self.render_right_margin_crisp(backend)?;
-                    }
                     RefreshScope::LeftRailFast => {
                         self.render_reader_left_rail_only();
                         self.canvas.take_dirty();
@@ -470,18 +469,24 @@ impl App {
                                 }
                                 r.replies.push(reply);
                                 if r.page_idx == page {
-                                    self.pending_refresh = Some(RefreshScope::RightMarginCrisp);
+                                    self.pending_refresh = Some(if r.comments_open || !r.rail_open {
+                                        RefreshScope::Full(RefreshMode::FastUi)
+                                    } else {
+                                        RefreshScope::TopBarFast
+                                    });
                                 }
                             } else if let Some(qid) = resp.pending_question_id {
-                                let desired_y =
-                                    resp.pending_rect.map(|pr| pr.y).unwrap_or(anchor_y);
+                                let _ = (anchor_y, resp.pending_rect);
                                 r.queued_notes.push(QueuedMarginNote {
                                     question_id: qid,
                                     page,
-                                    desired_y,
                                 });
                                 if r.page_idx == page {
-                                    self.pending_refresh = Some(RefreshScope::RightMarginCrisp);
+                                    self.pending_refresh = Some(if r.comments_open || !r.rail_open {
+                                        RefreshScope::Full(RefreshMode::FastUi)
+                                    } else {
+                                        RefreshScope::TopBarFast
+                                    });
                                 }
                             }
                         }
@@ -547,7 +552,11 @@ impl App {
                         r.replies.push(rep);
                     }
                     if touched_current_page {
-                        self.pending_refresh = Some(RefreshScope::RightMarginCrisp);
+                        self.pending_refresh = Some(if r.comments_open || !r.rail_open {
+                            RefreshScope::Full(RefreshMode::FastUi)
+                        } else {
+                            RefreshScope::TopBarFast
+                        });
                     }
                 }
             }
@@ -603,11 +612,7 @@ impl App {
                 s_bounds = s_bounds.union(&b);
             }
         }
-        let anchor_y = if s_bounds.x >= MARGIN_DIVIDER_X.saturating_sub(32) {
-            s_bounds.bottom().saturating_add(12)
-        } else {
-            s_bounds.y.max(READER_TOP_H + 14)
-        };
+        let anchor_y = s_bounds.y.max(READER_TOP_H + 14);
 
         let all_page_strokes: Vec<Stroke> = r
             .strokes
@@ -648,7 +653,12 @@ impl App {
             anchor_y,
             rx,
         });
-        self.pending_refresh = Some(RefreshScope::RightMarginCrisp);
+        let open_or_collapsed = r.comments_open || !r.rail_open;
+        self.pending_refresh = Some(if open_or_collapsed {
+            RefreshScope::Full(RefreshMode::FastUi)
+        } else {
+            RefreshScope::TopBarFast
+        });
         Ok(())
     }
 
@@ -656,79 +666,6 @@ impl App {
         if let Some(dirty) = self.canvas.take_dirty() {
             backend.present(&self.canvas, dirty, mode)?;
         }
-        Ok(())
-    }
-
-    fn render_right_margin_crisp(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
-        let (bg_opt, strokes, stamps, replies, queued, pending_y, top_y) = {
-            let Screen::Reader(r) = &self.screen else {
-                return Ok(());
-            };
-            let p = r.page_idx;
-            (
-                r.page_cache.get(&p).cloned(),
-                r.strokes
-                    .iter()
-                    .filter(|s| {
-                        s.page == p
-                            && s.bounds()
-                                .map_or(false, |b| b.intersects(&RIGHT_MARGIN_RECT))
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                r.stamps
-                    .iter()
-                    .filter(|st| st.page == p && st.bounds().intersects(&RIGHT_MARGIN_RECT))
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                r.replies
-                    .iter()
-                    .filter(|rep| rep.page == p)
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                r.queued_notes
-                    .iter()
-                    .filter(|q| q.page == p)
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                r.pending_ask
-                    .as_ref()
-                    .filter(|pa| pa.page == p)
-                    .map(|pa| pa.anchor_y),
-                if r.rail_open { READER_TOP_H } else { 14 },
-            )
-        };
-
-        if let Some(bg) = bg_opt {
-            self.canvas.restore_from_bg(&bg, RIGHT_MARGIN_RECT);
-        } else {
-            self.canvas.fill_rect(RIGHT_MARGIN_RECT, 255);
-        }
-
-        for s in strokes.iter().filter(|s| s.tool == ToolKind::Highlighter) {
-            replay_stroke(&mut self.canvas, s, Some(RIGHT_MARGIN_RECT));
-        }
-        for s in strokes
-            .iter()
-            .filter(|s| matches!(s.tool, ToolKind::Pen | ToolKind::Pencil))
-        {
-            replay_stroke(&mut self.canvas, s, Some(RIGHT_MARGIN_RECT));
-        }
-        for st in &stamps {
-            self.draw_stamp(st);
-        }
-
-        draw_stacked_margin_cards(
-            &mut self.canvas,
-            &self.text,
-            &replies,
-            &queued,
-            pending_y,
-            top_y,
-        );
-
-        self.canvas.take_dirty();
-        backend.present(&self.canvas, RIGHT_MARGIN_RECT, RefreshMode::Crisp)?;
         Ok(())
     }
 
@@ -824,6 +761,7 @@ impl App {
                     mode: ActiveMode::Tool(ToolKind::Pen),
                     stroke_size: StrokeSize::Medium,
                     rail_open: true,
+                    comments_open: false,
                     auto_reply: true,
                     answered_stroke_ids,
                     last_pen_up: None,
@@ -910,6 +848,11 @@ impl App {
             InputEvent::TouchTap { x, y } => {
                 if let Some(action) = self.hit_button(x, y) {
                     self.trigger_action(action, backend)?;
+                } else if let Screen::Reader(r) = &mut self.screen {
+                    if r.comments_open && !COMMENTS_OVERLAY_RECT.contains(x, y) {
+                        r.comments_open = false;
+                        self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
+                    }
                 }
             }
             InputEvent::PenDown { x, y, pressure } => {
@@ -920,6 +863,13 @@ impl App {
                     return Ok(ink_dirty);
                 }
                 if let Screen::Reader(r) = &mut self.screen {
+                    if r.comments_open {
+                        if !COMMENTS_OVERLAY_RECT.contains(ux, uy) {
+                            r.comments_open = false;
+                            self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
+                        }
+                        return Ok(ink_dirty);
+                    }
                     let vp = r.viewport();
                     if vp.contains(ux, uy) {
                         if let Some(sel) = &mut r.selection {
@@ -1344,7 +1294,14 @@ impl App {
                 if let Screen::Reader(r) = &mut self.screen {
                     r.rail_open = !r.rail_open;
                     self.status_msg = None;
-                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
+                }
+            }
+            UiAction::ToggleComments => {
+                if let Screen::Reader(r) = &mut self.screen {
+                    r.comments_open = !r.comments_open;
+                    self.status_msg = None;
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
                 }
             }
             UiAction::BackToInbox => {
@@ -1475,6 +1432,7 @@ impl App {
                 if let Screen::Reader(r) = &mut self.screen {
                     if r.page_idx > 0 {
                         r.page_idx -= 1;
+                        r.comments_open = false;
                         r.selection = None;
                         r.last_pen_up = None;
                         self.ensure_current_page_loaded();
@@ -1487,6 +1445,7 @@ impl App {
                 if let Screen::Reader(r) = &mut self.screen {
                     if r.page_idx + 1 < r.manifest.pages.len() {
                         r.page_idx += 1;
+                        r.comments_open = false;
                         r.selection = None;
                         r.last_pen_up = None;
                         self.ensure_current_page_loaded();
@@ -1933,12 +1892,13 @@ impl App {
             mode,
             stroke_size,
             rail_open,
+            comments_open,
             auto_reply,
             strokes,
             stamps,
             replies,
             queued,
-            pending_y,
+            is_loading,
             sel_bounds,
             vp,
         ) = {
@@ -1946,6 +1906,14 @@ impl App {
                 return;
             };
             let p = r.page_idx;
+            let page_queued: Vec<QueuedMarginNote> = r
+                .queued_notes
+                .iter()
+                .filter(|q| q.page == p)
+                .cloned()
+                .collect();
+            let loading = r.pending_ask.as_ref().is_some_and(|pa| pa.page == p)
+                || !page_queued.is_empty();
             (
                 r.manifest.summary.title.clone(),
                 r.doc_index_label.clone(),
@@ -1954,6 +1922,7 @@ impl App {
                 r.mode,
                 r.stroke_size,
                 r.rail_open,
+                r.comments_open,
                 r.auto_reply,
                 r.strokes
                     .iter()
@@ -1970,15 +1939,8 @@ impl App {
                     .filter(|rep| rep.page == p)
                     .cloned()
                     .collect::<Vec<_>>(),
-                r.queued_notes
-                    .iter()
-                    .filter(|q| q.page == p)
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                r.pending_ask
-                    .as_ref()
-                    .filter(|pa| pa.page == p)
-                    .map(|pa| pa.anchor_y),
+                page_queued,
+                loading,
                 r.selection
                     .as_ref()
                     .filter(|s| s.page == p)
@@ -1987,7 +1949,7 @@ impl App {
             )
         };
 
-        // 2. Highlighters, pen/pencil strokes, stamps, and dynamically stacked margin reply cards
+        // 2. Highlighters, pen/pencil strokes, and stamps on clean full-width page (zero static margin notes!)
         for s in strokes.iter().filter(|s| s.tool == ToolKind::Highlighter) {
             replay_stroke(&mut self.canvas, s, Some(vp));
         }
@@ -2000,15 +1962,6 @@ impl App {
         for st in &stamps {
             self.draw_stamp(st);
         }
-
-        draw_stacked_margin_cards(
-            &mut self.canvas,
-            &self.text,
-            &replies,
-            &queued,
-            pending_y,
-            if rail_open { READER_TOP_H } else { 14 },
-        );
 
         // 2b. Floating Lasso Selection box + Action Bar
         if let Some(sb) = sel_bounds {
@@ -2061,6 +2014,9 @@ impl App {
                 page_idx,
                 page_count,
                 auto_reply,
+                replies.len(),
+                is_loading,
+                comments_open,
                 true,
             );
             self.draw_reader_left_rail(mode, stroke_size, true);
@@ -2080,7 +2036,7 @@ impl App {
                 );
             }
         } else {
-            // Pure-Paper Collapsed Mode: just one iconic circular toggle dot top-left + whisper page counter top-right!
+            // Pure-Paper Collapsed Mode: iconic circular toggle dot top-left + floating C comment badge + page counter!
             let dot = Rect::new(8, 8, 46, 46);
             self.canvas.fill_circle(31, 31, 21, 255);
             draw_icon(&mut self.canvas, Icon::CollapseClosed, dot, 20);
@@ -2088,6 +2044,24 @@ impl App {
                 rect: Rect::new(0, 0, 62, 62),
                 action: UiAction::ToggleRail,
             });
+
+            if is_loading || !replies.is_empty() || comments_open {
+                let c_pill = Rect::new(DISPLAY_WIDTH - 208, 10, 86, 40);
+                let label = if is_loading {
+                    "C ...".to_string()
+                } else if comments_open {
+                    "C x".to_string()
+                } else {
+                    format!("C {}", replies.len())
+                };
+                self.draw_swiss_pill_opt(
+                    c_pill,
+                    &label,
+                    true,
+                    UiAction::ToggleComments,
+                    true,
+                );
+            }
 
             let p_str = format!("{:02} / {:02}", page_idx + 1, page_count);
             self.text.draw_text(
@@ -2101,19 +2075,52 @@ impl App {
                 None,
             );
         }
+
+        // 4. Collapsible AI Comments Overlay (ONLY visible when toggled open via the top-bar `C` icon!)
+        if comments_open {
+            let close_btn = draw_comments_overlay(
+                &mut self.canvas,
+                &self.text,
+                page_idx,
+                &replies,
+                &queued,
+                is_loading,
+            );
+            self.buttons.push(UiButton {
+                rect: close_btn,
+                action: UiAction::ToggleComments,
+            });
+        }
     }
 
     fn render_reader_top_bar_only(&mut self) {
-        let (doc_idx_lbl, title, page_idx, page_count, auto_reply, rail_open) = {
+        let (
+            doc_idx_lbl,
+            title,
+            page_idx,
+            page_count,
+            auto_reply,
+            reply_count,
+            is_loading,
+            comments_open,
+            rail_open,
+        ) = {
             let Screen::Reader(r) = &self.screen else {
                 return;
             };
+            let p = r.page_idx;
+            let reply_count = r.replies.iter().filter(|rep| rep.page == p).count();
+            let is_loading = r.pending_ask.as_ref().is_some_and(|pa| pa.page == p)
+                || r.queued_notes.iter().any(|q| q.page == p);
             (
                 r.doc_index_label.clone(),
                 r.manifest.summary.title.clone(),
-                r.page_idx,
+                p,
                 r.manifest.pages.len().max(1),
                 r.auto_reply,
+                reply_count,
+                is_loading,
+                r.comments_open,
                 r.rail_open,
             )
         };
@@ -2124,6 +2131,9 @@ impl App {
                 page_idx,
                 page_count,
                 auto_reply,
+                reply_count,
+                is_loading,
+                comments_open,
                 false,
             );
         }
@@ -2141,6 +2151,7 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_reader_top_bar(
         &mut self,
         doc_idx_lbl: &str,
@@ -2148,6 +2159,9 @@ impl App {
         page_idx: usize,
         page_count: usize,
         auto_reply: bool,
+        reply_count: usize,
+        is_loading: bool,
+        comments_open: bool,
         register: bool,
     ) {
         self.canvas
@@ -2166,11 +2180,11 @@ impl App {
             });
         }
 
-        // Document index & title in crisp Swiss mono/sans
+        // Document index & title in crisp Swiss mono
         let header_title = format!("{doc_idx_lbl} / {}", title.to_ascii_uppercase());
         let fit = self
             .text
-            .fit_text(&header_title, 20.0, FontStyle::Mono, 840.0);
+            .fit_text(&header_title, 20.0, FontStyle::Mono, 780.0);
         self.text.draw_text(
             &mut self.canvas,
             (RAIL_W + 18) as i32,
@@ -2181,6 +2195,20 @@ impl App {
             FontStyle::Mono,
             None,
         );
+
+        // Collapsible `C` Comment Badge: shows `C ...` while loading, `C N` when answers are ready, `C x` when open!
+        let c_rect = Rect::new(894, 12, 98, 40);
+        let c_label = if is_loading {
+            "C ...".to_string()
+        } else if comments_open {
+            "C x".to_string()
+        } else if reply_count > 0 {
+            format!("C {reply_count}")
+        } else {
+            "C".to_string()
+        };
+        let c_active = is_loading || comments_open || reply_count > 0;
+        self.draw_swiss_pill_opt(c_rect, &c_label, c_active, UiAction::ToggleComments, register);
 
         // Right cluster: Page pill [01 / 23], AUTO toggle, EXPORT icon
         let page_pill = Rect::new(1006, 14, 114, 36);
@@ -2524,200 +2552,214 @@ impl App {
     }
 }
 
-/// Dynamically measures and packs ALL Swiss geometric margin reply cards + waiting pills using
-/// the device's ACTUAL font metrics (e.g. NotoSans on rM1) — zero truncation, zero overlap!
-fn draw_stacked_margin_cards(
+/// Draws the collapsible Swiss Hardware AI Comments Overlay on the right side of the page.
+/// Replaces the old static right-margin notes section so reading & handwriting are 100% unobstructed.
+fn draw_comments_overlay(
     canvas: &mut Canvas,
     text: &TextRenderer,
+    page_idx: usize,
     replies: &[InlineReply],
     queued: &[QueuedMarginNote],
-    pending_y: Option<u32>,
-    top_bar_end: u32,
-) {
-    let margin_x = MARGIN_DIVIDER_X + 12;
-    let margin_w = DISPLAY_WIDTH - margin_x - 16; // 420px
-    let top_limit = top_bar_end + 14;
-    let bot_limit = DISPLAY_HEIGHT - 16;
+    is_loading: bool,
+) -> Rect {
+    let r = COMMENTS_OVERLAY_RECT;
 
-    enum MarginItem<'a> {
-        Reply(&'a InlineReply, usize),
-        Waiting(&'a str),
-        Thinking,
-    }
+    // Industrial hard shadow + crisp white card frame
+    canvas.fill_rect(Rect::new(r.x + 8, r.y + 8, r.w, r.h), 40);
+    canvas.fill_rect(r, 255);
+    canvas.stroke_rect(r, 3, 18);
 
-    let mut entries: Vec<(u32, MarginItem)> = Vec::new();
-    for (idx, rep) in replies.iter().enumerate() {
-        entries.push((
-            rep.placement.y.max(top_limit),
-            MarginItem::Reply(rep, idx + 1),
-        ));
-    }
-    for q in queued {
-        entries.push((q.desired_y.max(top_limit), MarginItem::Waiting(&q.question_id)));
-    }
-    if let Some(py) = pending_y {
-        entries.push((py.max(top_limit), MarginItem::Thinking));
-    }
-    if entries.is_empty() {
-        return;
-    }
+    // Dithered top header bar inside the overlay
+    let header_h = 64u32;
+    fill_dither_light(canvas, Rect::new(r.x + 3, r.y + 3, r.w - 6, header_h - 3), 246, 200);
+    canvas.draw_hline(r.x, r.y + header_h, r.w, 2, 18);
 
-    entries.sort_by_key(|(y, _)| *y);
+    let title = format!("COMMENTS // P{:02} [{:02}]", page_idx + 1, replies.len());
+    text.draw_text(
+        canvas,
+        (r.x + 20) as i32,
+        (r.y + 21) as i32,
+        &title,
+        21.0,
+        15,
+        FontStyle::Mono,
+        Some(r),
+    );
 
-    let (font_px, line_h, gap) = {
-        let est = entries.len() as u32 * (38 + 4 * 24 + 14 + 12);
-        if est <= bot_limit - top_limit {
-            (18.5f32, 24u32, 12u32)
+    // Close button in top-right of the overlay
+    let close_btn = Rect::new(r.right() - 122, r.y + 12, 108, 40);
+    canvas.fill_rect(close_btn, 18);
+    let close_lbl = "CLOSE x";
+    let cw = text.measure_width(close_lbl, 18.0, FontStyle::Mono);
+    text.draw_text(
+        canvas,
+        (close_btn.x as f32 + (close_btn.w as f32 - cw) * 0.5).round() as i32,
+        (close_btn.y + 11) as i32,
+        close_lbl,
+        18.0,
+        255,
+        FontStyle::Mono,
+        Some(close_btn),
+    );
+
+    let mut y = r.y + header_h + 18;
+    let bot_limit = r.bottom().saturating_sub(18);
+    let card_x = r.x + 18;
+    let card_w = r.w.saturating_sub(36);
+    let inner_w = card_w.saturating_sub(32) as f32;
+
+    // 1. Loading indicator card (when handwriting is being analyzed by the agent)
+    if is_loading {
+        let load_r = Rect::new(card_x, y, card_w, 66);
+        canvas.fill_rect(load_r, 242);
+        canvas.stroke_rect(load_r, 2, 18);
+        canvas.fill_rect(Rect::new(load_r.x, load_r.y, 8, load_r.h), 18);
+        let msg = if let Some(q) = queued.last() {
+            format!("C  ANALYZING HANDWRITING... [{}]", q.question_id)
         } else {
-            (16.0f32, 21u32, 8u32)
+            "C  ANALYZING HANDWRITING...".to_string()
+        };
+        text.draw_text(
+            canvas,
+            (load_r.x + 20) as i32,
+            (load_r.y + 22) as i32,
+            &msg,
+            19.0,
+            18,
+            FontStyle::Mono,
+            Some(load_r),
+        );
+        y = load_r.bottom() + 16;
+    }
+
+    // 2. Empty state
+    if replies.is_empty() && !is_loading {
+        let hint_lines = text.wrap_text(
+            "Write a question or circle a passage anywhere on this page and pause ~2.5s (or tap the spark icon / Lasso ASK AI). The top-bar C badge will show loading and hold your agent replies here.",
+            21.0,
+            FontStyle::Sans,
+            inner_w,
+        );
+        for line in hint_lines {
+            text.draw_text(
+                canvas,
+                (card_x + 8) as i32,
+                y as i32,
+                &line,
+                21.0,
+                85,
+                FontStyle::Sans,
+                Some(r),
+            );
+            y += 30;
         }
+        return close_btn;
+    }
+
+    // 3. Cleanly stacked Q&A cards (newest or chronological order with zero overlap!)
+    let (font_px, line_h, gap) = if replies.len() <= 3 {
+        (21.0f32, 28u32, 16u32)
+    } else {
+        (18.0f32, 24u32, 12u32)
     };
 
-    let inner_w = margin_w.saturating_sub(28) as f32;
-    let mut rects: Vec<Rect> = Vec::with_capacity(entries.len());
-    let mut wrapped_texts: Vec<Vec<String>> = Vec::with_capacity(entries.len());
+    for (idx, rep) in replies.iter().enumerate() {
+        if y + 72 >= bot_limit {
+            break;
+        }
+        let q_lines: Vec<String> = rep
+            .handwriting_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|q| text.wrap_text(&format!("Q: {q}"), 17.0, FontStyle::Mono, inner_w))
+            .unwrap_or_default();
+        let a_lines = text.wrap_text(&rep.reply_text, font_px, FontStyle::Sans, inner_w);
 
-    let mut cursor_y = top_limit;
-    for (desired_y, item) in &entries {
-        let (h, lines) = match item {
-            MarginItem::Reply(rep, _) => {
-                let lines = text.wrap_text(&rep.reply_text, font_px, FontStyle::Sans, inner_w);
-                let h = 38 + (lines.len().max(1) as u32) * line_h + 14;
-                (h, lines)
-            }
-            MarginItem::Waiting(_) | MarginItem::Thinking => (46u32, Vec::new()),
+        let q_block_h = if q_lines.is_empty() {
+            0
+        } else {
+            (q_lines.len() as u32) * 23 + 12
         };
-        let y = (*desired_y).max(cursor_y);
-        rects.push(Rect::new(margin_x, y, margin_w, h));
-        wrapped_texts.push(lines);
-        cursor_y = y + h + gap;
-    }
+        let a_block_h = (a_lines.len().max(1) as u32) * line_h;
+        let card_h = (46 + q_block_h + a_block_h + 18).min(bot_limit.saturating_sub(y));
+        let card = Rect::new(card_x, y, card_w, card_h);
 
-    if let Some(last) = rects.last() {
-        if last.bottom() > bot_limit {
-            let mut overflow = last.bottom() - bot_limit;
-            for i in (0..rects.len()).rev() {
-                if overflow == 0 {
+        canvas.fill_rect(card, 248);
+        canvas.stroke_rect(card, 2, 24);
+        canvas.fill_rect(Rect::new(card.x, card.y, 6, card.h), 18);
+
+        // Provider badge + #01 index
+        let badge_w = (text.measure_width(&rep.provider, 15.0, FontStyle::Mono) as u32 + 20)
+            .max(76)
+            .min(card.w.saturating_sub(80));
+        let badge_r = Rect::new(card.x + 16, card.y + 10, badge_w, 24);
+        canvas.fill_rect(badge_r, 18);
+        text.draw_text(
+            canvas,
+            (badge_r.x + 10) as i32,
+            (badge_r.y + 5) as i32,
+            &rep.provider,
+            15.0,
+            255,
+            FontStyle::Mono,
+            Some(badge_r),
+        );
+        let idx_tag = format!("#{:02}", idx + 1);
+        text.draw_text(
+            canvas,
+            (card.right() - 48) as i32,
+            (card.y + 13) as i32,
+            &idx_tag,
+            15.0,
+            100,
+            FontStyle::Mono,
+            Some(card),
+        );
+
+        let mut ty = card.y + 44;
+        if !q_lines.is_empty() {
+            for line in q_lines {
+                if ty + 22 > card.bottom() {
                     break;
                 }
-                let min_y = if i == 0 {
-                    top_limit
-                } else {
-                    rects[i - 1].bottom() + gap
-                };
-                let slack = rects[i].y.saturating_sub(min_y);
-                let shift = slack.min(overflow);
-                rects[i].y -= shift;
-                overflow -= shift;
+                text.draw_text(
+                    canvas,
+                    (card.x + 16) as i32,
+                    ty as i32,
+                    &line,
+                    17.0,
+                    70,
+                    FontStyle::Mono,
+                    Some(card),
+                );
+                ty += 23;
             }
-            if overflow > 0 {
-                let mut y = top_limit;
-                for r in &mut rects {
-                    r.y = y;
-                    y = y + r.h + gap;
-                }
-            }
+            canvas.draw_hline(card.x + 16, ty + 2, card.w - 32, 1, 185);
+            ty += 10;
         }
+
+        for line in a_lines {
+            if ty + line_h > card.bottom() + 4 {
+                break;
+            }
+            text.draw_text(
+                canvas,
+                (card.x + 16) as i32,
+                ty as i32,
+                &line,
+                font_px,
+                15,
+                FontStyle::Sans,
+                Some(card),
+            );
+            ty += line_h;
+        }
+
+        y = card.bottom() + gap;
     }
 
-    for ((_, item), (rect, lines)) in entries.into_iter().zip(rects.into_iter().zip(wrapped_texts))
-    {
-        if rect.y >= bot_limit {
-            continue;
-        }
-        let draw_rect = Rect::new(
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h.min(bot_limit.saturating_sub(rect.y)),
-        );
-        match item {
-            MarginItem::Reply(rep, num) => {
-                // Swiss Hardware reply card: subtle 246 fill, crisp 2px frame, 6px solid bar, mono index
-                canvas.fill_rect(draw_rect, 246);
-                canvas.stroke_rect(draw_rect, 2, 24);
-                canvas.fill_rect(Rect::new(draw_rect.x, draw_rect.y, 6, draw_rect.h), 18);
-
-                let badge_w = (text.measure_width(&rep.provider, 14.0, FontStyle::Mono) as u32
-                    + 18)
-                    .max(70)
-                    .min(draw_rect.w.saturating_sub(64));
-                let badge_rect = Rect::new(draw_rect.x + 14, draw_rect.y + 8, badge_w, 22);
-                canvas.fill_rect(badge_rect, 18);
-                text.draw_text(
-                    canvas,
-                    (badge_rect.x + 9) as i32,
-                    (badge_rect.y + 4) as i32,
-                    &rep.provider,
-                    14.0,
-                    255,
-                    FontStyle::Mono,
-                    Some(badge_rect),
-                );
-                let idx_tag = format!("#{num:02}");
-                text.draw_text(
-                    canvas,
-                    (draw_rect.right() - 44) as i32,
-                    (draw_rect.y + 11) as i32,
-                    &idx_tag,
-                    14.0,
-                    100,
-                    FontStyle::Mono,
-                    Some(draw_rect),
-                );
-
-                let mut ty = draw_rect.y + 38;
-                for line in lines {
-                    if ty + line_h > draw_rect.bottom() + 4 {
-                        break;
-                    }
-                    text.draw_text(
-                        canvas,
-                        (draw_rect.x + 14) as i32,
-                        ty as i32,
-                        &line,
-                        font_px,
-                        15,
-                        FontStyle::Sans,
-                        Some(draw_rect),
-                    );
-                    ty += line_h;
-                }
-            }
-            MarginItem::Waiting(qid) => {
-                let pill = Rect::new(draw_rect.x, draw_rect.y, 300.min(draw_rect.w), 44);
-                canvas.fill_rect(pill, 244);
-                canvas.stroke_rect(pill, 2, 24);
-                canvas.fill_rect(Rect::new(pill.x, pill.y, 6, pill.h), 18);
-                text.draw_text(
-                    canvas,
-                    (pill.x + 16) as i32,
-                    (pill.y + 12) as i32,
-                    &format!("AGENT WORKING... [{qid}]"),
-                    16.0,
-                    25,
-                    FontStyle::Mono,
-                    Some(pill),
-                );
-            }
-            MarginItem::Thinking => {
-                let pill = Rect::new(draw_rect.x, draw_rect.y, 220.min(draw_rect.w), 44);
-                canvas.fill_rect(pill, 244);
-                canvas.stroke_rect(pill, 2, 24);
-                canvas.fill_rect(Rect::new(pill.x, pill.y, 6, pill.h), 18);
-                text.draw_text(
-                    canvas,
-                    (pill.x + 16) as i32,
-                    (pill.y + 12) as i32,
-                    "THINKING...",
-                    16.5,
-                    25,
-                    FontStyle::Mono,
-                    Some(pill),
-                );
-            }
-        }
-    }
+    close_btn
 }
 
 fn draw_dashed_rect(canvas: &mut Canvas, r: Rect, color: u8) {

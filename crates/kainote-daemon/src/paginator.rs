@@ -7,13 +7,11 @@ use kainote_protocol::{
 };
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-// Safe viewport for the Swiss Hardware Reader (60px collapsible left rail + slim 64px top header, no bottom bar!).
+// Clean full-width book viewport for the Swiss Hardware Reader (comments live in the collapsible top-bar C overlay).
 const CONTENT_LEFT: u32 = 76;
 const CONTENT_TOP: u32 = 86;
 const CONTENT_BOTTOM: u32 = 1834;
-const CONTENT_WIDTH: u32 = MARGIN_DIVIDER_X - CONTENT_LEFT - 26; // 854px
-const MARGIN_LEFT: u32 = MARGIN_DIVIDER_X + 14;
-const MARGIN_WIDTH: u32 = DISPLAY_WIDTH - MARGIN_LEFT - 20; // 414px
+const CONTENT_WIDTH: u32 = DISPLAY_WIDTH - CONTENT_LEFT - 68; // 1260px full-width reading column
 
 pub struct RenderedPage {
     pub meta: PageMeta,
@@ -74,27 +72,6 @@ impl<'a> PageBuilder<'a> {
     fn init_page_chrome(&mut self) {
         self.canvas.clear(255);
         self.cursor_y = CONTENT_TOP;
-
-        if self.kind != DocKind::Sketch {
-            self.canvas.draw_dashed_vline(
-                MARGIN_DIVIDER_X,
-                CONTENT_TOP,
-                CONTENT_BOTTOM - CONTENT_TOP,
-                8,
-                10,
-                195,
-            );
-            self.text.draw_text(
-                &mut self.canvas,
-                MARGIN_LEFT as i32,
-                (CONTENT_TOP - 22) as i32,
-                "NOTES & INLINE REPLIES",
-                15.5,
-                145,
-                FontStyle::SansBold,
-                None,
-            );
-        }
 
         if self.pages.is_empty() && self.kind != DocKind::Sketch {
             let badge = self.category.badge();
@@ -203,7 +180,12 @@ impl<'a> PageBuilder<'a> {
             page,
             kind,
             bbox: Rect::new(CONTENT_LEFT, y_start, CONTENT_WIDTH, h),
-            margin_bbox: Rect::new(MARGIN_LEFT, y_start, MARGIN_WIDTH, h),
+            margin_bbox: Rect::new(
+                CONTENT_LEFT + CONTENT_WIDTH,
+                y_start,
+                DISPLAY_WIDTH.saturating_sub(CONTENT_LEFT + CONTENT_WIDTH),
+                h,
+            ),
             source_file,
             source_lines,
             text_excerpt: clean_excerpt,
