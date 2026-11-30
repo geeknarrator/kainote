@@ -152,6 +152,8 @@ enum Command {
     },
     /// Stop and remove the macOS LaunchAgent
     UninstallService,
+    /// Re-render all existing documents from source.txt using the latest full-width paginator layout
+    Rerender,
     /// Push sample documents (Plan, X Feed sample, DB/AI Paper, Sketchpad) for immediate testing
     Demo,
 }
@@ -420,6 +422,11 @@ fn main() -> Result<()> {
         }
         Command::InstallService { bind } => install_launchd_service(&bind, &data_dir),
         Command::UninstallService => uninstall_launchd_service(),
+        Command::Rerender => {
+            let (docs, pages) = store.rerender_all_docs()?;
+            println!("Re-rendered {docs} documents ({pages} full-width pages).");
+            Ok(())
+        }
         Command::Demo => {
             let seeded = store.seed_demo_docs()?;
             for r in seeded {

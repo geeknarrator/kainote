@@ -117,6 +117,76 @@ impl Store {
         })
     }
 
+    /// Re-paginates all existing documents on disk from their saved `source.txt` using the current
+    /// paginator layout (e.g. full-width book layout without static margin notes).
+    pub fn rerender_all_docs(&self) -> Result<(usize, usize)> {
+        let docs_dir = self.root.join("docs");
+        let mut docs_done = 0usize;
+        let mut total_pages = 0usize;
+        let Ok(entries) = fs::read_dir(&docs_dir) else {
+            return Ok((0, 0));
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let manifest_path = dir.join("manifest.json");
+            let source_path = dir.join("source.txt");
+            let Ok(manifest_raw) = fs::read_to_string(&manifest_path) else {
+                continue;
+            };
+            let Ok(mut manifest) = serde_json::from_str::<DocManifest>(&manifest_raw) else {
+                continue;
+            };
+            let content = fs::read_to_string(&source_path).unwrap_or_default();
+            let rendered = render_document(
+                &manifest.summary.title,
+                manifest.summary.category,
+                manifest.summary.kind,
+                &content,
+                manifest
+                    .summary
+                    .source_path
+                    .as_deref()
+                    .or(manifest.summary.source_url.as_deref()),
+            )?;
+
+            // Remove old page files so shrunk page counts leave no stale pages behind.
+            if let Ok(files) = fs::read_dir(&dir) {
+                for f in files.flatten() {
+                    let name = f.file_name();
+                    let s = name.to_string_lossy();
+                    if s.starts_with("page_") && (s.ends_with(".png") || s.ends_with(".rle")) {
+                        let _ = fs::remove_file(f.path());
+                    }
+                }
+            }
+
+            let mut page_metas = Vec::with_capacity(rendered.len());
+            for page in rendered {
+                fs::write(
+                    dir.join(format!("page_{:03}.png", page.meta.index)),
+                    &page.png_bytes,
+                )?;
+                fs::write(
+                    dir.join(format!("page_{:03}.rle", page.meta.index)),
+                    &page.rle_bytes,
+                )?;
+                page_metas.push(page.meta);
+            }
+
+            manifest.summary.page_count = page_metas.len();
+            manifest.summary.updated_at = Utc::now().to_rfc3339();
+            manifest.pages = page_metas;
+            fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+
+            docs_done += 1;
+            total_pages += manifest.summary.page_count;
+        }
+        Ok((docs_done, total_pages))
+    }
+
     pub fn list_docs(&self) -> Result<Vec<DocSummary>> {
         let mut docs = Vec::new();
         let docs_dir = self.root.join("docs");
