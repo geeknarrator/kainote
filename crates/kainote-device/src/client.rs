@@ -1,5 +1,5 @@
 use std::io::{Cursor, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -43,10 +43,17 @@ impl DaemonClient {
         body: Option<&[u8]>,
         timeout_secs: u64,
     ) -> Result<(u16, Vec<u8>)> {
-        let mut stream = TcpStream::connect(&self.host_port)
+        let addr = self
+            .host_port
+            .to_socket_addrs()
+            .with_context(|| format!("invalid daemon address {}", self.host_port))?
+            .next()
+            .with_context(|| format!("could not resolve daemon address {}", self.host_port))?;
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(2000))
             .with_context(|| format!("failed to connect to daemon at {}", self.host_port))?;
+        let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
 
         let mut req = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
@@ -105,11 +112,21 @@ impl DaemonClient {
     }
 
     pub fn get_manifest(&self, doc_id: &str) -> Result<DocManifest> {
+        let cache_dir = std::path::Path::new("/tmp/kainote_pages");
+        let cache_file = cache_dir.join(format!("{doc_id}_manifest.json"));
+        if let Ok(raw) = std::fs::read(&cache_file) {
+            if let Ok(manifest) = serde_json::from_slice::<DocManifest>(&raw) {
+                return Ok(manifest);
+            }
+        }
         let (status, body) = self.request("GET", &format!("/docs/{doc_id}/manifest"), None, 15)?;
         if status != 200 {
             bail!("GET /docs/{doc_id}/manifest returned HTTP {status}");
         }
-        Ok(serde_json::from_slice(&body)?)
+        let manifest: DocManifest = serde_json::from_slice(&body)?;
+        let _ = std::fs::create_dir_all(cache_dir);
+        let _ = std::fs::write(&cache_file, &body);
+        Ok(manifest)
     }
 
     /// Ultra-fast page loader:

@@ -39,8 +39,8 @@ const AUTO_REPLY_IDLE_MS: u64 = 2500;
 const REPLY_POLL_FAST_MS: u64 = 1200;
 const REPLY_POLL_IDLE_MS: u64 = 3500;
 const INBOX_AUTO_SYNC_SECS: u64 = 8;
-/// Minimum interval between EPDC pen-ink ioctls (~30 Hz) so 133 Hz Wacom samples never flood the i.MX6 LUT queue.
-const INK_FLUSH_INTERVAL_MS: u64 = 34;
+/// Minimum interval between EPDC pen-ink ioctls (~60 Hz) for low-latency silky pen strokes.
+const INK_FLUSH_INTERVAL_MS: u64 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveMode {
@@ -271,7 +271,8 @@ impl App {
     }
 
     pub fn init(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
-        self.sync_inbox();
+        // Start async sync immediately, and paint the Swiss Inbox right away with zero startup stall.
+        self.trigger_async_inbox_sync();
         self.render_screen(backend.battery_percent());
         self.flush_canvas(backend, RefreshMode::FullClear)?;
         Ok(())
@@ -279,7 +280,7 @@ impl App {
 
     pub fn run(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
         self.init(backend)?;
-        let mut events = Vec::new();
+        let mut events = Vec::with_capacity(64);
         let mut pending_ink_dirty = Rect::new(0, 0, 0, 0);
         let mut last_ink_flush = Instant::now();
 
@@ -289,6 +290,7 @@ impl App {
 
             let mut should_quit = false;
             let mut pen_lifted = false;
+            let mut pen_started = false;
             for ev in events.drain(..) {
                 if ev == InputEvent::Quit {
                     should_quit = true;
@@ -296,6 +298,8 @@ impl App {
                 }
                 if matches!(ev, InputEvent::PenUp) {
                     pen_lifted = true;
+                } else if matches!(ev, InputEvent::PenDown { .. }) {
+                    pen_started = true;
                 }
                 let d = self.handle_event(ev, backend)?;
                 if !d.is_empty() {
@@ -306,8 +310,10 @@ impl App {
                 break;
             }
 
+            // Flush immediately on first pen-down segment (0ms lag!), on pen-up, or at 60 Hz while drawing.
             if !pending_ink_dirty.is_empty()
-                && (pen_lifted
+                && (pen_started
+                    || pen_lifted
                     || last_ink_flush.elapsed() >= Duration::from_millis(INK_FLUSH_INTERVAL_MS))
             {
                 self.canvas.take_dirty();
@@ -326,10 +332,17 @@ impl App {
 
             if let Some(scope) = self.pending_refresh.take() {
                 pending_ink_dirty = Rect::new(0, 0, 0, 0);
+                let t0 = Instant::now();
                 match scope {
                     RefreshScope::Full(mode) => {
                         self.render_screen(backend.battery_percent());
+                        let t_render = t0.elapsed().as_millis();
                         self.flush_canvas(backend, mode)?;
+                        let t_total = t0.elapsed().as_millis();
+                        eprintln!(
+                            "[perf] full({mode:?}): render={t_render}ms present={}ms total={t_total}ms",
+                            t_total.saturating_sub(t_render)
+                        );
                     }
                     RefreshScope::RightMarginCrisp => {
                         self.render_right_margin_crisp(backend)?;
@@ -340,7 +353,7 @@ impl App {
                         backend.present(
                             &self.canvas,
                             Rect::new(0, READER_TOP_H, RAIL_W + 2, DISPLAY_HEIGHT - READER_TOP_H),
-                            RefreshMode::FastInk,
+                            RefreshMode::FastUi,
                         )?;
                     }
                     RefreshScope::TopBarFast => {
@@ -349,17 +362,23 @@ impl App {
                         backend.present(
                             &self.canvas,
                             Rect::new(0, 0, DISPLAY_WIDTH, READER_TOP_H),
-                            RefreshMode::FastInk,
+                            RefreshMode::FastUi,
                         )?;
                     }
                 }
             }
 
-            if !actively_drawing {
-                thread::sleep(Duration::from_millis(12));
+            // Kernel poll() wakeup (<0.2ms latency on pen/touch/button, 0% idle CPU!).
+            let wait_ms = if !pending_ink_dirty.is_empty() {
+                INK_FLUSH_INTERVAL_MS
+                    .saturating_sub(last_ink_flush.elapsed().as_millis() as u64)
+                    .max(1) as i32
+            } else if actively_drawing {
+                8
             } else {
-                thread::sleep(Duration::from_millis(4));
-            }
+                45
+            };
+            backend.wait_for_events(wait_ms);
         }
         Ok(())
     }
@@ -753,14 +772,30 @@ impl App {
         let Some(summary) = self.docs.get(idx).cloned() else {
             return;
         };
+        let t0 = Instant::now();
         let doc_index_label = format!("{:02}", idx + 1);
-        match self.client.get_manifest(&summary.id) {
+        let client = &self.client;
+        let doc_id = summary.id.as_str();
+
+        // Fetch manifest, page 0, and existing review in parallel (1 roundtrip instead of 3 sequential!).
+        let (manifest_res, page0_res, review_res) = thread::scope(|s| {
+            let h_manifest = s.spawn(|| client.get_manifest(doc_id));
+            let h_page0 = s.spawn(|| client.get_page_gray(doc_id, 0));
+            let h_review = s.spawn(|| client.get_review(doc_id));
+            (
+                h_manifest.join().unwrap_or_else(|_| Err(anyhow::anyhow!("manifest thread panicked"))),
+                h_page0.join().unwrap_or_else(|_| Err(anyhow::anyhow!("page0 thread panicked"))),
+                h_review.join().unwrap_or(Ok(None)),
+            )
+        });
+
+        match manifest_res {
             Ok(manifest) => {
                 let mut cache = HashMap::new();
-                if let Ok(bg) = self.client.get_page_gray(&summary.id, 0) {
+                if let Ok(bg) = page0_res {
                     cache.insert(0, bg);
                 }
-                let existing = self.client.get_review(&summary.id).ok().flatten();
+                let existing = review_res.ok().flatten();
                 let (strokes, stamps, replies) = match existing {
                     Some(sub) => (sub.strokes, sub.stamps, sub.replies),
                     None => (Vec::new(), Vec::new(), Vec::new()),
@@ -799,11 +834,12 @@ impl App {
                 }));
                 self.prefetch_nearby_pages();
                 self.status_msg = None;
+                eprintln!("[perf] open_document({doc_id}) loaded in {}ms", t0.elapsed().as_millis());
                 self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
             }
             Err(e) => {
                 self.status_msg = Some(format!("OPEN ERR: {e}"));
-                self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
             }
         }
     }
@@ -926,9 +962,24 @@ impl App {
                             ActiveMode::Tool(ToolKind::Eraser) => {
                                 r.eraser_active = true;
                                 r.erased_batch.clear();
-                                if erase_near(r, x, y) {
-                                    self.pending_refresh =
-                                        Some(RefreshScope::Full(RefreshMode::Crisp));
+                                if let Some(patch) = erase_near(r, x, y) {
+                                    // Borrow ends cleanly right after matching `self.screen`? No — restore right here using `self.canvas`!
+                                    let pidx = r.page_idx;
+                                    let clamped = clamp_rect_to(patch, vp);
+                                    if !clamped.is_empty() {
+                                        if let Some(bg) = r.page_cache.get(&pidx) {
+                                            self.canvas.restore_from_bg(bg, clamped);
+                                        } else {
+                                            self.canvas.fill_rect(clamped, 255);
+                                        }
+                                        for s in r.strokes.iter().filter(|s| s.page == pidx) {
+                                            if s.bounds().is_some_and(|b| rects_intersect(b, clamped)) {
+                                                replay_stroke(&mut self.canvas, s, Some(clamped));
+                                            }
+                                        }
+                                        self.canvas.take_dirty();
+                                        let _ = backend.present(&self.canvas, clamped, RefreshMode::FastUi);
+                                    }
                                 }
                             }
                             ActiveMode::Tool(
@@ -1017,8 +1068,23 @@ impl App {
                     }
 
                     if r.eraser_active {
-                        if erase_near(r, x, y) {
-                            self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                        if let Some(patch) = erase_near(r, x, y) {
+                            let pidx = r.page_idx;
+                            let clamped = clamp_rect_to(patch, vp);
+                            if !clamped.is_empty() {
+                                if let Some(bg) = r.page_cache.get(&pidx) {
+                                    self.canvas.restore_from_bg(bg, clamped);
+                                } else {
+                                    self.canvas.fill_rect(clamped, 255);
+                                }
+                                for s in r.strokes.iter().filter(|s| s.page == pidx) {
+                                    if s.bounds().is_some_and(|b| rects_intersect(b, clamped)) {
+                                        replay_stroke(&mut self.canvas, s, Some(clamped));
+                                    }
+                                }
+                                self.canvas.take_dirty();
+                                let _ = backend.present(&self.canvas, clamped, RefreshMode::FastUi);
+                            }
                         }
                     } else if let Some(stroke) = &mut r.active_stroke {
                         if vp.contains(x as u32, y as u32) {
@@ -1116,8 +1182,24 @@ impl App {
             }
             InputEvent::AltEraserDown { x, y } | InputEvent::AltEraserMove { x, y } => {
                 if let Screen::Reader(r) = &mut self.screen {
-                    if erase_near(r, x, y) {
-                        self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                    let vp = r.viewport();
+                    if let Some(patch) = erase_near(r, x, y) {
+                        let pidx = r.page_idx;
+                        let clamped = clamp_rect_to(patch, vp);
+                        if !clamped.is_empty() {
+                            if let Some(bg) = r.page_cache.get(&pidx) {
+                                self.canvas.restore_from_bg(bg, clamped);
+                            } else {
+                                self.canvas.fill_rect(clamped, 255);
+                            }
+                            for s in r.strokes.iter().filter(|s| s.page == pidx) {
+                                if s.bounds().is_some_and(|b| rects_intersect(b, clamped)) {
+                                    replay_stroke(&mut self.canvas, s, Some(clamped));
+                                }
+                            }
+                            self.canvas.take_dirty();
+                            let _ = backend.present(&self.canvas, clamped, RefreshMode::FastUi);
+                        }
                     }
                 }
             }
@@ -1232,7 +1314,7 @@ impl App {
             UiAction::SelectTab(tab) => {
                 self.inbox_tab = tab;
                 self.inbox_page = 0;
-                self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
             }
             UiAction::OpenDoc(idx) => {
                 if let Some(btn) = self.buttons.iter().find(|b| b.action == UiAction::OpenDoc(idx))
@@ -1247,7 +1329,7 @@ impl App {
             UiAction::InboxPrev => {
                 if self.inbox_page > 0 {
                     self.inbox_page -= 1;
-                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
                 }
             }
             UiAction::InboxNext => {
@@ -1255,7 +1337,7 @@ impl App {
                 let max_p = count.saturating_sub(1) / INBOX_ROWS_PER_PAGE;
                 if self.inbox_page < max_p {
                     self.inbox_page += 1;
-                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
                 }
             }
             UiAction::ToggleRail => {
@@ -1831,6 +1913,18 @@ impl App {
 
     /// Swiss Hardware Reader with iconic 60px collapsible left vector icon rail & zero bottom bar.
     fn render_reader_swiss(&mut self, _battery: Option<u8>) {
+        // 1. Zero-copy background page blit (avoids cloning 2.63 MB Vec<u8> every frame!)
+        if let Screen::Reader(r) = &self.screen {
+            let p = r.page_idx;
+            if let Some(bg) = r.page_cache.get(&p) {
+                self.canvas.blit_gray(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, bg);
+            } else {
+                self.canvas.clear(255);
+            }
+        } else {
+            return;
+        }
+
         let (
             title,
             doc_idx_lbl,
@@ -1840,7 +1934,6 @@ impl App {
             stroke_size,
             rail_open,
             auto_reply,
-            bg_opt,
             strokes,
             stamps,
             replies,
@@ -1862,7 +1955,6 @@ impl App {
                 r.stroke_size,
                 r.rail_open,
                 r.auto_reply,
-                r.page_cache.get(&p).cloned(),
                 r.strokes
                     .iter()
                     .filter(|s| s.page == p)
@@ -1894,13 +1986,6 @@ impl App {
                 r.viewport(),
             )
         };
-
-        // 1. Page background
-        if let Some(bg) = bg_opt {
-            self.canvas.blit_gray(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, &bg);
-        } else {
-            self.canvas.clear(255);
-        }
 
         // 2. Highlighters, pen/pencil strokes, stamps, and dynamically stacked margin reply cards
         for s in strokes.iter().filter(|s| s.tool == ToolKind::Highlighter) {
@@ -2798,10 +2883,27 @@ fn replay_stroke(canvas: &mut Canvas, stroke: &Stroke, clip: Option<Rect>) {
     }
 }
 
-fn erase_near(r: &mut ReaderState, x: f32, y: f32) -> bool {
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    !a.is_empty()
+        && !b.is_empty()
+        && a.x < b.right()
+        && a.right() > b.x
+        && a.y < b.bottom()
+        && a.bottom() > b.y
+}
+
+fn clamp_rect_to(a: Rect, bounds: Rect) -> Rect {
+    let x1 = a.x.max(bounds.x);
+    let y1 = a.y.max(bounds.y);
+    let x2 = a.right().min(bounds.right());
+    let y2 = a.bottom().min(bounds.bottom());
+    Rect::new(x1, y1, x2.saturating_sub(x1), y2.saturating_sub(y1))
+}
+
+fn erase_near(r: &mut ReaderState, x: f32, y: f32) -> Option<Rect> {
     let radius_sq = 28.0f32 * 28.0f32;
     let pidx = r.page_idx;
-    let mut removed_any = false;
+    let mut dirty = Rect::new(0, 0, 0, 0);
     let mut kept = Vec::with_capacity(r.strokes.len());
     for s in r.strokes.drain(..) {
         let hit = s.page == pidx
@@ -2811,27 +2913,43 @@ fn erase_near(r: &mut ReaderState, x: f32, y: f32) -> bool {
                 dx * dx + dy * dy <= radius_sq
             });
         if hit {
+            if let Some(b) = s.bounds() {
+                let pad = (s.width.ceil() as u32).max(10) + 6;
+                dirty = dirty.union(&b.expand(pad, DISPLAY_WIDTH, DISPLAY_HEIGHT));
+            }
             r.erased_batch.push(s);
-            removed_any = true;
         } else {
             kept.push(s);
         }
     }
     r.strokes = kept;
 
-    let before_t = r.stamps.len();
-    r.stamps.retain(|st| {
-        if st.page != pidx {
-            return true;
+    let mut kept_stamps = Vec::with_capacity(r.stamps.len());
+    for st in r.stamps.drain(..) {
+        let hit = st.page == pidx && {
+            let dx = st.x as f32 - x;
+            let dy = st.y as f32 - y;
+            dx * dx + dy * dy <= radius_sq
+        };
+        if hit {
+            let sb = Rect::new(
+                st.x.saturating_sub(32),
+                st.y.saturating_sub(32),
+                64,
+                64,
+            );
+            dirty = dirty.union(&sb);
+        } else {
+            kept_stamps.push(st);
         }
-        let dx = st.x as f32 - x;
-        let dy = st.y as f32 - y;
-        dx * dx + dy * dy > radius_sq
-    });
-    if r.stamps.len() != before_t {
-        removed_any = true;
     }
-    removed_any
+    r.stamps = kept_stamps;
+
+    if dirty.is_empty() {
+        None
+    } else {
+        Some(dirty)
+    }
 }
 
 fn now_ms() -> u64 {

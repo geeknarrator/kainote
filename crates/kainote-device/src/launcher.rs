@@ -107,7 +107,7 @@ pub fn run_boot_launcher(backend: &mut dyn PlatformBackend) -> Result<BootChoice
             return Ok(selected);
         }
 
-        thread::sleep(Duration::from_millis(25));
+        backend.wait_for_events(50);
     }
 
     Ok(BootChoice::Kainote)
