@@ -23,8 +23,12 @@ pub fn install_launchd_service(bind: &str, data_dir: &Path) -> Result<()> {
     let stdout_log = logs_dir.join("kainote-daemon.log");
     let stderr_log = logs_dir.join("kainote-daemon.err.log");
 
-    // Preserve API keys from current shell environment if present (config.toml is also read automatically).
-    let mut env_xml = String::new();
+    // Ensure Homebrew / usr/local / cargo bins are in PATH under launchd so local CLI agents (`claude`, `gemini`, `codex`) work seamlessly.
+    let mut env_xml = format!(
+        "        <key>PATH</key>\n        <string>{}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>\n        <key>HOME</key>\n        <string>{}</string>\n",
+        xml_escape(&home),
+        xml_escape(&home),
+    );
     for var in ["ANTHROPIC_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "KAINOTE_TOKEN"] {
         if let Ok(val) = std::env::var(var) {
             if !val.trim().is_empty() {
