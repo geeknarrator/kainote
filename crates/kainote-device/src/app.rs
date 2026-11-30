@@ -36,7 +36,6 @@ const COMMENTS_OVERLAY_RECT: Rect = Rect::new(
     DISPLAY_HEIGHT - READER_TOP_H - 28,
 );
 
-const AUTO_REPLY_IDLE_MS: u64 = 2500;
 const REPLY_POLL_FAST_MS: u64 = 1200;
 const REPLY_POLL_IDLE_MS: u64 = 3500;
 const INBOX_AUTO_SYNC_SECS: u64 = 8;
@@ -137,6 +136,7 @@ struct PendingAsk {
 struct QueuedMarginNote {
     question_id: String,
     page: usize,
+    anchor_y: u32,
 }
 
 struct SelectionState {
@@ -170,11 +170,9 @@ struct ReaderState {
     stroke_size: StrokeSize,
     /// Iconic reMarkable collapsible left vector icon rail (false = 100% pure paper!).
     rail_open: bool,
-    /// Collapsible right-side AI Comments overlay (opened/closed via the top-bar `C` badge).
+    /// Collapsible right-side AI Comments overlay (opened/closed via the top-bar `C` badge or right-gutter `C` pins).
     comments_open: bool,
-    auto_reply: bool,
     answered_stroke_ids: HashSet<String>,
-    last_pen_up: Option<Instant>,
     pending_ask: Option<PendingAsk>,
     queued_notes: Vec<QueuedMarginNote>,
     last_reply_poll: Instant,
@@ -216,7 +214,6 @@ enum UiAction {
     ToggleRail,
     ToggleComments,
     BackToInbox,
-    ToggleAutoReply,
     AskNow,
     ExportNotes,
     // Left vector icon rail tools
@@ -469,24 +466,24 @@ impl App {
                                 }
                                 r.replies.push(reply);
                                 if r.page_idx == page {
-                                    self.pending_refresh = Some(if r.comments_open || !r.rail_open {
-                                        RefreshScope::Full(RefreshMode::FastUi)
-                                    } else {
-                                        RefreshScope::TopBarFast
-                                    });
+                                    r.comments_open = true;
+                                    self.pending_refresh =
+                                        Some(RefreshScope::Full(RefreshMode::FastUi));
                                 }
                             } else if let Some(qid) = resp.pending_question_id {
-                                let _ = (anchor_y, resp.pending_rect);
+                                let y = resp
+                                    .pending_rect
+                                    .map(|pr| pr.y)
+                                    .unwrap_or(anchor_y)
+                                    .max(READER_TOP_H + 16);
                                 r.queued_notes.push(QueuedMarginNote {
                                     question_id: qid,
                                     page,
+                                    anchor_y: y,
                                 });
                                 if r.page_idx == page {
-                                    self.pending_refresh = Some(if r.comments_open || !r.rail_open {
-                                        RefreshScope::Full(RefreshMode::FastUi)
-                                    } else {
-                                        RefreshScope::TopBarFast
-                                    });
+                                    self.pending_refresh =
+                                        Some(RefreshScope::Full(RefreshMode::FastUi));
                                 }
                             }
                         }
@@ -552,33 +549,12 @@ impl App {
                         r.replies.push(rep);
                     }
                     if touched_current_page {
-                        self.pending_refresh = Some(if r.comments_open || !r.rail_open {
-                            RefreshScope::Full(RefreshMode::FastUi)
-                        } else {
-                            RefreshScope::TopBarFast
-                        });
+                        // Automatically open the collapsible Comment Overlay when the agent's answer arrives!
+                        r.comments_open = true;
+                        self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
                     }
                 }
             }
-        }
-
-        let should_auto_ask = if let Screen::Reader(r) = &self.screen {
-            let pending_strokes = collect_unanswered_strokes(r);
-            r.auto_reply
-                && r.pending_ask.is_none()
-                && r.active_stroke.is_none()
-                && r.selection.is_none()
-                && !r.eraser_active
-                && r.last_pen_up
-                    .map(|t| t.elapsed() >= Duration::from_millis(AUTO_REPLY_IDLE_MS))
-                    .unwrap_or(false)
-                && is_meaningful_ink(&pending_strokes)
-        } else {
-            false
-        };
-
-        if should_auto_ask {
-            self.trigger_inline_ask(None, backend)?;
         }
 
         Ok(())
@@ -593,16 +569,20 @@ impl App {
             return Ok(());
         };
         if r.pending_ask.is_some() {
+            self.status_msg = Some("AGENT ALREADY WORKING ON YOUR QUESTION...".into());
+            self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
             return Ok(());
         }
-        let new_strokes = explicit_strokes.unwrap_or_else(|| collect_unanswered_strokes(r));
+        let new_strokes =
+            explicit_strokes.unwrap_or_else(|| collect_recent_unasked_cluster(r));
         if new_strokes.is_empty() {
-            self.status_msg = Some("WRITE A NOTE OR LASSO STROKES FIRST, THEN TAP ✦".into());
-            self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+            self.status_msg = Some(
+                "WRITE A NOTE (OR LASSO OLD NOTES), THEN TAP [ASK AI]".into(),
+            );
+            self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
             return Ok(());
         }
 
-        r.last_pen_up = None;
         let doc_id = r.manifest.summary.id.clone();
         let page = r.page_idx;
 
@@ -612,7 +592,7 @@ impl App {
                 s_bounds = s_bounds.union(&b);
             }
         }
-        let anchor_y = s_bounds.y.max(READER_TOP_H + 14);
+        let anchor_y = s_bounds.y.max(READER_TOP_H + 16);
 
         let all_page_strokes: Vec<Stroke> = r
             .strokes
@@ -653,12 +633,9 @@ impl App {
             anchor_y,
             rx,
         });
-        let open_or_collapsed = r.comments_open || !r.rail_open;
-        self.pending_refresh = Some(if open_or_collapsed {
-            RefreshScope::Full(RefreshMode::FastUi)
-        } else {
-            RefreshScope::TopBarFast
-        });
+        self.status_msg = None;
+        // Full FastUi refresh immediately shows BOTH the right-gutter `C...` pin AND the top thinking strip!
+        self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
         Ok(())
     }
 
@@ -762,9 +739,7 @@ impl App {
                     stroke_size: StrokeSize::Medium,
                     rail_open: true,
                     comments_open: false,
-                    auto_reply: true,
                     answered_stroke_ids,
-                    last_pen_up: None,
                     pending_ask: None,
                     queued_notes: Vec::new(),
                     last_reply_poll: Instant::now(),
@@ -954,7 +929,6 @@ impl App {
                                     Some(vp),
                                 );
                                 r.active_stroke = Some(stroke);
-                                r.last_pen_up = None;
                                 if !dirty.is_empty() {
                                     ink_dirty = ink_dirty.union(&dirty);
                                 }
@@ -1118,14 +1092,9 @@ impl App {
                     }
                     if let Some(stroke) = r.active_stroke.take() {
                         if !stroke.points.is_empty() {
-                            let triggers_reply =
-                                matches!(stroke.tool, ToolKind::Pen | ToolKind::Pencil);
                             r.strokes.push(stroke.clone());
                             r.undo_stack.push(UndoOp::AddStroke(stroke));
                             r.redo_stack.clear();
-                            if triggers_reply {
-                                r.last_pen_up = Some(Instant::now());
-                            }
                         }
                     }
                 }
@@ -1310,13 +1279,6 @@ impl App {
                 self.trigger_async_inbox_sync();
                 self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
             }
-            UiAction::ToggleAutoReply => {
-                if let Screen::Reader(r) = &mut self.screen {
-                    r.auto_reply = !r.auto_reply;
-                    self.status_msg = None;
-                    self.pending_refresh = Some(RefreshScope::TopBarFast);
-                }
-            }
             UiAction::AskNow => {
                 self.trigger_inline_ask(None, backend)?;
             }
@@ -1424,7 +1386,6 @@ impl App {
                     r.replies.retain(|rep| rep.page != pidx);
                     r.queued_notes.retain(|q| q.page != pidx);
                     r.selection = None;
-                    r.last_pen_up = None;
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                 }
             }
@@ -1434,7 +1395,6 @@ impl App {
                         r.page_idx -= 1;
                         r.comments_open = false;
                         r.selection = None;
-                        r.last_pen_up = None;
                         self.ensure_current_page_loaded();
                         self.status_msg = None;
                         self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
@@ -1447,7 +1407,6 @@ impl App {
                         r.page_idx += 1;
                         r.comments_open = false;
                         r.selection = None;
-                        r.last_pen_up = None;
                         self.ensure_current_page_loaded();
                         self.status_msg = None;
                         self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
@@ -1893,11 +1852,11 @@ impl App {
             stroke_size,
             rail_open,
             comments_open,
-            auto_reply,
             strokes,
             stamps,
             replies,
             queued,
+            pending_y,
             is_loading,
             sel_bounds,
             vp,
@@ -1912,8 +1871,12 @@ impl App {
                 .filter(|q| q.page == p)
                 .cloned()
                 .collect();
-            let loading = r.pending_ask.as_ref().is_some_and(|pa| pa.page == p)
-                || !page_queued.is_empty();
+            let pending_y = r
+                .pending_ask
+                .as_ref()
+                .filter(|pa| pa.page == p)
+                .map(|pa| pa.anchor_y);
+            let loading = pending_y.is_some() || !page_queued.is_empty();
             (
                 r.manifest.summary.title.clone(),
                 r.doc_index_label.clone(),
@@ -1923,7 +1886,6 @@ impl App {
                 r.stroke_size,
                 r.rail_open,
                 r.comments_open,
-                r.auto_reply,
                 r.strokes
                     .iter()
                     .filter(|s| s.page == p)
@@ -1940,6 +1902,7 @@ impl App {
                     .cloned()
                     .collect::<Vec<_>>(),
                 page_queued,
+                pending_y,
                 loading,
                 r.selection
                     .as_ref()
@@ -2013,7 +1976,6 @@ impl App {
                 &title,
                 page_idx,
                 page_count,
-                auto_reply,
                 replies.len(),
                 is_loading,
                 comments_open,
@@ -2021,15 +1983,21 @@ impl App {
             );
             self.draw_reader_left_rail(mode, stroke_size, true);
 
-            if let Some(msg) = &self.status_msg {
-                let toast = Rect::new(RAIL_W + 16, READER_TOP_H + 8, DISPLAY_WIDTH - RAIL_W - 32, 36);
-                self.canvas.fill_rect(toast, 22);
+            // Show unmistakable in-progress strip when an agent is working (or any status toast)
+            let banner_msg: Option<String> = if is_loading && !comments_open {
+                Some("[C] AGENT THINKING... ANSWER WILL POP UP AUTOMATICALLY".into())
+            } else {
+                self.status_msg.clone()
+            };
+            if let Some(msg) = banner_msg {
+                let toast = Rect::new(RAIL_W + 16, READER_TOP_H + 8, DISPLAY_WIDTH - RAIL_W - 84, 38);
+                self.canvas.fill_rect(toast, 18);
                 self.text.draw_text(
                     &mut self.canvas,
                     (toast.x + 14) as i32,
-                    (toast.y + 8) as i32,
-                    msg,
-                    18.5,
+                    (toast.y + 9) as i32,
+                    &msg,
+                    18.0,
                     255,
                     FontStyle::Mono,
                     Some(toast),
@@ -2046,7 +2014,7 @@ impl App {
             });
 
             if is_loading || !replies.is_empty() || comments_open {
-                let c_pill = Rect::new(DISPLAY_WIDTH - 208, 10, 86, 40);
+                let c_pill = Rect::new(DISPLAY_WIDTH - 216, 10, 96, 40);
                 let label = if is_loading {
                     "C ...".to_string()
                 } else if comments_open {
@@ -2076,7 +2044,7 @@ impl App {
             );
         }
 
-        // 4. Collapsible AI Comments Overlay (ONLY visible when toggled open via the top-bar `C` icon!)
+        // 4. Right-gutter inline `C` comment pins (when overlay is collapsed) OR full Collapsible Comment Overlay!
         if comments_open {
             let close_btn = draw_comments_overlay(
                 &mut self.canvas,
@@ -2090,6 +2058,22 @@ impl App {
                 rect: close_btn,
                 action: UiAction::ToggleComments,
             });
+        } else {
+            let pin_rects = draw_gutter_comment_pins(
+                &mut self.canvas,
+                &self.text,
+                &strokes,
+                &replies,
+                &queued,
+                pending_y,
+                if rail_open { READER_TOP_H + 54 } else { 66 },
+            );
+            for pin in pin_rects {
+                self.buttons.push(UiButton {
+                    rect: pin,
+                    action: UiAction::ToggleComments,
+                });
+            }
         }
     }
 
@@ -2099,7 +2083,6 @@ impl App {
             title,
             page_idx,
             page_count,
-            auto_reply,
             reply_count,
             is_loading,
             comments_open,
@@ -2117,7 +2100,6 @@ impl App {
                 r.manifest.summary.title.clone(),
                 p,
                 r.manifest.pages.len().max(1),
-                r.auto_reply,
                 reply_count,
                 is_loading,
                 r.comments_open,
@@ -2130,7 +2112,6 @@ impl App {
                 &title,
                 page_idx,
                 page_count,
-                auto_reply,
                 reply_count,
                 is_loading,
                 comments_open,
@@ -2158,7 +2139,6 @@ impl App {
         title: &str,
         page_idx: usize,
         page_count: usize,
-        auto_reply: bool,
         reply_count: usize,
         is_loading: bool,
         comments_open: bool,
@@ -2184,7 +2164,7 @@ impl App {
         let header_title = format!("{doc_idx_lbl} / {}", title.to_ascii_uppercase());
         let fit = self
             .text
-            .fit_text(&header_title, 20.0, FontStyle::Mono, 780.0);
+            .fit_text(&header_title, 20.0, FontStyle::Mono, 790.0);
         self.text.draw_text(
             &mut self.canvas,
             (RAIL_W + 18) as i32,
@@ -2196,8 +2176,18 @@ impl App {
             None,
         );
 
-        // Collapsible `C` Comment Badge: shows `C ...` while loading, `C N` when answers are ready, `C x` when open!
-        let c_rect = Rect::new(894, 12, 98, 40);
+        // Pull-based [ASK AI] hardware button with crisp vector spark icon right in the top bar!
+        self.draw_swiss_icon_label_btn_opt(
+            Rect::new(882, 12, 150, 40),
+            Icon::SparkAi,
+            if is_loading { "ASKING" } else { "ASK AI" },
+            is_loading,
+            UiAction::AskNow,
+            register,
+        );
+
+        // Collapsible `C` Comment Badge right next to ASK AI (`C ...` loading, `C 1` ready, `C x` open)
+        let c_rect = Rect::new(1044, 12, 98, 40);
         let c_label = if is_loading {
             "C ...".to_string()
         } else if comments_open {
@@ -2210,8 +2200,8 @@ impl App {
         let c_active = is_loading || comments_open || reply_count > 0;
         self.draw_swiss_pill_opt(c_rect, &c_label, c_active, UiAction::ToggleComments, register);
 
-        // Right cluster: Page pill [01 / 23], AUTO toggle, EXPORT icon
-        let page_pill = Rect::new(1006, 14, 114, 36);
+        // Right cluster: Page pill [01 / 23] + EXPORT icon
+        let page_pill = Rect::new(1154, 14, 114, 36);
         self.canvas.fill_rect(page_pill, 18);
         let p_txt = format!("{:02} / {:02}", page_idx + 1, page_count);
         let pw = self.text.measure_width(&p_txt, 18.0, FontStyle::Mono);
@@ -2226,15 +2216,7 @@ impl App {
             Some(page_pill),
         );
 
-        self.draw_swiss_pill_opt(
-            Rect::new(1134, 12, 138, 40),
-            if auto_reply { "AUTO ●" } else { "AUTO ○" },
-            auto_reply,
-            UiAction::ToggleAutoReply,
-            register,
-        );
-
-        let exp_r = Rect::new(1284, 12, 106, 40);
+        let exp_r = Rect::new(1280, 12, 108, 40);
         self.draw_swiss_icon_label_btn_opt(
             exp_r,
             Icon::Export,
@@ -2635,7 +2617,7 @@ fn draw_comments_overlay(
     // 2. Empty state
     if replies.is_empty() && !is_loading {
         let hint_lines = text.wrap_text(
-            "Write a question or circle a passage anywhere on this page and pause ~2.5s (or tap the spark icon / Lasso ASK AI). The top-bar C badge will show loading and hold your agent replies here.",
+            "Write a question anywhere on this page and tap [ASK AI] in the top bar (or Lasso-circle any specific note -> ASK AI). Unasked personal notes are left untouched.",
             21.0,
             FontStyle::Sans,
             inner_w,
@@ -2762,6 +2744,76 @@ fn draw_comments_overlay(
     close_btn
 }
 
+/// Draws crisp, non-overlapping `C1` / `C2` / `C...` comment pins in the pristine 60px right gutter
+/// (`x = 1344..1398`, outside the 1260px text column) aligned vertically with each asked note.
+fn draw_gutter_comment_pins(
+    canvas: &mut Canvas,
+    text: &TextRenderer,
+    page_strokes: &[Stroke],
+    replies: &[InlineReply],
+    queued: &[QueuedMarginNote],
+    pending_y: Option<u32>,
+    top_limit: u32,
+) -> Vec<Rect> {
+    let mut pins: Vec<(u32, String, bool)> = Vec::new();
+    for (idx, rep) in replies.iter().enumerate() {
+        // Prefer the exact vertical center of the strokes this reply answered, falling back to placement.y.
+        let y = compute_strokes_bounds(page_strokes, &rep.stroke_ids)
+            .map(|b| b.y)
+            .unwrap_or(rep.placement.y)
+            .max(top_limit);
+        pins.push((y, format!("C{}", idx + 1), false));
+    }
+    for q in queued {
+        pins.push((q.anchor_y.max(top_limit), "C..".to_string(), true));
+    }
+    if let Some(py) = pending_y {
+        pins.push((py.max(top_limit), "C..".to_string(), true));
+    }
+    if pins.is_empty() {
+        return Vec::new();
+    }
+    pins.sort_by_key(|(y, _, _)| *y);
+
+    let pin_x = DISPLAY_WIDTH - 58; // 1346..1398 (sits cleanly in the 68px right gutter!)
+    let pin_w = 52u32;
+    let pin_h = 44u32;
+    let bot_limit = DISPLAY_HEIGHT.saturating_sub(pin_h + 16);
+
+    let mut placed = Vec::with_capacity(pins.len());
+    let mut min_next_y = top_limit;
+    for (desired_y, label, loading) in pins {
+        let y = desired_y.max(min_next_y).min(bot_limit);
+        let r = Rect::new(pin_x, y, pin_w, pin_h);
+
+        // Little pointer tab on the left edge of the comment pin pointing at the note
+        canvas.fill_rect(Rect::new(r.x - 5, r.y + 16, 5, 12), 18);
+        if loading {
+            canvas.fill_rect(r, 255);
+            canvas.stroke_rect(r, 3, 18);
+        } else {
+            canvas.fill_rect(r, 18);
+        }
+
+        let sz = 18.0;
+        let tw = text.measure_width(&label, sz, FontStyle::Mono);
+        text.draw_text(
+            canvas,
+            (r.x as f32 + (r.w as f32 - tw) * 0.5).round() as i32,
+            (r.y + 13) as i32,
+            &label,
+            sz,
+            if loading { 18 } else { 255 },
+            FontStyle::Mono,
+            Some(r),
+        );
+
+        placed.push(r);
+        min_next_y = y + pin_h + 10;
+    }
+    placed
+}
+
 fn draw_dashed_rect(canvas: &mut Canvas, r: Rect, color: u8) {
     let dash = 12u32;
     let gap = 8u32;
@@ -2855,36 +2907,81 @@ fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
     inside
 }
 
-fn collect_unanswered_strokes(r: &ReaderState) -> Vec<Stroke> {
-    r.strokes
+/// Pull-based smart stroke picker:
+/// Selects ONLY the most recent writing cluster on the current page (unasked strokes written within
+/// 25 seconds of your latest stroke AND within 220px vertically of the cluster), cleanly skipping
+/// unrelated personal notes written earlier elsewhere on the page.
+/// For surgical selection of any older note, users can Lasso-circle it and tap `ASK AI`.
+fn collect_recent_unasked_cluster(r: &ReaderState) -> Vec<Stroke> {
+    let candidates: Vec<&Stroke> = r
+        .strokes
         .iter()
         .filter(|s| {
             s.page == r.page_idx
-                && matches!(s.tool, ToolKind::Pen | ToolKind::Pencil)
+                && matches!(s.tool, ToolKind::Pen | ToolKind::Pencil | ToolKind::Highlighter)
                 && !s.points.is_empty()
                 && !r.answered_stroke_ids.contains(&s.id)
         })
-        .cloned()
-        .collect()
-}
+        .collect();
 
-fn is_meaningful_ink(strokes: &[Stroke]) -> bool {
-    if strokes.is_empty() {
-        return false;
+    if candidates.is_empty() {
+        return Vec::new();
     }
-    let mut total_len = 0.0f32;
-    let mut bounds = Rect::new(0, 0, 0, 0);
-    for s in strokes {
-        if let Some(b) = s.bounds() {
-            bounds = bounds.union(&b);
+
+    // Seed cluster with the most recently written unasked stroke.
+    let Some((seed_idx, seed)) = candidates
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, s)| s.timestamp_ms)
+    else {
+        return Vec::new();
+    };
+
+    let mut included = vec![false; candidates.len()];
+    included[seed_idx] = true;
+    let mut min_ts = seed.timestamp_ms;
+    let mut max_ts = seed.timestamp_ms;
+    let mut cluster_bounds = seed.bounds().unwrap_or(Rect::new(0, 0, 0, 0));
+
+    const TIME_GAP_MS: u64 = 25_000;
+    const VERTICAL_PAD: u32 = 220;
+
+    // Expand to fixed point so multi-word questions & nearby circles around a paragraph stay together.
+    loop {
+        let mut added = false;
+        let expanded_y_top = cluster_bounds.y.saturating_sub(VERTICAL_PAD);
+        let expanded_y_bot = cluster_bounds.bottom().saturating_add(VERTICAL_PAD);
+
+        for (i, s) in candidates.iter().enumerate() {
+            if included[i] {
+                continue;
+            }
+            let near_in_time = s.timestamp_ms + TIME_GAP_MS >= min_ts
+                && s.timestamp_ms <= max_ts.saturating_add(TIME_GAP_MS);
+            if !near_in_time {
+                continue;
+            }
+            if let Some(b) = s.bounds() {
+                let near_in_space = b.bottom() >= expanded_y_top && b.y <= expanded_y_bot;
+                if near_in_space {
+                    included[i] = true;
+                    min_ts = min_ts.min(s.timestamp_ms);
+                    max_ts = max_ts.max(s.timestamp_ms);
+                    cluster_bounds = cluster_bounds.union(&b);
+                    added = true;
+                }
+            }
         }
-        for win in s.points.windows(2) {
-            let dx = win[1].x - win[0].x;
-            let dy = win[1].y - win[0].y;
-            total_len += (dx * dx + dy * dy).sqrt();
+        if !added {
+            break;
         }
     }
-    total_len >= 24.0 || bounds.w >= 18 || bounds.h >= 18
+
+    candidates
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, s)| if included[i] { Some(s.clone()) } else { None })
+        .collect()
 }
 
 fn draw_stroke_segment(
