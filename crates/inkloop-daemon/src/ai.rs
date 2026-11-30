@@ -1,0 +1,700 @@
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use base64::Engine;
+use chrono::Utc;
+use inkloop_hal::{FontStyle, TextRenderer};
+use inkloop_protocol::{
+    AskInlineRequest, BlockAnchor, DocManifest, InlineReply, PendingQuestion, Rect, Stroke,
+    ToolKind, DISPLAY_WIDTH, MARGIN_DIVIDER_X,
+};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::config::AppConfig;
+use crate::exporter::{
+    decode_grayscale_png, match_rect_to_anchor, render_annotated_crop_png_bytes,
+};
+
+pub const REPLY_MARGIN_X: u32 = MARGIN_DIVIDER_X + 14;
+pub const REPLY_MARGIN_W: u32 = DISPLAY_WIDTH - REPLY_MARGIN_X - 24; // 410px
+const VIEWPORT_TOP: u32 = 96;
+const VIEWPORT_BOTTOM: u32 = 1780;
+
+pub struct AsyncCliJob {
+    pub command: String,
+    pub badge: String,
+    pub crop_path: std::path::PathBuf,
+    pub prompt: String,
+    pub context: String,
+}
+
+pub enum InlineOutcome {
+    /// Answered immediately (e.g. direct API key or mock).
+    Immediate(InlineReply),
+    /// Queued cleanly for an independent external agent or background local CLI (`claude` / `codex`).
+    Queued {
+        question: PendingQuestion,
+        pending_rect: Rect,
+        async_cli: Option<AsyncCliJob>,
+    },
+}
+
+/// Processes fresh handwritten strokes on a page:
+/// - Always generates a crisp high-contrast crimson-ink crop PNG + anchor context.
+/// - In `"agent"` mode (zero API keys, default): queues a `PendingQuestion` so any independent
+///   agent can inspect the crop and push the reply back in real time.
+/// - In `"command"` mode (zero API keys): runs your configured logged-in local CLI agent (`claude`, `gemini`, etc.).
+/// - Optionally supports direct `"claude"` / `"gemini"` API keys or `"mock"` mode.
+pub fn handle_inline_ask(
+    cfg: &AppConfig,
+    data_dir: &Path,
+    manifest: &DocManifest,
+    doc_dir: &Path,
+    req: &AskInlineRequest,
+) -> Result<InlineOutcome> {
+    let page_meta = manifest
+        .pages
+        .get(req.page)
+        .with_context(|| format!("page {} out of range", req.page))?;
+
+    let active_strokes: Vec<&Stroke> = req
+        .new_strokes
+        .iter()
+        .filter(|s| s.tool != ToolKind::Eraser && !s.points.is_empty())
+        .collect();
+    if active_strokes.is_empty() {
+        bail!("no ink strokes supplied for inline reply");
+    }
+
+    let mut new_bounds = Rect::new(0, 0, 0, 0);
+    for s in &active_strokes {
+        if let Some(b) = s.bounds() {
+            new_bounds = new_bounds.union(&b);
+        }
+    }
+
+    let anchor: Option<&BlockAnchor> = match_rect_to_anchor(new_bounds, page_meta);
+
+    // Render high-contrast RGB crop (crimson pen ink + yellow highlighter over grayscale page).
+    let page_png = doc_dir.join(format!("page_{:03}.png", req.page));
+    let (pw, ph, gray) = decode_grayscale_png(&page_png)?;
+    let combined = match anchor {
+        Some(a) => new_bounds.union(&a.bbox),
+        None => new_bounds,
+    };
+    let crop_rect = combined.expand(44, pw, ph);
+
+    let all_refs: Vec<&Stroke> = if req.all_page_strokes.is_empty() {
+        active_strokes.clone()
+    } else {
+        req.all_page_strokes
+            .iter()
+            .filter(|s| s.tool != ToolKind::Eraser && !s.points.is_empty())
+            .collect()
+    };
+    let crop_png_bytes =
+        render_annotated_crop_png_bytes(pw, ph, &gray, crop_rect, &all_refs, &[])?;
+
+    let qid = Uuid::new_v4().to_string()[..8].to_string();
+    let pending_dir = data_dir.join("questions/pending");
+    fs::create_dir_all(&pending_dir)?;
+    let crop_path = pending_dir.join(format!("{qid}.png"));
+    fs::write(&crop_path, &crop_png_bytes)?;
+
+    let prompt = build_inline_prompt(manifest, anchor, &req.existing_replies, cfg.reply.max_words);
+    let pref = cfg.reply.provider.to_ascii_lowercase();
+
+    // 1. Optional direct Claude / Gemini API mode (only if explicitly selected or key set in "auto")
+    if matches!(pref.as_str(), "claude" | "gemini")
+        || (pref == "auto" && (cfg.claude_key().is_some() || cfg.gemini_key().is_some()))
+    {
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(&crop_png_bytes);
+        if let Some((badge, txt)) = try_direct_api_reply(cfg, &pref, &prompt, &png_b64) {
+            let clean = sanitize_margin_reply(&txt);
+            let placement = compute_reply_placement(new_bounds, &clean, &req.existing_replies);
+            return Ok(InlineOutcome::Immediate(InlineReply {
+                id: qid,
+                page: req.page,
+                anchor_id: anchor.map(|a| a.id.clone()),
+                stroke_ids: active_strokes.iter().map(|s| s.id.clone()).collect(),
+                placement,
+                handwriting_summary: None,
+                reply_text: clean,
+                provider: badge,
+                created_at: Utc::now().to_rfc3339(),
+            }));
+        }
+    }
+
+    // 2. Offline mock mode (for instant local simulator testing)
+    if pref == "mock" {
+        let anchor_hint = anchor
+            .map(|a| {
+                let excerpt: String = a.text_excerpt.chars().take(54).collect();
+                format!("Anchored to \"{}...\". ", excerpt.trim())
+            })
+            .unwrap_or_default();
+        let clean = sanitize_margin_reply(&format!(
+            "{anchor_hint}Inline reply verified in local mock mode."
+        ));
+        let placement = compute_reply_placement(new_bounds, &clean, &req.existing_replies);
+        return Ok(InlineOutcome::Immediate(InlineReply {
+            id: qid,
+            page: req.page,
+            anchor_id: anchor.map(|a| a.id.clone()),
+            stroke_ids: active_strokes.iter().map(|s| s.id.clone()).collect(),
+            placement,
+            handwriting_summary: None,
+            reply_text: clean,
+            provider: "LOCAL".into(),
+            created_at: Utc::now().to_rfc3339(),
+        }));
+    }
+
+    // 3. Queue PendingQuestion cleanly (and optionally run a background local authenticated CLI!).
+    let question = PendingQuestion {
+        id: qid.clone(),
+        doc_id: manifest.summary.id.clone(),
+        doc_title: manifest.summary.title.clone(),
+        page: req.page,
+        anchor_id: anchor.map(|a| a.id.clone()),
+        anchor_text: anchor.map(|a| a.text_excerpt.clone()),
+        source_file: anchor
+            .and_then(|a| a.source_file.clone())
+            .or_else(|| manifest.summary.source_path.clone()),
+        source_url: manifest.summary.source_url.clone(),
+        stroke_ids: active_strokes.iter().map(|s| s.id.clone()).collect(),
+        stroke_bounds: new_bounds,
+        crop_image_path: crop_path.display().to_string(),
+        prior_replies: req.existing_replies.clone(),
+        created_at: Utc::now().to_rfc3339(),
+    };
+    let pending_rect = compute_pending_pill_rect(new_bounds, &req.existing_replies);
+
+    // Resolve background CLI command if `provider = "command"` or `provider = "auto"` (auto-detects local Claude CLI!).
+    let async_cli = if pref == "command" {
+        cfg.reply.command.as_ref().map(|cmd| AsyncCliJob {
+            command: cmd.clone(),
+            badge: cfg.reply.command_badge.clone(),
+            crop_path: crop_path.clone(),
+            prompt: prompt.clone(),
+            context: anchor.map(|a| a.text_excerpt.clone()).unwrap_or_default(),
+        })
+    } else if pref == "auto" {
+        let auto_cmd = cfg.reply.command.clone().or_else(detect_local_cli_command);
+        auto_cmd.map(|cmd| AsyncCliJob {
+            command: cmd,
+            badge: if cfg.reply.command.is_some() {
+                cfg.reply.command_badge.clone()
+            } else {
+                "CLAUDE".into()
+            },
+            crop_path: crop_path.clone(),
+            prompt: prompt.clone(),
+            context: anchor.map(|a| a.text_excerpt.clone()).unwrap_or_default(),
+        })
+    } else {
+        None
+    };
+
+    Ok(InlineOutcome::Queued {
+        question,
+        pending_rect,
+        async_cli,
+    })
+}
+
+fn detect_local_cli_command() -> Option<String> {
+    for candidate in ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"] {
+        if Path::new(candidate).exists() {
+            return Some(format!(
+                "{candidate} -p \"Use the Read tool on $INKLOOP_CROP_PATH to inspect the user's red-ink handwriting and markup. $INKLOOP_PROMPT\" --allowedTools Read --max-turns 3"
+            ));
+        }
+    }
+    None
+}
+
+pub fn run_cli_reply_command(
+    cmd: &str,
+    crop_path: &Path,
+    prompt: &str,
+    context: &str,
+) -> Result<String> {
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .env("INKLOOP_CROP_PATH", crop_path)
+        .env("INKLOOP_PROMPT", prompt)
+        .env("INKLOOP_CONTEXT", context)
+        .output()
+        .with_context(|| format!("failed to execute reply command `{cmd}`"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("command exited with {}: {}", out.status, stderr.trim());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if stdout.is_empty() {
+        bail!("command produced empty stdout");
+    }
+    Ok(stdout)
+}
+
+fn build_inline_prompt(
+    manifest: &DocManifest,
+    anchor: Option<&BlockAnchor>,
+    existing_replies: &[InlineReply],
+    max_words: usize,
+) -> String {
+    let mut p = format!(
+        "You are an intelligent research & engineering assistant embedded directly inside the margin of a reMarkable e-ink tablet.\n\
+Document title: \"{}\"\n",
+        manifest.summary.title
+    );
+    if let Some(a) = anchor {
+        p.push_str(&format!(
+            "Anchored paragraph/section:\n\"\"\"\n{}\n\"\"\"\n\n",
+            a.text_excerpt
+        ));
+    }
+    if !existing_replies.is_empty() {
+        p.push_str("Previous margin replies on this page:\n");
+        for r in existing_replies.iter().rev().take(3).rev() {
+            p.push_str(&format!("- [{}]: {}\n", r.provider, r.reply_text));
+        }
+        p.push('\n');
+    }
+    p.push_str(&format!(
+        "The attached image shows the page context with the user's handwritten note/markup in RED INK (and any highlighter in yellow).\n\
+Read their handwritten question, comment, or circled concept carefully and write a direct, insightful reply.\n\
+Rules:\n\
+- Maximum {} words so it fits cleanly in the narrow right margin on e-ink.\n\
+- Plain text only (no markdown headings, bold asterisks, or code fences).\n\
+- Be direct, technically crisp, and helpful.",
+        max_words
+    ));
+    p
+}
+
+fn try_direct_api_reply(
+    cfg: &AppConfig,
+    pref: &str,
+    prompt: &str,
+    png_b64: &str,
+) -> Option<(String, String)> {
+    match pref {
+        "claude" => {
+            let key = cfg.claude_key()?;
+            match call_claude_vision(&key, &cfg.reply.claude_model, prompt, png_b64) {
+                Ok(txt) => Some(("CLAUDE".into(), txt)),
+                Err(e) => Some(("CLAUDE ERR".into(), format!("Claude API error: {e}"))),
+            }
+        }
+        "gemini" => {
+            let key = cfg.gemini_key()?;
+            match call_gemini_vision(&key, &cfg.reply.gemini_model, prompt, png_b64) {
+                Ok(txt) => Some(("GEMINI".into(), txt)),
+                Err(e) => Some(("GEMINI ERR".into(), format!("Gemini API error: {e}"))),
+            }
+        }
+        _ => {
+            if let Some(key) = cfg.claude_key() {
+                if let Ok(txt) = call_claude_vision(&key, &cfg.reply.claude_model, prompt, png_b64) {
+                    return Some(("CLAUDE".into(), txt));
+                }
+            }
+            if let Some(key) = cfg.gemini_key() {
+                if let Ok(txt) = call_gemini_vision(&key, &cfg.reply.gemini_model, prompt, png_b64) {
+                    return Some(("GEMINI".into(), txt));
+                }
+            }
+            None
+        }
+    }
+}
+
+fn http_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(45)))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+fn call_claude_vision(api_key: &str, model: &str, prompt: &str, png_b64: &str) -> Result<String> {
+    let body = json!({
+        "model": model,
+        "max_tokens": 220,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": png_b64
+                    }
+                },
+                {
+                    "type": "text",
+                    "text": prompt
+                }
+            ]
+        }]
+    });
+
+    let mut resp = http_agent()
+        .post("https://api.anthropic.com/v1/messages")
+        .header("x-api-key", api_key)
+        .header("anthropic-version", "2023-06-01")
+        .send_json(&body)
+        .context("Anthropic Messages API request failed")?;
+
+    let val: serde_json::Value = resp.body_mut().read_json()?;
+    let text = val["content"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|item| item["text"].as_str())
+                .next()
+                .map(str::to_string)
+        })
+        .context("Anthropic response missing text content")?;
+    Ok(text)
+}
+
+fn call_gemini_vision(api_key: &str, model: &str, prompt: &str, png_b64: &str) -> Result<String> {
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    );
+    let body = json!({
+        "contents": [{
+            "parts": [
+                {
+                    "inline_data": {
+                        "mime_type": "image/png",
+                        "data": png_b64
+                    }
+                },
+                { "text": prompt }
+            ]
+        }],
+        "generationConfig": {
+            "maxOutputTokens": 240,
+            "temperature": 0.3
+        }
+    });
+
+    let mut resp = http_agent()
+        .post(&url)
+        .send_json(&body)
+        .context("Gemini generateContent request failed")?;
+
+    let val: serde_json::Value = resp.body_mut().read_json()?;
+    let text = val["candidates"][0]["content"]["parts"][0]["text"]
+        .as_str()
+        .map(str::to_string)
+        .context("Gemini response missing text candidate")?;
+    Ok(text)
+}
+
+/// Optional built-in Grok X briefing fetcher (only used if XAI_API_KEY is set; otherwise agents push X briefings directly).
+pub fn fetch_grok_x_digest(cfg: &AppConfig) -> Result<(String, String)> {
+    let api_key = cfg
+        .xai_key()
+        .context("XAI_API_KEY not set (or let your Grok agent push directly to ~/.inkloop/inbox/x_feed/)")?;
+
+    let today = Utc::now().format("%b %d, %Y").to_string();
+    let topics = if cfg.x_feed.topics.is_empty() {
+        "Databases, distributed systems, AI research, and software engineering".to_string()
+    } else {
+        cfg.x_feed.topics.join("; ")
+    };
+    let accounts_clause = if cfg.x_feed.accounts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nPrioritize notable posts or threads from these accounts if active: {}.\n",
+            cfg.x_feed
+                .accounts
+                .iter()
+                .map(|a| format!("@{}", a.trim_start_matches('@')))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+
+    let prompt = format!(
+        "Curate a crisp, high-signal reading digest from X (Twitter) from the past 24-48 hours for a systems/AI software engineer.\n\
+Focus topics: {topics}.{accounts_clause}\n\
+Format in clean Markdown for an e-ink tablet:\n\
+- Start with `# X Briefing — {today}`\n\
+- Group into 3-4 clear `##` sections by theme\n\
+- For each item (6-10 items total), include the author handle (`@handle`), a concise summary of the technical insight or thread, and why it matters."
+    );
+
+    let mut source_obj = json!({ "type": "x" });
+    if !cfg.x_feed.accounts.is_empty() {
+        let handles: Vec<String> = cfg
+            .x_feed
+            .accounts
+            .iter()
+            .map(|a| a.trim_start_matches('@').to_string())
+            .collect();
+        source_obj["x_handles"] = json!(handles);
+    }
+
+    let body = json!({
+        "model": cfg.x_feed.model,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are a sharp technical editor curating an e-ink daily X briefing for a senior systems & AI engineer."
+            },
+            {
+                "role": "user",
+                "content": prompt
+            }
+        ],
+        "search_parameters": {
+            "mode": "on",
+            "return_citations": true,
+            "sources": [source_obj]
+        }
+    });
+
+    let mut resp = http_agent()
+        .post("https://api.x.ai/v1/chat/completions")
+        .header("Authorization", &format!("Bearer {api_key}"))
+        .send_json(&body)
+        .context("xAI Grok API request failed")?;
+
+    let val: serde_json::Value = resp.body_mut().read_json()?;
+    let markdown = val["choices"][0]["message"]["content"]
+        .as_str()
+        .map(str::to_string)
+        .context("xAI Grok response missing message content")?;
+
+    let title = format!("X Briefing — {today}");
+    Ok((title, markdown))
+}
+
+pub fn sanitize_margin_reply(raw: &str) -> String {
+    raw.replace("**", "")
+        .replace("```", "")
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn compute_pending_pill_rect(stroke_bounds: Rect, existing_replies: &[InlineReply]) -> Rect {
+    let mut y = if stroke_bounds.x >= MARGIN_DIVIDER_X.saturating_sub(32) {
+        stroke_bounds.bottom().saturating_add(12)
+    } else {
+        stroke_bounds.y.max(VIEWPORT_TOP + 12)
+    };
+    let mut candidate = Rect::new(REPLY_MARGIN_X, y, 276, 44);
+    for _ in 0..8 {
+        if let Some(hit) = existing_replies
+            .iter()
+            .find(|r| candidate.intersects(&r.placement.expand(6, DISPLAY_WIDTH, VIEWPORT_BOTTOM)))
+        {
+            y = hit.placement.bottom().saturating_add(10);
+            candidate = Rect::new(REPLY_MARGIN_X, y, 276, 44);
+        } else {
+            break;
+        }
+    }
+    if candidate.bottom() > VIEWPORT_BOTTOM {
+        candidate.y = VIEWPORT_BOTTOM.saturating_sub(candidate.h);
+    }
+    candidate
+}
+
+/// Computes a non-overlapping rectangle in the right margin directly beneath the user's strokes.
+pub fn compute_reply_placement(
+    stroke_bounds: Rect,
+    reply_text: &str,
+    existing_replies: &[InlineReply],
+) -> Rect {
+    let text = TextRenderer::load_system();
+    let inner_w = (REPLY_MARGIN_W.saturating_sub(26)) as f32;
+    let lines = text.wrap_text(reply_text, 20.0, FontStyle::Sans, inner_w);
+    let line_count = lines.len().clamp(1, 14) as u32;
+    let card_h = 34 + line_count * 26 + 14;
+
+    let mut y = if stroke_bounds.x >= MARGIN_DIVIDER_X.saturating_sub(32) {
+        stroke_bounds.bottom().saturating_add(14)
+    } else {
+        stroke_bounds.y.max(VIEWPORT_TOP + 12)
+    };
+
+    let mut candidate = Rect::new(REPLY_MARGIN_X, y, REPLY_MARGIN_W, card_h);
+    for _ in 0..8 {
+        if let Some(hit) = existing_replies
+            .iter()
+            .find(|r| candidate.intersects(&r.placement.expand(6, DISPLAY_WIDTH, VIEWPORT_BOTTOM)))
+        {
+            y = hit.placement.bottom().saturating_add(12);
+            candidate = Rect::new(REPLY_MARGIN_X, y, REPLY_MARGIN_W, card_h);
+        } else {
+            break;
+        }
+    }
+
+    if candidate.bottom() > VIEWPORT_BOTTOM {
+        let clamped_y = VIEWPORT_BOTTOM.saturating_sub(card_h).max(VIEWPORT_TOP + 8);
+        candidate = Rect::new(
+            REPLY_MARGIN_X,
+            clamped_y,
+            REPLY_MARGIN_W,
+            card_h.min(VIEWPORT_BOTTOM - clamped_y),
+        );
+    }
+
+    candidate
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use inkloop_protocol::{AgentReplyRequest, DocCategory, DocKind, PushDocRequest, StrokePoint};
+
+    #[test]
+    fn agent_queue_roundtrip_without_api_keys() {
+        let tmp = std::env::temp_dir().join(format!("inkloop_agent_q_{}", Uuid::new_v4()));
+        let store = Store::open(tmp.clone()).unwrap();
+        let cfg = AppConfig::default(); // provider = "agent" (zero API keys!)
+
+        let pushed = store
+            .push_doc(PushDocRequest {
+                title: "LSM-Tree Notes".into(),
+                category: DocCategory::Article,
+                kind: DocKind::Markdown,
+                content: "# LSM-Trees\n\nLeveled compaction bounds space amplification.\n".into(),
+                source_path: None,
+                source_url: None,
+                author: None,
+            })
+            .unwrap();
+
+        let stroke1 = Stroke {
+            id: "s1".into(),
+            page: 0,
+            tool: ToolKind::Pen,
+            width: 3.6,
+            points: vec![
+                StrokePoint {
+                    x: 1000.0,
+                    y: 260.0,
+                    pressure: 0.8,
+                },
+                StrokePoint {
+                    x: 1180.0,
+                    y: 295.0,
+                    pressure: 0.8,
+                },
+            ],
+            timestamp_ms: 1000,
+        };
+
+        // 1. Device sends margin strokes -> daemon queues a PendingQuestion immediately.
+        let ask_resp = store
+            .ask_inline(
+                &pushed.id,
+                &cfg,
+                AskInlineRequest {
+                    doc_id: pushed.id.clone(),
+                    page: 0,
+                    new_strokes: vec![stroke1.clone()],
+                    all_page_strokes: vec![stroke1.clone()],
+                    existing_replies: vec![],
+                },
+            )
+            .unwrap();
+        assert!(ask_resp.reply.is_none());
+        let qid = ask_resp.pending_question_id.expect("should queue question");
+
+        // 2. Independent agent fetches pending question & inspects crimson-ink crop PNG.
+        let pending = store.list_pending_questions().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, qid);
+        assert!(Path::new(&pending[0].crop_image_path).exists());
+
+        // 3. Independent agent posts reply -> persisted & placed right below stroke1!
+        let reply1 = store
+            .answer_question(
+                &qid,
+                AgentReplyRequest {
+                    reply_text: "RocksDB uses leveled compaction by default to keep space amp ~1.1x.".into(),
+                    agent: Some("Claude".into()),
+                    handwriting_summary: Some("Compare with RocksDB?".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(reply1.provider, "CLAUDE");
+        assert!(reply1.placement.y >= 295);
+        assert!(store.list_pending_questions().unwrap().is_empty());
+
+        // 4. Device polls GET /docs/:id/replies and receives reply1!
+        let replies = store.list_doc_replies(&pushed.id).unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id, reply1.id);
+
+        // 5. Follow-up question & reply stacks cleanly below reply1 without overlapping!
+        let stroke2 = Stroke {
+            id: "s2".into(),
+            page: 0,
+            tool: ToolKind::Pen,
+            width: 3.6,
+            points: vec![
+                StrokePoint {
+                    x: 1000.0,
+                    y: reply1.placement.y as f32 + 10.0,
+                    pressure: 0.8,
+                },
+                StrokePoint {
+                    x: 1140.0,
+                    y: reply1.placement.y as f32 + 30.0,
+                    pressure: 0.8,
+                },
+            ],
+            timestamp_ms: 2000,
+        };
+        let ask2 = store
+            .ask_inline(
+                &pushed.id,
+                &cfg,
+                AskInlineRequest {
+                    doc_id: pushed.id.clone(),
+                    page: 0,
+                    new_strokes: vec![stroke2.clone()],
+                    all_page_strokes: vec![stroke1, stroke2],
+                    existing_replies: vec![reply1.clone()],
+                },
+            )
+            .unwrap();
+        let qid2 = ask2.pending_question_id.unwrap();
+        let reply2 = store
+            .answer_question(
+                &qid2,
+                AgentReplyRequest {
+                    reply_text: "Universal compaction trades more space for lower write amp.".into(),
+                    agent: Some("Gemini".into()),
+                    handwriting_summary: None,
+                },
+            )
+            .unwrap();
+        assert!(!reply2.placement.intersects(&reply1.placement));
+        assert!(reply2.placement.y >= reply1.placement.bottom());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

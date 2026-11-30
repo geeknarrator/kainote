@@ -1,0 +1,21 @@
+[package]
+name = "inkloop-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+inkloop-hal = { path = "../inkloop-hal", default-features = false }
+inkloop-protocol.workspace = true
+png.workspace = true
+pulldown-cmark.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+ureq.workspace = true
+uuid.workspace = true
