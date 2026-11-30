@@ -152,6 +152,20 @@ enum Command {
     },
     /// Stop and remove the macOS LaunchAgent
     UninstallService,
+    /// Configure which AI agent/model answers [ASK AI] questions (hot-reloads live!)
+    SetAgent {
+        /// Provider: auto | claude-cli | gemini-cli | codex-cli | command | claude | gemini | agent | mock
+        provider: String,
+        /// Optional model override (e.g. sonnet, haiku, opus, gemini-2.5-pro)
+        #[arg(long)]
+        model: Option<String>,
+        /// Custom shell command when provider is "command" (uses $KAINOTE_CROP_PATH, $KAINOTE_PROMPT)
+        #[arg(long)]
+        command: Option<String>,
+        /// Optional card header badge (e.g. CLAUDE, GEMINI, CODEX)
+        #[arg(long)]
+        badge: Option<String>,
+    },
     /// Re-render all existing documents from source.txt using the latest full-width paginator layout
     Rerender,
     /// Push sample documents (Plan, X Feed sample, DB/AI Paper, Sketchpad) for immediate testing
@@ -162,7 +176,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let data_dir = cli.data_dir.unwrap_or_else(Store::default_data_dir);
     let store = Store::open(data_dir.clone())?;
-    let cfg = AppConfig::load_or_create(&data_dir)?;
+    let mut cfg = AppConfig::load_or_create(&data_dir)?;
 
     match cli.cmd {
         Command::Serve {
@@ -422,6 +436,33 @@ fn main() -> Result<()> {
         }
         Command::InstallService { bind } => install_launchd_service(&bind, &data_dir),
         Command::UninstallService => uninstall_launchd_service(),
+        Command::SetAgent {
+            provider,
+            model,
+            command,
+            badge,
+        } => {
+            cfg.reply.provider = provider.clone();
+            if let Some(m) = model {
+                cfg.reply.cli_model = if m.eq_ignore_ascii_case("default") || m.is_empty() {
+                    None
+                } else {
+                    Some(m)
+                };
+            }
+            if let Some(cmd) = command {
+                cfg.reply.command = Some(cmd);
+            }
+            if let Some(b) = badge {
+                cfg.reply.command_badge = b;
+            }
+            cfg.save(&data_dir)?;
+            println!(
+                "Updated ~/.kainote/config.toml -> provider=`{}` cli_model={:?} (active immediately, no daemon restart needed).",
+                cfg.reply.provider, cfg.reply.cli_model
+            );
+            Ok(())
+        }
         Command::Rerender => {
             let (docs, pages) = store.rerender_all_docs()?;
             println!("Re-rendered {docs} documents ({pages} full-width pages).");

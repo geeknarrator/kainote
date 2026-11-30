@@ -11,8 +11,8 @@ use kainote_protocol::{
 use uuid::Uuid;
 
 use crate::ai::{
-    compute_reply_placement, handle_inline_ask, run_cli_reply_command, sanitize_margin_reply,
-    InlineOutcome,
+    compute_reply_placement, handle_inline_ask, parse_qa_reply, run_cli_reply_command,
+    sanitize_margin_reply, InlineOutcome,
 };
 use crate::config::AppConfig;
 use crate::exporter::export_review;
@@ -327,13 +327,15 @@ impl Store {
                             &job.prompt,
                             &job.context,
                         ) {
-                            Ok(reply_text) => {
+                            Ok(raw_reply) => {
+                                let (q_summary, answer) =
+                                    parse_qa_reply(&raw_reply, Some(&job.context));
                                 match store_bg.answer_question(
                                     &qid_bg,
                                     AgentReplyRequest {
-                                        reply_text,
+                                        reply_text: answer,
                                         agent: Some(job.badge.clone()),
-                                        handwriting_summary: None,
+                                        handwriting_summary: q_summary,
                                     },
                                 ) {
                                     Ok(rep) => println!(

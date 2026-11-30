@@ -114,7 +114,8 @@ pub fn handle_inline_ask(
     {
         let png_b64 = base64::engine::general_purpose::STANDARD.encode(&crop_png_bytes);
         if let Some((badge, txt)) = try_direct_api_reply(cfg, &pref, &prompt, &png_b64) {
-            let clean = sanitize_margin_reply(&txt);
+            let (q_summary, clean) =
+                parse_qa_reply(&txt, anchor.map(|a| a.text_excerpt.as_str()));
             let placement = compute_reply_placement(new_bounds, &clean, &req.existing_replies);
             return Ok(InlineOutcome::Immediate(InlineReply {
                 id: qid,
@@ -122,7 +123,7 @@ pub fn handle_inline_ask(
                 anchor_id: anchor.map(|a| a.id.clone()),
                 stroke_ids: active_strokes.iter().map(|s| s.id.clone()).collect(),
                 placement,
-                handwriting_summary: None,
+                handwriting_summary: q_summary,
                 reply_text: clean,
                 provider: badge,
                 created_at: Utc::now().to_rfc3339(),
@@ -175,31 +176,9 @@ pub fn handle_inline_ask(
     };
     let pending_rect = compute_pending_pill_rect(new_bounds, &req.existing_replies);
 
-    // Resolve background CLI command if `provider = "command"` or `provider = "auto"` (auto-detects local Claude CLI!).
-    let async_cli = if pref == "command" {
-        cfg.reply.command.as_ref().map(|cmd| AsyncCliJob {
-            command: cmd.clone(),
-            badge: cfg.reply.command_badge.clone(),
-            crop_path: crop_path.clone(),
-            prompt: prompt.clone(),
-            context: anchor.map(|a| a.text_excerpt.clone()).unwrap_or_default(),
-        })
-    } else if pref == "auto" {
-        let auto_cmd = cfg.reply.command.clone().or_else(detect_local_cli_command);
-        auto_cmd.map(|cmd| AsyncCliJob {
-            command: cmd,
-            badge: if cfg.reply.command.is_some() {
-                cfg.reply.command_badge.clone()
-            } else {
-                "CLAUDE".into()
-            },
-            crop_path: crop_path.clone(),
-            prompt: prompt.clone(),
-            context: anchor.map(|a| a.text_excerpt.clone()).unwrap_or_default(),
-        })
-    } else {
-        None
-    };
+    // Resolve background CLI command based on configurable `reply.provider`!
+    let context_str = anchor.map(|a| a.text_excerpt.clone()).unwrap_or_default();
+    let async_cli = resolve_cli_job(cfg, &pref, &crop_path, &prompt, &context_str);
 
     Ok(InlineOutcome::Queued {
         question,
@@ -208,15 +187,163 @@ pub fn handle_inline_ask(
     })
 }
 
-fn detect_local_cli_command() -> Option<String> {
-    for candidate in ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"] {
+fn find_binary(names: &[&str]) -> Option<String> {
+    for candidate in names {
         if Path::new(candidate).exists() {
-            return Some(format!(
-                "{candidate} -p \"Use the Read tool on $KAINOTE_CROP_PATH to inspect the user's red-ink handwriting and markup. $KAINOTE_PROMPT\" --allowedTools Read --max-turns 3"
-            ));
+            return Some((*candidate).to_string());
         }
     }
     None
+}
+
+fn build_claude_cli_cmd(bin: &str, model: Option<&str>) -> String {
+    let model_flag = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| format!(" --model {m}"))
+        .unwrap_or_default();
+    format!(
+        "{bin}{model_flag} -p \"Use the Read tool on $KAINOTE_CROP_PATH to inspect the user's red-ink handwriting and markup. $KAINOTE_PROMPT\" --allowedTools Read --max-turns 3"
+    )
+}
+
+fn build_gemini_cli_cmd(bin: &str, model: Option<&str>) -> String {
+    let model_flag = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| format!(" -m {m}"))
+        .unwrap_or_default();
+    format!("{bin}{model_flag} -p \"$KAINOTE_PROMPT @$KAINOTE_CROP_PATH\"")
+}
+
+fn build_codex_cli_cmd(bin: &str, model: Option<&str>) -> String {
+    let model_flag = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| format!(" -m {m}"))
+        .unwrap_or_default();
+    format!("{bin} exec{model_flag} -i \"$KAINOTE_CROP_PATH\" \"$KAINOTE_PROMPT\"")
+}
+
+fn resolve_cli_job(
+    cfg: &AppConfig,
+    pref: &str,
+    crop_path: &Path,
+    prompt: &str,
+    context: &str,
+) -> Option<AsyncCliJob> {
+    let model = cfg.reply.cli_model.as_deref();
+    let (badge, command): (String, String) = match pref {
+        "command" => (cfg.reply.command_badge.clone(), cfg.reply.command.clone()?),
+        "claude-cli" => {
+            let bin = find_binary(&["/opt/homebrew/bin/claude", "/usr/local/bin/claude"])?;
+            let badge = model
+                .map(|m| format!("CLAUDE {}", m.to_ascii_uppercase()))
+                .unwrap_or_else(|| "CLAUDE".into());
+            (badge, build_claude_cli_cmd(&bin, model))
+        }
+        "gemini-cli" => {
+            let bin = find_binary(&["/opt/homebrew/bin/gemini", "/usr/local/bin/gemini"])?;
+            let badge = model
+                .map(|m| format!("GEMINI {}", m.to_ascii_uppercase()))
+                .unwrap_or_else(|| "GEMINI".into());
+            (badge, build_gemini_cli_cmd(&bin, model))
+        }
+        "codex-cli" => {
+            let bin = find_binary(&["/opt/homebrew/bin/codex", "/usr/local/bin/codex"])?;
+            let badge = model
+                .map(|m| format!("CODEX {}", m.to_ascii_uppercase()))
+                .unwrap_or_else(|| "CODEX".into());
+            (badge, build_codex_cli_cmd(&bin, model))
+        }
+        "auto" => {
+            if let Some(cmd) = &cfg.reply.command {
+                (cfg.reply.command_badge.clone(), cmd.clone())
+            } else if let Some(bin) =
+                find_binary(&["/opt/homebrew/bin/claude", "/usr/local/bin/claude"])
+            {
+                let badge = model
+                    .map(|m| format!("CLAUDE {}", m.to_ascii_uppercase()))
+                    .unwrap_or_else(|| "CLAUDE".into());
+                (badge, build_claude_cli_cmd(&bin, model))
+            } else if let Some(bin) =
+                find_binary(&["/opt/homebrew/bin/gemini", "/usr/local/bin/gemini"])
+            {
+                ("GEMINI".into(), build_gemini_cli_cmd(&bin, model))
+            } else if let Some(bin) =
+                find_binary(&["/opt/homebrew/bin/codex", "/usr/local/bin/codex"])
+            {
+                ("CODEX".into(), build_codex_cli_cmd(&bin, model))
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    Some(AsyncCliJob {
+        command,
+        badge,
+        crop_path: crop_path.to_path_buf(),
+        prompt: prompt.to_string(),
+        context: context.to_string(),
+    })
+}
+
+/// Parses structured `Q: ...` / `A: ...` output from an AI reply into `(handwriting_summary, answer)`.
+pub fn parse_qa_reply(raw: &str, fallback_anchor: Option<&str>) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    let mut q_part: Option<String> = None;
+    let mut a_lines: Vec<&str> = Vec::new();
+    let mut in_answer = false;
+
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if !in_answer && (l.starts_with("Q:") || l.starts_with("q:")) {
+            let q = sanitize_margin_reply(l[2..].trim());
+            if !q.is_empty() {
+                q_part = Some(q);
+            }
+        } else if l.starts_with("A:") || l.starts_with("a:") {
+            in_answer = true;
+            let rest = l[2..].trim();
+            if !rest.is_empty() {
+                a_lines.push(rest);
+            }
+        } else if in_answer {
+            a_lines.push(l);
+        } else if q_part.is_none() {
+            // Unstructured single-paragraph response
+            a_lines.push(l);
+        } else {
+            a_lines.push(l);
+        }
+    }
+
+    let answer = if a_lines.is_empty() {
+        sanitize_margin_reply(trimmed)
+    } else {
+        sanitize_margin_reply(&a_lines.join(" "))
+    };
+
+    let final_q = q_part.or_else(|| {
+        fallback_anchor
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let short: String = s.chars().take(72).collect();
+                if s.chars().count() > 72 {
+                    format!("Circled: \"{short}...\"")
+                } else {
+                    format!("Circled: \"{short}\"")
+                }
+            })
+    });
+
+    (final_q, answer)
 }
 
 pub fn run_cli_reply_command(
@@ -270,11 +397,12 @@ Document title: \"{}\"\n",
     }
     p.push_str(&format!(
         "The attached image shows the page context with the user's handwritten note/markup in RED INK (and any highlighter in yellow).\n\
-Read their handwritten question, comment, or circled concept carefully and write a direct, insightful reply.\n\
+Read their handwritten question, comment, or circled concept carefully and respond in EXACTLY this 2-line format:\n\
+Q: <concise transcription of the user's handwritten question or the exact phrase they circled, max 16 words>\n\
+A: <direct, technically crisp, insightful answer, max {} words>\n\
 Rules:\n\
-- Maximum {} words so it fits cleanly in the narrow right margin on e-ink.\n\
 - Plain text only (no markdown headings, bold asterisks, or code fences).\n\
-- Be direct, technically crisp, and helpful.",
+- Always include both the Q: line and the A: line.",
         max_words
     ));
     p

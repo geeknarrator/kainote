@@ -16,24 +16,30 @@ pub struct AppConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReplyConfig {
-    /// How handwritten margin notes are answered (NO API KEYS REQUIRED by default!):
-    /// - "agent" (default): queues pending questions for your independent agents to inspect & answer via `kainote-daemon reply` / `POST /questions/:id/reply`.
-    /// - "command": invokes a local already-authenticated CLI agent (`reply.command`) with $KAINOTE_CROP_PATH and $KAINOTE_PROMPT.
-    /// - "claude" / "gemini" / "auto": optional direct API call if you prefer using an API key.
+    /// How handwritten questions are answered (hot-reloaded live from ~/.kainote/config.toml!):
+    /// - "auto": uses custom `command` -> API key -> local `claude` CLI -> `gemini` CLI -> `codex` CLI -> queue.
+    /// - "claude-cli": uses your local logged-in `claude` CLI (zero API keys; optional `cli_model`).
+    /// - "gemini-cli": uses your local logged-in `gemini` CLI (zero API keys; optional `cli_model`).
+    /// - "codex-cli": uses your local logged-in `codex` CLI (zero API keys; optional `cli_model`).
+    /// - "command": runs any custom shell command (`reply.command`) with $KAINOTE_CROP_PATH and $KAINOTE_PROMPT.
+    /// - "claude" / "gemini": direct REST API call using `claude_api_key` / `gemini_api_key`.
+    /// - "agent": pure queue mode (`~/.kainote/questions/pending/`) for Antigravity or external agents.
     /// - "mock": instant local echo reply for offline simulator testing.
     pub provider: String,
+    /// Optional model override passed to local CLI agents (e.g. "sonnet", "haiku", "opus", "gemini-2.5-pro").
+    pub cli_model: Option<String>,
     /// Optional local CLI command when `provider = "command"` (uses your existing CLI login, zero API keys).
     /// Receives env vars: KAINOTE_CROP_PATH (PNG path), KAINOTE_PROMPT (full prompt), KAINOTE_CONTEXT (anchored paragraph).
     /// Example (Claude Code CLI): "claude -p \"$KAINOTE_PROMPT (inspect image: $KAINOTE_CROP_PATH)\""
     /// Example (Gemini CLI):      "gemini -p \"$KAINOTE_PROMPT @$KAINOTE_CROP_PATH\""
     pub command: Option<String>,
-    /// Badge shown on margin reply cards when using `provider = "command"`.
+    /// Badge shown on comment cards when using `provider = "command"`.
     pub command_badge: String,
     pub claude_api_key: Option<String>,
     pub claude_model: String,
     pub gemini_api_key: Option<String>,
     pub gemini_model: String,
-    /// Target maximum word count so replies fit neatly in the e-ink right margin.
+    /// Target maximum word count so replies stay concise and readable on e-ink.
     pub max_words: usize,
 }
 
@@ -78,14 +84,15 @@ pub struct InboxWatchConfig {
 impl Default for ReplyConfig {
     fn default() -> Self {
         Self {
-            provider: "agent".into(),
+            provider: "auto".into(),
+            cli_model: None,
             command: None,
             command_badge: "AGENT".into(),
             claude_api_key: None,
             claude_model: "claude-sonnet-4-5".into(),
             gemini_api_key: None,
             gemini_model: "gemini-2.5-flash".into(),
-            max_words: 45,
+            max_words: 60,
         }
     }
 }
@@ -192,6 +199,18 @@ impl AppConfig {
         let cfg: Self = toml::from_str(&raw)
             .with_context(|| format!("failed to parse {}", path.display()))?;
         Ok(cfg)
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<()> {
+        let path = data_dir.join("config.toml");
+        fs::create_dir_all(data_dir)?;
+        let header = "# Kainote Companion Daemon Configuration\n\
+# Hot-reloaded on every [ASK AI] — edit [reply] or run `kainote-daemon set-agent <provider>`.\n\
+# Providers: auto | claude-cli | gemini-cli | codex-cli | command | claude | gemini | agent | mock\n\n";
+        let body = toml::to_string_pretty(self)?;
+        fs::write(&path, format!("{header}{body}"))
+            .with_context(|| format!("failed to write {}", path.display()))?;
+        Ok(())
     }
 
     pub fn claude_key(&self) -> Option<String> {
