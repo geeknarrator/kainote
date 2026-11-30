@@ -477,10 +477,10 @@ impl App {
                     r.page_cache.insert(pidx, pixels);
                 }
             }
-            // If fingers paused smoothly in place for >=115ms during pinch/pan, settle crisply via REAGL!
+            // If fingers held completely still for >=260ms while touching, settle crisply once!
             if r.gesture_active
                 && r.zoom_dirty
-                && r.last_gesture_event.elapsed() >= Duration::from_millis(115)
+                && r.last_gesture_event.elapsed() >= Duration::from_millis(260)
             {
                 r.zoom_dirty = false;
                 r.last_gesture_flush = Instant::now();
@@ -985,13 +985,8 @@ impl App {
                             r.gesture_active = true;
                             r.zoom_dirty = true;
                             r.last_gesture_event = Instant::now();
-                            if r.last_gesture_flush.elapsed() >= Duration::from_millis(420) {
-                                r.last_gesture_flush = Instant::now();
-                                r.zoom_dirty = false;
-                                self.pending_refresh =
-                                    Some(RefreshScope::Full(RefreshMode::Regal));
-                            } else if self.pending_refresh.is_none()
-                                && r.last_hud_flush.elapsed() >= Duration::from_millis(75)
+                            if self.pending_refresh.is_none()
+                                && r.last_hud_flush.elapsed() >= Duration::from_millis(120)
                             {
                                 r.last_hud_flush = Instant::now();
                                 self.pending_refresh = Some(RefreshScope::ZoomHudOnly);
@@ -1012,12 +1007,6 @@ impl App {
                             r.gesture_active = true;
                             r.zoom_dirty = true;
                             r.last_gesture_event = Instant::now();
-                            if r.last_gesture_flush.elapsed() >= Duration::from_millis(420) {
-                                r.last_gesture_flush = Instant::now();
-                                r.zoom_dirty = false;
-                                self.pending_refresh =
-                                    Some(RefreshScope::Full(RefreshMode::Regal));
-                            }
                         }
                     }
                 }
@@ -2612,15 +2601,15 @@ impl App {
             self.canvas.take_dirty();
             backend.present(
                 &self.canvas,
-                Rect::new(RAIL_W + 4, 0, 820, READER_TOP_H - 2),
-                RefreshMode::FastUi,
+                Rect::new(762, 10, 114, 44),
+                RefreshMode::FastInk,
             )?;
         } else if zoom > 1.02 {
             let pill = Rect::new(DISPLAY_WIDTH - 332, 10, 106, 40);
             let z_lbl = format!("{zoom:.1}x x");
             self.draw_swiss_pill_opt(pill, &z_lbl, false, UiAction::ResetZoom, false);
             self.canvas.take_dirty();
-            backend.present(&self.canvas, pill, RefreshMode::FastUi)?;
+            backend.present(&self.canvas, pill, RefreshMode::FastInk)?;
         }
         Ok(())
     }

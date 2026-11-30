@@ -28,13 +28,18 @@ const MXCFB_WAIT_COMPLETE_V1: libc::Ioctl = 0x4004_462f_u32 as libc::Ioctl;
 const WAVEFORM_MODE_INIT: u32 = 0x0;
 const WAVEFORM_MODE_DU: u32 = 0x1;
 const WAVEFORM_MODE_GC16: u32 = 0x2;
+/// `xochitl`'s exact `FastGrayscale` / `Content` mode (`3` in `libqsgepaper.so`):
+/// full 16-level grayscale without black-invert flashing!
 const WAVEFORM_MODE_GC16_FAST: u32 = 0x3;
-/// E-Ink REAGL (`GLR16` = 4 in `epdc_ES103CS1.fw`): ghost-compensating 16-gray with ZERO black flash!
-const WAVEFORM_MODE_GLR16: u32 = 0x4;
 
 const UPDATE_MODE_PARTIAL: u32 = 0x0;
 const UPDATE_MODE_FULL: u32 = 0x1;
-const TEMP_USE_AMBIENT: i32 = 0x1001;
+/// Verified from `libqsgepaper.so` (`EPFramebufferTcon::sendTConUpdate` @ `0x257c8`):
+/// `TEMP_USE_AMBIENT` on reMarkable 1 is `0x1000` (4096) — NOT `0x1001` (which `mxc_epdc_fb`
+/// treated as 4097°C -> 50°C hot-panel short pulses, causing severe room-temp ghosting/ink blurs!).
+const TEMP_USE_AMBIENT: i32 = 0x1000;
+/// Verified from `libqsgepaper.so` (`0x257cc`): `DU` (mode 1) uses fixed `24` (24°C) for crisp pen/mono.
+const TEMP_USE_REMARKABLE_DRAW: i32 = 24;
 const EPDC_FLAG_FORCE_MONOCHROME: u32 = 0x01;
 
 // Linux evdev constants
@@ -271,8 +276,8 @@ impl TouchState {
             s.smooth_y = ry;
             s.initialized = true;
         } else {
-            s.smooth_x = 0.62 * rx + 0.38 * s.smooth_x;
-            s.smooth_y = 0.62 * ry + 0.38 * s.smooth_y;
+            s.smooth_x = 0.80 * rx + 0.20 * s.smooth_x;
+            s.smooth_y = 0.80 * ry + 0.20 * s.smooth_y;
         }
         (s.smooth_x, s.smooth_y)
     }
@@ -418,39 +423,44 @@ impl Rm1Backend {
         };
         let is_large = rect.width * rect.height > (DISPLAY_WIDTH * DISPLAY_HEIGHT) / 4;
 
-        let (waveform, update_mode, flags) = match mode {
-            // Fast monochrome (~100ms) strictly for tiny live pen strokes.
+        let (waveform, update_mode, temp, flags) = match mode {
+            // Exact `xochitl` DU mode (`waveform = 1, temp = 24` + monochrome) for silky ~120ms pen strokes!
             RefreshMode::FastInk => {
                 self.monochrome_tainted = true;
                 (
-                    WAVEFORM_MODE_GLR16,
+                    WAVEFORM_MODE_DU,
                     UPDATE_MODE_PARTIAL,
+                    TEMP_USE_REMARKABLE_DRAW,
                     EPDC_FLAG_FORCE_MONOCHROME,
                 )
             }
-            // GC16_FAST (~230ms) renders crisp 16-level grayscale UI/text with zero black flash.
-            RefreshMode::FastUi => {
-                if is_large && self.gl16_since_gc16 >= 16 {
+            // Exact `xochitl` FastGrayscale mode (`waveform = 3, temp = 0x1000`):
+            // drives all 16 gray levels cleanly at room temperature with zero black flash!
+            RefreshMode::FastUi | RefreshMode::Regal => {
+                if is_large && mode == RefreshMode::FastUi && self.gl16_since_gc16 >= 16 {
                     self.gl16_since_gc16 = 0;
-                    (WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL, 0)
+                    (WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL, TEMP_USE_AMBIENT, 0)
                 } else {
                     if is_large {
                         self.gl16_since_gc16 = self.gl16_since_gc16.saturating_add(1);
                     }
-                    (WAVEFORM_MODE_GC16_FAST, UPDATE_MODE_PARTIAL, 0)
+                    (
+                        WAVEFORM_MODE_GC16_FAST,
+                        UPDATE_MODE_PARTIAL,
+                        TEMP_USE_AMBIENT,
+                        0,
+                    )
                 }
             }
-            // E-Ink REAGL (`GLR16`, flags = 0): 16-level grayscale with built-in local ghost compensation
-            // and ZERO black-invert flash — ideal for smooth, seamless, blur-free zoom & pan!
-            RefreshMode::Regal => (WAVEFORM_MODE_GLR16, UPDATE_MODE_PARTIAL, 0),
             // GC16 partial (~420ms) guarantees zero ghosting/bleed-through when opening/closing overlays.
             RefreshMode::Crisp => {
                 self.gl16_since_gc16 = 0;
-                (WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL, 0)
+                (WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL, TEMP_USE_AMBIENT, 0)
             }
+            // GC16 FULL (`update_mode = 1, temp = 0x1000` — `xochitl`'s `BlinkNow`) wipes 100% of glass!
             RefreshMode::FullClear => {
                 self.gl16_since_gc16 = 0;
-                (WAVEFORM_MODE_GC16, UPDATE_MODE_FULL, 0)
+                (WAVEFORM_MODE_GC16, UPDATE_MODE_FULL, TEMP_USE_AMBIENT, 0)
             }
         };
         self.marker = self.marker.wrapping_add(1).max(1);
@@ -465,7 +475,7 @@ impl Rm1Backend {
                 waveform_mode: waveform,
                 update_mode,
                 update_marker: self.marker,
-                temp: TEMP_USE_AMBIENT,
+                temp,
                 flags,
                 dither_mode: 0,
                 quant_bit: 0,
@@ -490,7 +500,7 @@ impl Rm1Backend {
             },
             update_mode,
             update_marker: self.marker,
-            temp: TEMP_USE_AMBIENT,
+            temp,
             flags,
             alt_buffer_data: MxcfbAltBufferData::default(),
         };
@@ -511,7 +521,8 @@ impl PlatformBackend for Rm1Backend {
 
         let is_large = r.w * r.h > (DISPLAY_WIDTH * DISPLAY_HEIGHT) / 4;
         // CRITICAL: Never overwrite `/dev/fb0` while a previous large EPDC update is still scanning it!
-        if (is_large || mode != RefreshMode::FastInk) && self.last_large_marker.is_some() {
+        // Small non-overlapping HUD badges (`!is_large`) never wait so input stays 100% responsive.
+        if is_large && self.last_large_marker.is_some() {
             if let Some(prev_marker) = self.last_large_marker.take() {
                 self.wait_for_marker(prev_marker);
             }

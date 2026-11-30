@@ -540,14 +540,26 @@ impl Canvas {
                 let dst_start = dy * w + r.x as usize;
                 let dst_row = &mut self.pixels[dst_start..dst_start + rw];
 
-                for i in 0..rw {
-                    let x0 = x0_lut[i] as usize;
-                    let x1 = x1_lut[i] as usize;
-                    let wx = wx_lut[i] as u32;
-                    let inv_wx = 256 - wx;
-                    let top = row0[x0] as u32 * inv_wx + row0[x1] as u32 * wx;
-                    let bot = row1[x0] as u32 * inv_wx + row1[x1] as u32 * wx;
-                    dst_row[i] = ((top * inv_wy + bot * wy + 32768) >> 16) as u8;
+                // SAFETY: Every entry in `x0_lut`/`x1_lut` was clamped to `<= max_x < w` above,
+                // and `x0_lut`, `x1_lut`, `wx_lut`, and `dst_row` all have exact length `rw`.
+                unsafe {
+                    for i in 0..rw {
+                        let x0 = *x0_lut.get_unchecked(i) as usize;
+                        let x1 = *x1_lut.get_unchecked(i) as usize;
+                        let p00 = *row0.get_unchecked(x0);
+                        let p01 = *row0.get_unchecked(x1);
+                        let p10 = *row1.get_unchecked(x0);
+                        let p11 = *row1.get_unchecked(x1);
+                        if (p00 & p01 & p10 & p11) == 255 {
+                            *dst_row.get_unchecked_mut(i) = 255;
+                        } else {
+                            let wx = *wx_lut.get_unchecked(i) as u32;
+                            let top = (p00 as u32) * (256 - wx) + (p01 as u32) * wx;
+                            let bot = (p10 as u32) * (256 - wx) + (p11 as u32) * wx;
+                            *dst_row.get_unchecked_mut(i) =
+                                ((top * inv_wy + bot * wy + 32768) >> 16) as u8;
+                        }
+                    }
                 }
                 sy_fp += step_fp;
             }
