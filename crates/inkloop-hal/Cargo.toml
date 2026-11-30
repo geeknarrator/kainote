@@ -1,0 +1,19 @@
+[package]
+name = "inkloop-hal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["sim"]
+sim = ["dep:minifb"]
+rm1 = []
+
+[dependencies]
+anyhow.workspace = true
+fontdue.workspace = true
+inkloop-protocol.workspace = true
+minifb = { version = "0.28", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

@@ -1,0 +1,466 @@
+use inkloop_protocol::{Rect, DISPLAY_HEIGHT, DISPLAY_WIDTH};
+
+/// 8-bit grayscale e-ink canvas (0 = solid black, 255 = paper white).
+pub struct Canvas {
+    pub width: u32,
+    pub height: u32,
+    /// Row-major grayscale pixels (`width * height` bytes).
+    pub pixels: Vec<u8>,
+    dirty: Option<Rect>,
+}
+
+impl Default for Canvas {
+    fn default() -> Self {
+        Self::new(DISPLAY_WIDTH, DISPLAY_HEIGHT)
+    }
+}
+
+impl Canvas {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            pixels: vec![255u8; (width * height) as usize],
+            dirty: Some(Rect::new(0, 0, width, height)),
+        }
+    }
+
+    pub fn full_rect(&self) -> Rect {
+        Rect::new(0, 0, self.width, self.height)
+    }
+
+    pub fn mark_dirty(&mut self, rect: Rect) {
+        let clamped = self.clamp_rect(rect);
+        if clamped.is_empty() {
+            return;
+        }
+        self.dirty = Some(match self.dirty {
+            Some(existing) => existing.union(&clamped),
+            None => clamped,
+        });
+    }
+
+    pub fn take_dirty(&mut self) -> Option<Rect> {
+        self.dirty.take()
+    }
+
+    pub fn clamp_rect(&self, r: Rect) -> Rect {
+        let x1 = r.x.min(self.width);
+        let y1 = r.y.min(self.height);
+        let x2 = r.right().min(self.width);
+        let y2 = r.bottom().min(self.height);
+        Rect::new(x1, y1, x2.saturating_sub(x1), y2.saturating_sub(y1))
+    }
+
+    pub fn clear(&mut self, color: u8) {
+        self.pixels.fill(color);
+        self.mark_dirty(self.full_rect());
+    }
+
+    #[inline]
+    pub fn get_pixel(&self, x: u32, y: u32) -> u8 {
+        if x < self.width && y < self.height {
+            self.pixels[(y * self.width + x) as usize]
+        } else {
+            255
+        }
+    }
+
+    #[inline]
+    pub fn set_pixel_raw(&mut self, x: u32, y: u32, color: u8) {
+        if x < self.width && y < self.height {
+            self.pixels[(y * self.width + x) as usize] = color;
+        }
+    }
+
+    /// Alpha-blends a grayscale ink pixel (`alpha` 0..=255) over the existing pixel.
+    #[inline]
+    pub fn blend_pixel_raw(&mut self, x: u32, y: u32, color: u8, alpha: u8) {
+        if x >= self.width || y >= self.height || alpha == 0 {
+            return;
+        }
+        let idx = (y * self.width + x) as usize;
+        if alpha == 255 {
+            self.pixels[idx] = color;
+        } else {
+            let dst = self.pixels[idx] as u32;
+            let src = color as u32;
+            let a = alpha as u32;
+            self.pixels[idx] = ((src * a + dst * (255 - a) + 127) / 255) as u8;
+        }
+    }
+
+    /// Highlighter blend: multiplies light pixels down toward `shade` without obscuring dark text.
+    #[inline]
+    pub fn highlight_pixel_raw(&mut self, x: u32, y: u32, shade: u8) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let idx = (y * self.width + x) as usize;
+        let cur = self.pixels[idx];
+        // Multiply-like blend: dark text stays dark, white paper becomes soft gray `shade`.
+        let out = ((cur as u32 * shade as u32) / 255) as u8;
+        if out < cur {
+            self.pixels[idx] = out;
+        }
+    }
+
+    pub fn fill_rect(&mut self, rect: Rect, color: u8) {
+        let r = self.clamp_rect(rect);
+        if r.is_empty() {
+            return;
+        }
+        let w = self.width as usize;
+        for y in r.y..r.bottom() {
+            let start = y as usize * w + r.x as usize;
+            let end = start + r.w as usize;
+            self.pixels[start..end].fill(color);
+        }
+        self.mark_dirty(r);
+    }
+
+    pub fn stroke_rect(&mut self, rect: Rect, thickness: u32, color: u8) {
+        let r = self.clamp_rect(rect);
+        if r.is_empty() || thickness == 0 {
+            return;
+        }
+        let t = thickness.min(r.w).min(r.h);
+        self.fill_rect(Rect::new(r.x, r.y, r.w, t), color);
+        self.fill_rect(Rect::new(r.x, r.bottom().saturating_sub(t), r.w, t), color);
+        self.fill_rect(Rect::new(r.x, r.y, t, r.h), color);
+        self.fill_rect(Rect::new(r.right().saturating_sub(t), r.y, t, r.h), color);
+    }
+
+    pub fn draw_hline(&mut self, x: u32, y: u32, len: u32, thickness: u32, color: u8) {
+        self.fill_rect(Rect::new(x, y, len, thickness), color);
+    }
+
+    pub fn draw_vline(&mut self, x: u32, y: u32, len: u32, thickness: u32, color: u8) {
+        self.fill_rect(Rect::new(x, y, thickness, len), color);
+    }
+
+    pub fn draw_dashed_vline(&mut self, x: u32, y: u32, len: u32, dash: u32, gap: u32, color: u8) {
+        let mut cur = y;
+        let end = y.saturating_add(len).min(self.height);
+        while cur < end {
+            let seg = dash.min(end - cur);
+            self.fill_rect(Rect::new(x, cur, 2, seg), color);
+            cur = cur.saturating_add(dash + gap);
+        }
+    }
+
+    pub fn fill_circle(&mut self, cx: i32, cy: i32, radius: i32, color: u8) {
+        if radius <= 0 {
+            if cx >= 0 && cy >= 0 {
+                self.set_pixel_raw(cx as u32, cy as u32, color);
+                self.mark_dirty(Rect::new(cx as u32, cy as u32, 1, 1));
+            }
+            return;
+        }
+        let r2 = radius * radius;
+        let x0 = (cx - radius).max(0) as u32;
+        let y0 = (cy - radius).max(0) as u32;
+        let x1 = (cx + radius + 1).min(self.width as i32).max(0) as u32;
+        let y1 = (cy + radius + 1).min(self.height as i32).max(0) as u32;
+        for y in y0..y1 {
+            let dy = y as i32 - cy;
+            let dy2 = dy * dy;
+            for x in x0..x1 {
+                let dx = x as i32 - cx;
+                if dx * dx + dy2 <= r2 {
+                    self.set_pixel_raw(x, y, color);
+                }
+            }
+        }
+        self.mark_dirty(Rect::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)));
+    }
+
+    pub fn stroke_circle(&mut self, cx: i32, cy: i32, radius: i32, thickness: i32, color: u8) {
+        if radius <= 0 {
+            return;
+        }
+        let outer2 = radius * radius;
+        let inner = (radius - thickness.max(1)).max(0);
+        let inner2 = inner * inner;
+        let x0 = (cx - radius).max(0) as u32;
+        let y0 = (cy - radius).max(0) as u32;
+        let x1 = (cx + radius + 1).min(self.width as i32).max(0) as u32;
+        let y1 = (cy + radius + 1).min(self.height as i32).max(0) as u32;
+        for y in y0..y1 {
+            let dy = y as i32 - cy;
+            let dy2 = dy * dy;
+            for x in x0..x1 {
+                let dx = x as i32 - cx;
+                let d2 = dx * dx + dy2;
+                if d2 <= outer2 && d2 >= inner2 {
+                    self.set_pixel_raw(x, y, color);
+                }
+            }
+        }
+        self.mark_dirty(Rect::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)));
+    }
+
+    /// Draws a smooth thick pen segment between `(x0, y0)` and `(x1, y1)` and returns its dirty rect.
+    pub fn draw_pen_segment(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        diameter: f32,
+        color: u8,
+        clip: Option<Rect>,
+    ) -> Rect {
+        let radius = (diameter * 0.5).max(0.75);
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let steps = (dist / (radius * 0.45).max(0.75)).ceil().max(1.0) as usize;
+        let r_ceil = radius.ceil() as i32;
+        let r2 = radius * radius;
+
+        let min_x = (x0.min(x1) - radius - 1.0).max(0.0) as u32;
+        let min_y = (y0.min(y1) - radius - 1.0).max(0.0) as u32;
+        let max_x = (x0.max(x1) + radius + 2.0).min(self.width as f32) as u32;
+        let max_y = (y0.max(y1) + radius + 2.0).min(self.height as f32) as u32;
+        let mut dirty = Rect::new(min_x, min_y, max_x.saturating_sub(min_x), max_y.saturating_sub(min_y));
+        if let Some(c) = clip {
+            let cx1 = dirty.x.max(c.x);
+            let cy1 = dirty.y.max(c.y);
+            let cx2 = dirty.right().min(c.right());
+            let cy2 = dirty.bottom().min(c.bottom());
+            dirty = Rect::new(cx1, cy1, cx2.saturating_sub(cx1), cy2.saturating_sub(cy1));
+        }
+        if dirty.is_empty() {
+            return dirty;
+        }
+
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let cx = x0 + dx * t;
+            let cy = y0 + dy * t;
+            let ix = cx.round() as i32;
+            let iy = cy.round() as i32;
+            for oy in -r_ceil..=r_ceil {
+                let py = iy + oy;
+                if py < dirty.y as i32 || py >= dirty.bottom() as i32 {
+                    continue;
+                }
+                let fy = py as f32 - cy;
+                for ox in -r_ceil..=r_ceil {
+                    let px = ix + ox;
+                    if px < dirty.x as i32 || px >= dirty.right() as i32 {
+                        continue;
+                    }
+                    let fx = px as f32 - cx;
+                    if fx * fx + fy * fy <= r2 {
+                        self.set_pixel_raw(px as u32, py as u32, color);
+                    }
+                }
+            }
+        }
+        self.mark_dirty(dirty);
+        dirty
+    }
+
+    /// Draws an authentic pressure-sensitive textured graphite pencil segment on e-ink.
+    /// Lighter pressure produces soft stippled gray; heavier pressure produces rich dark charcoal.
+    pub fn draw_pencil_segment(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        diameter: f32,
+        pressure: f32,
+        clip: Option<Rect>,
+    ) -> Rect {
+        let p = pressure.clamp(0.15, 1.0);
+        let radius = (diameter * 0.5).max(1.0);
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let steps = (dist / (radius * 0.45).max(0.8)).ceil().max(1.0) as usize;
+        let r_ceil = radius.ceil() as i32;
+        let r2 = radius * radius;
+
+        let min_x = (x0.min(x1) - radius - 1.0).max(0.0) as u32;
+        let min_y = (y0.min(y1) - radius - 1.0).max(0.0) as u32;
+        let max_x = (x0.max(x1) + radius + 2.0).min(self.width as f32) as u32;
+        let max_y = (y0.max(y1) + radius + 2.0).min(self.height as f32) as u32;
+        let mut dirty = Rect::new(
+            min_x,
+            min_y,
+            max_x.saturating_sub(min_x),
+            max_y.saturating_sub(min_y),
+        );
+        if let Some(c) = clip {
+            let cx1 = dirty.x.max(c.x);
+            let cy1 = dirty.y.max(c.y);
+            let cx2 = dirty.right().min(c.right());
+            let cy2 = dirty.bottom().min(c.bottom());
+            dirty = Rect::new(cx1, cy1, cx2.saturating_sub(cx1), cy2.saturating_sub(cy1));
+        }
+        if dirty.is_empty() {
+            return dirty;
+        }
+
+        // Graphite darkness + grain threshold modulated by stylus pressure.
+        let ink_tone = (150.0 - p * 125.0).clamp(22.0, 145.0) as u8;
+        let grain_threshold = (0.38 + p * 0.58).clamp(0.35, 0.96);
+
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let cx = x0 + dx * t;
+            let cy = y0 + dy * t;
+            let ix = cx.round() as i32;
+            let iy = cy.round() as i32;
+            for oy in -r_ceil..=r_ceil {
+                let py = iy + oy;
+                if py < dirty.y as i32 || py >= dirty.bottom() as i32 {
+                    continue;
+                }
+                let fy = py as f32 - cy;
+                for ox in -r_ceil..=r_ceil {
+                    let px = ix + ox;
+                    if px < dirty.x as i32 || px >= dirty.right() as i32 {
+                        continue;
+                    }
+                    let fx = px as f32 - cx;
+                    let d2 = fx * fx + fy * fy;
+                    if d2 <= r2 {
+                        // Deterministic paper-grain hash for realistic pencil texture.
+                        let h = ((px as u32).wrapping_mul(374_761_393)
+                            ^ (py as u32).wrapping_mul(668_265_263))
+                            .wrapping_mul(1_274_126_177);
+                        let noise = ((h >> 16) & 0xFF) as f32 / 255.0;
+                        let edge_falloff = 1.0 - (d2 / r2.max(1.0)) * 0.35;
+                        if noise < grain_threshold * edge_falloff {
+                            let ux = px as u32;
+                            let uy = py as u32;
+                            if self.get_pixel(ux, uy) > ink_tone {
+                                self.set_pixel_raw(ux, uy, ink_tone);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.mark_dirty(dirty);
+        dirty
+    }
+
+    /// Draws a translucent e-ink highlighter segment that leaves dark text readable underneath.
+    pub fn draw_highlighter_segment(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        diameter: f32,
+        shade: u8,
+        clip: Option<Rect>,
+    ) -> Rect {
+        let radius = (diameter * 0.5).max(4.0);
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let steps = (dist / 2.0).ceil().max(1.0) as usize;
+        let r_ceil = radius.ceil() as i32;
+        let r2 = radius * radius;
+
+        let min_x = (x0.min(x1) - radius - 1.0).max(0.0) as u32;
+        let min_y = (y0.min(y1) - radius - 1.0).max(0.0) as u32;
+        let max_x = (x0.max(x1) + radius + 2.0).min(self.width as f32) as u32;
+        let max_y = (y0.max(y1) + radius + 2.0).min(self.height as f32) as u32;
+        let mut dirty = Rect::new(min_x, min_y, max_x.saturating_sub(min_x), max_y.saturating_sub(min_y));
+        if let Some(c) = clip {
+            let cx1 = dirty.x.max(c.x);
+            let cy1 = dirty.y.max(c.y);
+            let cx2 = dirty.right().min(c.right());
+            let cy2 = dirty.bottom().min(c.bottom());
+            dirty = Rect::new(cx1, cy1, cx2.saturating_sub(cx1), cy2.saturating_sub(cy1));
+        }
+        if dirty.is_empty() {
+            return dirty;
+        }
+
+        // Prevent double-darkening within a single segment by marking pixels once per segment.
+        let rw = dirty.w as usize;
+        let rh = dirty.h as usize;
+        let mut mask = vec![false; rw * rh];
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let cx = x0 + dx * t;
+            let cy = y0 + dy * t;
+            let ix = cx.round() as i32;
+            let iy = cy.round() as i32;
+            for oy in -r_ceil..=r_ceil {
+                let py = iy + oy;
+                if py < dirty.y as i32 || py >= dirty.bottom() as i32 {
+                    continue;
+                }
+                let fy = py as f32 - cy;
+                for ox in -r_ceil..=r_ceil {
+                    let px = ix + ox;
+                    if px < dirty.x as i32 || px >= dirty.right() as i32 {
+                        continue;
+                    }
+                    let fx = px as f32 - cx;
+                    if fx * fx + fy * fy <= r2 {
+                        let lx = (px as u32 - dirty.x) as usize;
+                        let ly = (py as u32 - dirty.y) as usize;
+                        mask[ly * rw + lx] = true;
+                    }
+                }
+            }
+        }
+        for ly in 0..rh {
+            let py = dirty.y + ly as u32;
+            for lx in 0..rw {
+                if mask[ly * rw + lx] {
+                    self.highlight_pixel_raw(dirty.x + lx as u32, py, shade);
+                }
+            }
+        }
+        self.mark_dirty(dirty);
+        dirty
+    }
+
+    /// Blits a grayscale buffer onto this canvas at `(dst_x, dst_y)`.
+    pub fn blit_gray(&mut self, dst_x: u32, dst_y: u32, src_w: u32, src_h: u32, src: &[u8]) {
+        if src.len() < (src_w * src_h) as usize {
+            return;
+        }
+        let copy_w = src_w.min(self.width.saturating_sub(dst_x));
+        let copy_h = src_h.min(self.height.saturating_sub(dst_y));
+        if copy_w == 0 || copy_h == 0 {
+            return;
+        }
+        for y in 0..copy_h {
+            let s_off = (y * src_w) as usize;
+            let d_off = ((dst_y + y) * self.width + dst_x) as usize;
+            self.pixels[d_off..d_off + copy_w as usize]
+                .copy_from_slice(&src[s_off..s_off + copy_w as usize]);
+        }
+        self.mark_dirty(Rect::new(dst_x, dst_y, copy_w, copy_h));
+    }
+
+    /// Copies a sub-rectangle from another same-sized background pixel buffer (fast erase/restore).
+    pub fn restore_from_bg(&mut self, bg: &[u8], rect: Rect) {
+        if bg.len() != self.pixels.len() {
+            return;
+        }
+        let r = self.clamp_rect(rect);
+        if r.is_empty() {
+            return;
+        }
+        let w = self.width as usize;
+        for y in r.y..r.bottom() {
+            let start = y as usize * w + r.x as usize;
+            let end = start + r.w as usize;
+            self.pixels[start..end].copy_from_slice(&bg[start..end]);
+        }
+        self.mark_dirty(r);
+    }
+}
