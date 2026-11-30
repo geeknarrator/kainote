@@ -45,6 +45,7 @@ const PEN_QUIET_BEFORE_POLL_MS: u64 = 1200;
 /// Optimal EPDC pen-ink interval (~35 Hz) keeps active i.MX6 LUT slots (~4/16) completely collision-free.
 const INK_FLUSH_INTERVAL_MS: u64 = 28;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveMode {
     Tool(ToolKind),
@@ -52,6 +53,7 @@ enum ActiveMode {
     Stamp(StampKind),
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StrokeSize {
     Small,
@@ -59,6 +61,7 @@ enum StrokeSize {
     Large,
 }
 
+#[allow(dead_code)]
 impl StrokeSize {
     fn next(self) -> Self {
         match self {
@@ -218,6 +221,7 @@ struct UiButton {
     action: UiAction,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UiAction {
     // Inbox
@@ -2401,18 +2405,19 @@ impl App {
         );
     }
 
-    /// Slim 60px Swiss Hardware Left Vector Icon Rail (reMarkable-native ergonomics!).
-    fn draw_reader_left_rail(&mut self, mode: ActiveMode, size: StrokeSize, register: bool) {
+    /// Slim 60px Swiss Hardware Left Vector Icon Rail:
+    /// Focused strictly on Back, the 4 core pen tools (Pencil, Pen, Highlighter, Eraser), and Prev/Next page.
+    fn draw_reader_left_rail(&mut self, mode: ActiveMode, _size: StrokeSize, register: bool) {
         let rail = Rect::new(0, READER_TOP_H, RAIL_W, DISPLAY_HEIGHT - READER_TOP_H);
         self.canvas.fill_rect(rail, 244);
         self.canvas
             .draw_vline(RAIL_W, READER_TOP_H, DISPLAY_HEIGHT - READER_TOP_H, 2, 18);
 
-        let mut y = READER_TOP_H + 16;
+        let mut y = READER_TOP_H + 18;
         let tile_x = 6u32;
         let tile_w = 48u32;
         let tile_h = 56u32;
-        let step = 66u32;
+        let step = 70u32;
 
         // 1. Back to Inbox
         self.draw_rail_icon(
@@ -2423,24 +2428,24 @@ impl App {
             register,
         );
         y += step + 4;
-        self.canvas.draw_hline(10, y - 6, RAIL_W - 20, 2, 175);
+        self.canvas.draw_hline(10, y - 8, RAIL_W - 20, 2, 175);
         y += 8;
 
-        // 2. Writing tools: Pen, Pencil, Highlighter, Size Dot
+        // 2. Only the 4 essential pen controls: Pencil, Pen, Highlighter, Eraser
         self.draw_rail_icon(
             Rect::new(tile_x, y, tile_w, tile_h),
-            Icon::Pen,
-            mode == ActiveMode::Tool(ToolKind::Pen),
-            UiAction::SelectTool(ToolKind::Pen),
+            Icon::Pencil,
+            mode == ActiveMode::Tool(ToolKind::Pencil),
+            UiAction::SelectTool(ToolKind::Pencil),
             register,
         );
         y += step;
 
         self.draw_rail_icon(
             Rect::new(tile_x, y, tile_w, tile_h),
-            Icon::Pencil,
-            mode == ActiveMode::Tool(ToolKind::Pencil),
-            UiAction::SelectTool(ToolKind::Pencil),
+            Icon::Pen,
+            mode == ActiveMode::Tool(ToolKind::Pen),
+            UiAction::SelectTool(ToolKind::Pen),
             register,
         );
         y += step;
@@ -2454,27 +2459,6 @@ impl App {
         );
         y += step;
 
-        // Tactile stroke-size dial (visual dot showing actual S / M / L size!)
-        let sz_rect = Rect::new(tile_x, y, tile_w, tile_h);
-        self.canvas.fill_rect(sz_rect, 255);
-        self.canvas.stroke_rect(sz_rect, 2, 30);
-        self.canvas.fill_circle(
-            (sz_rect.x + sz_rect.w / 2) as i32,
-            (sz_rect.y + sz_rect.h / 2) as i32,
-            size.dot_radius(),
-            18,
-        );
-        if register {
-            self.buttons.push(UiButton {
-                rect: sz_rect,
-                action: UiAction::CycleSize,
-            });
-        }
-        y += step + 4;
-        self.canvas.draw_hline(10, y - 6, RAIL_W - 20, 2, 175);
-        y += 8;
-
-        // 3. Eraser, Lasso Selector, Undo, Redo
         self.draw_rail_icon(
             Rect::new(tile_x, y, tile_w, tile_h),
             Icon::Eraser,
@@ -2482,77 +2466,8 @@ impl App {
             UiAction::SelectTool(ToolKind::Eraser),
             register,
         );
-        y += step;
 
-        self.draw_rail_icon(
-            Rect::new(tile_x, y, tile_w, tile_h),
-            Icon::Lasso,
-            mode == ActiveMode::Lasso,
-            UiAction::SelectLasso,
-            register,
-        );
-        y += step;
-
-        self.draw_rail_icon(
-            Rect::new(tile_x, y, tile_w, tile_h),
-            Icon::Undo,
-            false,
-            UiAction::Undo,
-            register,
-        );
-        y += step;
-
-        self.draw_rail_icon(
-            Rect::new(tile_x, y, tile_w, tile_h),
-            Icon::Redo,
-            false,
-            UiAction::Redo,
-            register,
-        );
-        y += step + 4;
-        self.canvas.draw_hline(10, y - 6, RAIL_W - 20, 2, 175);
-        y += 8;
-
-        // 4. Quick Stamps (? / !) + Clear Page
-        self.draw_rail_text(
-            Rect::new(tile_x, y, tile_w, tile_h),
-            "?",
-            mode == ActiveMode::Stamp(StampKind::Question),
-            UiAction::SelectStamp(StampKind::Question),
-            register,
-        );
-        y += step;
-
-        self.draw_rail_text(
-            Rect::new(tile_x, y, tile_w, tile_h),
-            "!",
-            mode == ActiveMode::Stamp(StampKind::Important),
-            UiAction::SelectStamp(StampKind::Important),
-            register,
-        );
-        y += step;
-
-        self.draw_rail_icon(
-            Rect::new(tile_x, y, tile_w, tile_h),
-            Icon::Clear,
-            false,
-            UiAction::ClearPage,
-            register,
-        );
-
-        // 5. Bottom-anchored controls: Prominent circular ✦ ASK AI + Prev/Next page chevrons
-        let ask_y = DISPLAY_HEIGHT - 234;
-        let ask_r = Rect::new(tile_x, ask_y, tile_w, 56);
-        self.canvas
-            .fill_circle((ask_r.x + ask_r.w / 2) as i32, (ask_r.y + 28) as i32, 24, 18);
-        draw_icon(&mut self.canvas, Icon::SparkAi, ask_r, 255);
-        if register {
-            self.buttons.push(UiButton {
-                rect: ask_r,
-                action: UiAction::AskNow,
-            });
-        }
-
+        // 3. Bottom-anchored page navigation chevrons
         self.draw_rail_icon(
             Rect::new(tile_x, DISPLAY_HEIGHT - 148, tile_w, 56),
             Icon::ChevronLeft,
@@ -2581,34 +2496,6 @@ impl App {
         self.canvas.fill_rect(rect, bg);
         self.canvas.stroke_rect(rect, 2, if active { 18 } else { 155 });
         draw_icon(&mut self.canvas, icon, rect, fg);
-        if register {
-            self.buttons.push(UiButton { rect, action });
-        }
-    }
-
-    fn draw_rail_text(
-        &mut self,
-        rect: Rect,
-        label: &str,
-        active: bool,
-        action: UiAction,
-        register: bool,
-    ) {
-        let (bg, fg) = if active { (18, 255) } else { (255, 20) };
-        self.canvas.fill_rect(rect, bg);
-        self.canvas.stroke_rect(rect, 2, if active { 18 } else { 155 });
-        let sz = 24.0;
-        let tw = self.text.measure_width(label, sz, FontStyle::Mono);
-        self.text.draw_text(
-            &mut self.canvas,
-            (rect.x as f32 + (rect.w as f32 - tw) * 0.5).round() as i32,
-            (rect.y + 16) as i32,
-            label,
-            sz,
-            fg,
-            FontStyle::Mono,
-            Some(rect),
-        );
         if register {
             self.buttons.push(UiButton { rect, action });
         }
