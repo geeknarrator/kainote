@@ -36,11 +36,14 @@ const COMMENTS_OVERLAY_RECT: Rect = Rect::new(
     DISPLAY_HEIGHT - READER_TOP_H - 28,
 );
 
-const REPLY_POLL_FAST_MS: u64 = 1200;
-const REPLY_POLL_IDLE_MS: u64 = 3500;
+const REPLY_POLL_FAST_MS: u64 = 1500;
+const REPLY_POLL_IDLE_MS: u64 = 4000;
 const INBOX_AUTO_SYNC_SECS: u64 = 8;
-/// Minimum interval between EPDC pen-ink ioctls (~60 Hz) for low-latency silky pen strokes.
-const INK_FLUSH_INTERVAL_MS: u64 = 16;
+/// Pause background network polling briefly after any pen activity so the single-core Cortex-A9
+/// devotes 100% of CPU and EPDC bandwidth to silky handwriting.
+const PEN_QUIET_BEFORE_POLL_MS: u64 = 1200;
+/// Optimal EPDC pen-ink interval (~35 Hz) keeps active i.MX6 LUT slots (~4/16) completely collision-free.
+const INK_FLUSH_INTERVAL_MS: u64 = 28;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveMode {
@@ -148,6 +151,15 @@ struct SelectionState {
     drag_last: (f32, f32),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CommentView {
+    Closed,
+    /// Shows ONLY the single comment card matching `reply_id`, anchored near its right-gutter `C` pin.
+    Single(String),
+    /// Shows all comments on this page (opened from the top-bar `C N` button or `[ALL]` toggle).
+    All,
+}
+
 struct ReaderState {
     manifest: DocManifest,
     doc_index_label: String,
@@ -170,10 +182,12 @@ struct ReaderState {
     stroke_size: StrokeSize,
     /// Iconic reMarkable collapsible left vector icon rail (false = 100% pure paper!).
     rail_open: bool,
-    /// Collapsible right-side AI Comments overlay (opened/closed via the top-bar `C` badge or right-gutter `C` pins).
-    comments_open: bool,
+    /// Decoupled per-comment overlay state (Closed | Single(reply_id) | All).
+    comment_view: CommentView,
     /// Actual compact bounding rect of the currently rendered Comments overlay (for tap-outside-to-close).
     comments_overlay_rect: Option<Rect>,
+    /// Timestamp of most recent pen event (suppresses background polling & intrusive popups while writing).
+    last_pen_activity: Option<Instant>,
     answered_stroke_ids: HashSet<String>,
     pending_ask: Option<PendingAsk>,
     queued_notes: Vec<QueuedMarginNote>,
@@ -193,6 +207,9 @@ impl ReaderState {
 enum RefreshScope {
     Full(RefreshMode),
     LeftRailFast,
+    /// Zero-collision edge-only refresh: updates ONLY the 64px top bar + 64px right gutter (`C` pins),
+    /// leaving 100% of the reading/writing canvas untouched so pen strokes NEVER stall on EPDC collisions!
+    AskChromeOnly,
 }
 
 #[derive(Clone, Copy)]
@@ -213,7 +230,9 @@ enum UiAction {
     InboxNext,
     // Reader chrome
     ToggleRail,
-    ToggleComments,
+    ToggleCommentsAll,
+    OpenComment(usize),
+    CloseComments,
     BackToInbox,
     AskNow,
     ExportNotes,
@@ -353,6 +372,9 @@ impl App {
                             RefreshMode::FastUi,
                         )?;
                     }
+                    RefreshScope::AskChromeOnly => {
+                        self.render_ask_chrome_only(backend)?;
+                    }
                 }
             }
 
@@ -453,14 +475,22 @@ impl App {
                     match result {
                         Ok(resp) => {
                             if let Some(reply) = resp.reply {
+                                let new_id = reply.id.clone();
                                 for sid in &reply.stroke_ids {
                                     r.answered_stroke_ids.insert(sid.clone());
                                 }
                                 r.replies.push(reply);
                                 if r.page_idx == page {
-                                    r.comments_open = true;
-                                    self.pending_refresh =
-                                        Some(RefreshScope::Full(RefreshMode::Crisp));
+                                    let pen_busy = r
+                                        .last_pen_activity
+                                        .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+                                    if pen_busy {
+                                        self.pending_refresh = Some(RefreshScope::AskChromeOnly);
+                                    } else {
+                                        r.comment_view = CommentView::Single(new_id);
+                                        self.pending_refresh =
+                                            Some(RefreshScope::Full(RefreshMode::Crisp));
+                                    }
                                 }
                             } else if let Some(qid) = resp.pending_question_id {
                                 let y = resp
@@ -473,9 +503,7 @@ impl App {
                                     page,
                                     anchor_y: y,
                                 });
-                                // Thinking banner + `C..` pin are ALREADY visible from `trigger_inline_ask`;
-                                // avoid a redundant back-to-back EPDC refresh unless the overlay itself is open!
-                                if r.page_idx == page && r.comments_open {
+                                if r.page_idx == page && r.comment_view != CommentView::Closed {
                                     self.pending_refresh =
                                         Some(RefreshScope::Full(RefreshMode::Crisp));
                                 }
@@ -505,7 +533,11 @@ impl App {
                 } else {
                     Duration::from_millis(REPLY_POLL_IDLE_MS)
                 };
-                if r.last_reply_poll.elapsed() >= interval && r.active_stroke.is_none() {
+                let pen_quiet = r.active_stroke.is_none()
+                    && r.last_pen_activity
+                        .map(|t| t.elapsed() >= Duration::from_millis(PEN_QUIET_BEFORE_POLL_MS))
+                        .unwrap_or(true);
+                if r.last_reply_poll.elapsed() >= interval && pen_quiet {
                     r.last_reply_poll = Instant::now();
                     let client = self.client.clone();
                     let doc_id = r.manifest.summary.id.clone();
@@ -531,21 +563,29 @@ impl App {
                     .collect();
                 if !new_ones.is_empty() {
                     let cur_page = r.page_idx;
-                    let mut touched_current_page = false;
+                    let mut newest_on_page: Option<String> = None;
                     for rep in new_ones {
                         for sid in &rep.stroke_ids {
                             r.answered_stroke_ids.insert(sid.clone());
                         }
                         r.queued_notes.retain(|q| q.question_id != rep.id);
                         if rep.page == cur_page {
-                            touched_current_page = true;
+                            newest_on_page = Some(rep.id.clone());
                         }
                         r.replies.push(rep);
                     }
-                    if touched_current_page {
-                        // Automatically open the compact Comment Overlay with crisp GC16 (zero bleed-through)!
-                        r.comments_open = true;
-                        self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                    if let Some(new_id) = newest_on_page {
+                        let pen_busy = r
+                            .last_pen_activity
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+                        if pen_busy {
+                            // Never interrupt active handwriting: silently update the right-gutter `C` pin!
+                            self.pending_refresh = Some(RefreshScope::AskChromeOnly);
+                        } else {
+                            // Open ONLY this newly arrived single comment card right next to its `C` pin!
+                            r.comment_view = CommentView::Single(new_id);
+                            self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                        }
                     }
                 }
             }
@@ -628,8 +668,12 @@ impl App {
             rx,
         });
         self.status_msg = None;
-        // Full FastUi refresh immediately shows BOTH the right-gutter `C...` pin AND the top thinking strip!
-        self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
+        // Edge-only refresh (top bar + 64px right gutter `C..` pin): ZERO EPDC collision with writing!
+        self.pending_refresh = Some(if r.comment_view != CommentView::Closed {
+            RefreshScope::Full(RefreshMode::Crisp)
+        } else {
+            RefreshScope::AskChromeOnly
+        });
         Ok(())
     }
 
@@ -732,8 +776,9 @@ impl App {
                     mode: ActiveMode::Tool(ToolKind::Pen),
                     stroke_size: StrokeSize::Medium,
                     rail_open: true,
-                    comments_open: false,
+                    comment_view: CommentView::Closed,
                     comments_overlay_rect: None,
+                    last_pen_activity: None,
                     answered_stroke_ids,
                     pending_ask: None,
                     queued_notes: Vec::new(),
@@ -820,8 +865,8 @@ impl App {
                     self.trigger_action(action, backend)?;
                 } else if let Screen::Reader(r) = &mut self.screen {
                     let overlay = r.comments_overlay_rect.unwrap_or(COMMENTS_OVERLAY_RECT);
-                    if r.comments_open && !overlay.contains(x, y) {
-                        r.comments_open = false;
+                    if r.comment_view != CommentView::Closed && !overlay.contains(x, y) {
+                        r.comment_view = CommentView::Closed;
                         r.comments_overlay_rect = None;
                         self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                     }
@@ -835,15 +880,16 @@ impl App {
                     return Ok(ink_dirty);
                 }
                 if let Screen::Reader(r) = &mut self.screen {
-                    if r.comments_open {
+                    if r.comment_view != CommentView::Closed {
                         let overlay = r.comments_overlay_rect.unwrap_or(COMMENTS_OVERLAY_RECT);
                         if !overlay.contains(ux, uy) {
-                            r.comments_open = false;
+                            r.comment_view = CommentView::Closed;
                             r.comments_overlay_rect = None;
                             self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                         }
                         return Ok(ink_dirty);
                     }
+                    r.last_pen_activity = Some(Instant::now());
                     let vp = r.viewport();
                     if vp.contains(ux, uy) {
                         if let Some(sel) = &mut r.selection {
@@ -938,6 +984,7 @@ impl App {
             }
             InputEvent::PenMove { x, y, pressure } => {
                 if let Screen::Reader(r) = &mut self.screen {
+                    r.last_pen_activity = Some(Instant::now());
                     let vp = r.viewport();
                     if let Some(sel) = &mut r.selection {
                         if sel.dragging {
@@ -1035,6 +1082,7 @@ impl App {
             }
             InputEvent::PenUp => {
                 if let Screen::Reader(r) = &mut self.screen {
+                    r.last_pen_activity = Some(Instant::now());
                     if let Some(sel) = &mut r.selection {
                         if sel.dragging {
                             sel.dragging = false;
@@ -1265,12 +1313,45 @@ impl App {
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
                 }
             }
-            UiAction::ToggleComments => {
+            UiAction::ToggleCommentsAll => {
                 if let Screen::Reader(r) = &mut self.screen {
-                    r.comments_open = !r.comments_open;
-                    if !r.comments_open {
+                    if r.comment_view == CommentView::All {
+                        r.comment_view = CommentView::Closed;
                         r.comments_overlay_rect = None;
+                    } else {
+                        r.comment_view = CommentView::All;
                     }
+                    self.status_msg = None;
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                }
+            }
+            UiAction::OpenComment(idx) => {
+                if let Screen::Reader(r) = &mut self.screen {
+                    let p = r.page_idx;
+                    let target_id = r
+                        .replies
+                        .iter()
+                        .filter(|rep| rep.page == p)
+                        .nth(idx)
+                        .map(|rep| rep.id.clone());
+                    if let Some(rid) = target_id {
+                        if r.comment_view == CommentView::Single(rid.clone()) {
+                            r.comment_view = CommentView::Closed;
+                            r.comments_overlay_rect = None;
+                        } else {
+                            r.comment_view = CommentView::Single(rid);
+                        }
+                    } else {
+                        r.comment_view = CommentView::All;
+                    }
+                    self.status_msg = None;
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                }
+            }
+            UiAction::CloseComments => {
+                if let Screen::Reader(r) = &mut self.screen {
+                    r.comment_view = CommentView::Closed;
+                    r.comments_overlay_rect = None;
                     self.status_msg = None;
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                 }
@@ -1395,7 +1476,7 @@ impl App {
                 if let Screen::Reader(r) = &mut self.screen {
                     if r.page_idx > 0 {
                         r.page_idx -= 1;
-                        r.comments_open = false;
+                        r.comment_view = CommentView::Closed;
                         r.comments_overlay_rect = None;
                         r.selection = None;
                         self.ensure_current_page_loaded();
@@ -1408,7 +1489,7 @@ impl App {
                 if let Screen::Reader(r) = &mut self.screen {
                     if r.page_idx + 1 < r.manifest.pages.len() {
                         r.page_idx += 1;
-                        r.comments_open = false;
+                        r.comment_view = CommentView::Closed;
                         r.comments_overlay_rect = None;
                         r.selection = None;
                         self.ensure_current_page_loaded();
@@ -1855,7 +1936,7 @@ impl App {
             mode,
             stroke_size,
             rail_open,
-            comments_open,
+            comment_view,
             strokes,
             stamps,
             replies,
@@ -1889,7 +1970,7 @@ impl App {
                 r.mode,
                 r.stroke_size,
                 r.rail_open,
-                r.comments_open,
+                r.comment_view.clone(),
                 r.strokes
                     .iter()
                     .filter(|s| s.page == p)
@@ -1973,6 +2054,8 @@ impl App {
             );
         }
 
+        let comments_open = comment_view != CommentView::Closed;
+
         // 3. Chrome: either full Swiss Header + 60px Left Vector Icon Rail, OR Pure-Paper Collapsed Dot!
         if rail_open {
             self.draw_reader_top_bar(
@@ -1987,20 +2070,14 @@ impl App {
             );
             self.draw_reader_left_rail(mode, stroke_size, true);
 
-            // Show unmistakable in-progress strip when an agent is working (or any status toast)
-            let banner_msg: Option<String> = if is_loading && !comments_open {
-                Some("[C] AGENT THINKING... ANSWER WILL POP UP AUTOMATICALLY".into())
-            } else {
-                self.status_msg.clone()
-            };
-            if let Some(msg) = banner_msg {
+            if let Some(msg) = &self.status_msg {
                 let toast = Rect::new(RAIL_W + 16, READER_TOP_H + 8, DISPLAY_WIDTH - RAIL_W - 84, 38);
                 self.canvas.fill_rect(toast, 18);
                 self.text.draw_text(
                     &mut self.canvas,
                     (toast.x + 14) as i32,
                     (toast.y + 9) as i32,
-                    &msg,
+                    msg,
                     18.0,
                     255,
                     FontStyle::Mono,
@@ -2030,7 +2107,11 @@ impl App {
                     c_pill,
                     &label,
                     true,
-                    UiAction::ToggleComments,
+                    if comments_open {
+                        UiAction::CloseComments
+                    } else {
+                        UiAction::ToggleCommentsAll
+                    },
                     true,
                 );
             }
@@ -2048,12 +2129,30 @@ impl App {
             );
         }
 
-        // 4. Right-gutter inline `C` comment pins (when overlay is collapsed) OR compact auto-sized Comments Overlay!
-        if comments_open {
-            let (overlay_rect, close_btn) = draw_comments_overlay(
+        // 4. Right-gutter inline `C1`/`C2`/`C..` comment pins + optional decoupled Comments Overlay!
+        let pin_buttons = draw_gutter_comment_pins(
+            &mut self.canvas,
+            &self.text,
+            &strokes,
+            &replies,
+            &queued,
+            pending_y,
+            if rail_open { READER_TOP_H + 14 } else { 66 },
+        );
+        if !comments_open {
+            for (pin, action) in pin_buttons {
+                self.buttons.push(UiButton { rect: pin, action });
+            }
+            if let Screen::Reader(r) = &mut self.screen {
+                r.comments_overlay_rect = None;
+            }
+        } else {
+            let (overlay_rect, close_btn, all_btn) = draw_comments_overlay(
                 &mut self.canvas,
                 &self.text,
                 page_idx,
+                &comment_view,
+                &strokes,
                 &replies,
                 &queued,
                 is_loading,
@@ -2063,28 +2162,126 @@ impl App {
             }
             self.buttons.push(UiButton {
                 rect: close_btn,
-                action: UiAction::ToggleComments,
+                action: UiAction::CloseComments,
             });
-        } else {
-            if let Screen::Reader(r) = &mut self.screen {
-                r.comments_overlay_rect = None;
-            }
-            let pin_rects = draw_gutter_comment_pins(
-                &mut self.canvas,
-                &self.text,
-                &strokes,
-                &replies,
-                &queued,
-                pending_y,
-                if rail_open { READER_TOP_H + 54 } else { 66 },
-            );
-            for pin in pin_rects {
+            if let Some(ab) = all_btn {
                 self.buttons.push(UiButton {
-                    rect: pin,
-                    action: UiAction::ToggleComments,
+                    rect: ab,
+                    action: UiAction::ToggleCommentsAll,
                 });
             }
         }
+    }
+
+    /// Zero-collision edge-only update for Ask AI & background reply arrival while writing:
+    /// ONLY touches the 64px top bar (`ASKING` / `C ...`) and the 64px right gutter (`C..` / `C1` pins),
+    /// leaving 100% of the reading/writing canvas undisturbed so pen ink NEVER stalls on EPDC collisions!
+    fn render_ask_chrome_only(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
+        let gutter = Rect::new(
+            DISPLAY_WIDTH - 66,
+            READER_TOP_H,
+            66,
+            DISPLAY_HEIGHT - READER_TOP_H,
+        );
+        let (
+            doc_idx_lbl,
+            title,
+            page_idx,
+            page_count,
+            rail_open,
+            comments_open,
+            strokes,
+            replies,
+            queued,
+            pending_y,
+            is_loading,
+        ) = {
+            let Screen::Reader(r) = &self.screen else {
+                return Ok(());
+            };
+            let p = r.page_idx;
+            if let Some(bg) = r.page_cache.get(&p) {
+                self.canvas.restore_from_bg(bg, gutter);
+            } else {
+                self.canvas.fill_rect(gutter, 255);
+            }
+            let page_queued: Vec<QueuedMarginNote> = r
+                .queued_notes
+                .iter()
+                .filter(|q| q.page == p)
+                .cloned()
+                .collect();
+            let pending_y = r
+                .pending_ask
+                .as_ref()
+                .filter(|pa| pa.page == p)
+                .map(|pa| pa.anchor_y);
+            let loading = pending_y.is_some() || !page_queued.is_empty();
+            (
+                r.doc_index_label.clone(),
+                r.manifest.summary.title.clone(),
+                p,
+                r.manifest.pages.len().max(1),
+                r.rail_open,
+                r.comment_view != CommentView::Closed,
+                r.strokes
+                    .iter()
+                    .filter(|s| s.page == p)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                r.replies
+                    .iter()
+                    .filter(|rep| rep.page == p)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                page_queued,
+                pending_y,
+                loading,
+            )
+        };
+
+        // 1. Update ONLY the 64px top bar (never overlaps writing area!)
+        if rail_open {
+            self.draw_reader_top_bar(
+                &doc_idx_lbl,
+                &title,
+                page_idx,
+                page_count,
+                replies.len(),
+                is_loading,
+                comments_open,
+                false,
+            );
+            self.canvas.take_dirty();
+            backend.present(
+                &self.canvas,
+                Rect::new(0, 0, DISPLAY_WIDTH, READER_TOP_H),
+                RefreshMode::FastUi,
+            )?;
+        }
+
+        // 2. Update ONLY the 66px right gutter with `C..` / `C1` pins + refresh their hitboxes!
+        self.buttons.retain(|b| {
+            !matches!(
+                b.action,
+                UiAction::OpenComment(_)
+            )
+        });
+        let pin_buttons = draw_gutter_comment_pins(
+            &mut self.canvas,
+            &self.text,
+            &strokes,
+            &replies,
+            &queued,
+            pending_y,
+            if rail_open { READER_TOP_H + 14 } else { 66 },
+        );
+        for (pin, action) in pin_buttons {
+            self.buttons.push(UiButton { rect: pin, action });
+        }
+        self.canvas.take_dirty();
+        backend.present(&self.canvas, gutter, RefreshMode::FastUi)?;
+        Ok(())
     }
 
     fn render_reader_left_rail_only(&mut self) {
@@ -2165,7 +2362,17 @@ impl App {
             "C".to_string()
         };
         let c_active = is_loading || comments_open || reply_count > 0;
-        self.draw_swiss_pill_opt(c_rect, &c_label, c_active, UiAction::ToggleComments, register);
+        self.draw_swiss_pill_opt(
+            c_rect,
+            &c_label,
+            c_active,
+            if comments_open {
+                UiAction::CloseComments
+            } else {
+                UiAction::ToggleCommentsAll
+            },
+            register,
+        );
 
         // Right cluster: Page pill [01 / 23] + EXPORT icon
         let page_pill = Rect::new(1154, 14, 114, 36);
@@ -2501,54 +2708,78 @@ impl App {
     }
 }
 
-/// Draws a compact, auto-sized floating Swiss Hardware AI Comments Overlay on the top-right.
-/// Only grows as tall as its actual cards (never a giant empty right-hand column!).
-/// Returns `(actual_overlay_rect, close_btn_rect)`.
+/// Draws a compact, auto-sized floating Swiss Hardware AI Comments Overlay.
+/// - When `view == CommentView::Single(id)`: shows ONLY that single comment (`Q:` + `A:`), anchored
+///   vertically near its right-gutter `C` pin, with an `[ALL]` button if >1 comments exist.
+/// - When `view == CommentView::All`: shows all comments on this page cleanly stacked.
+/// Returns `(actual_overlay_rect, close_btn_rect, optional_all_btn_rect)`.
+#[allow(clippy::too_many_arguments)]
 fn draw_comments_overlay(
     canvas: &mut Canvas,
     text: &TextRenderer,
     page_idx: usize,
+    view: &CommentView,
+    page_strokes: &[Stroke],
     replies: &[InlineReply],
     queued: &[QueuedMarginNote],
     is_loading: bool,
-) -> (Rect, Rect) {
+) -> (Rect, Rect, Option<Rect>) {
     let max_r = COMMENTS_OVERLAY_RECT;
     let header_h = 64u32;
     let card_x = max_r.x + 18;
     let card_w = max_r.w.saturating_sub(36);
     let inner_w = card_w.saturating_sub(32) as f32;
 
-    let (font_px, line_h, gap) = if replies.len() <= 3 {
+    // Filter to either the single selected comment or all comments on this page!
+    let visible_replies: Vec<(usize, &InlineReply)> = match view {
+        CommentView::Single(target_id) => {
+            let found: Vec<(usize, &InlineReply)> = replies
+                .iter()
+                .enumerate()
+                .filter(|(_, rep)| rep.id == *target_id)
+                .collect();
+            if found.is_empty() {
+                replies.iter().enumerate().collect()
+            } else {
+                found
+            }
+        }
+        _ => replies.iter().enumerate().collect(),
+    };
+    let is_single_mode = matches!(view, CommentView::Single(_)) && visible_replies.len() == 1;
+
+    let (font_px, line_h, gap) = if visible_replies.len() <= 3 {
         (21.0f32, 28u32, 16u32)
     } else {
         (18.0f32, 24u32, 12u32)
     };
 
-    // Pre-wrap cards so we can size the floating overlay tightly around its real content!
     struct CardLayout<'a> {
+        num: usize,
         rep: &'a InlineReply,
         q_lines: Vec<String>,
         a_lines: Vec<String>,
         card_h: u32,
     }
-    let mut layouts = Vec::with_capacity(replies.len());
-    for rep in replies {
+    let mut layouts = Vec::with_capacity(visible_replies.len());
+    for (idx, rep) in &visible_replies {
         let q_lines: Vec<String> = rep
             .handwriting_summary
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|q| text.wrap_text(&format!("Q: {q}"), 17.0, FontStyle::Mono, inner_w))
+            .map(|q| text.wrap_text(&format!("Q: {q}"), 17.5, FontStyle::Mono, inner_w))
             .unwrap_or_default();
         let a_lines = text.wrap_text(&rep.reply_text, font_px, FontStyle::Sans, inner_w);
         let q_block_h = if q_lines.is_empty() {
             0
         } else {
-            (q_lines.len() as u32) * 23 + 12
+            (q_lines.len() as u32) * 24 + 14
         };
         let a_block_h = (a_lines.len().max(1) as u32) * line_h;
         let card_h = 46 + q_block_h + a_block_h + 18;
         layouts.push(CardLayout {
+            num: idx + 1,
             rep,
             q_lines,
             a_lines,
@@ -2556,7 +2787,8 @@ fn draw_comments_overlay(
         });
     }
 
-    let hint_lines = if replies.is_empty() && !is_loading {
+    let show_loading_card = is_loading && !is_single_mode;
+    let hint_lines = if layouts.is_empty() && !show_loading_card {
         text.wrap_text(
             "Write a question anywhere on this page and tap [ASK AI] in the top bar (or Lasso-circle any specific note -> ASK AI). Unasked personal notes are left untouched.",
             21.0,
@@ -2568,7 +2800,7 @@ fn draw_comments_overlay(
     };
 
     let mut content_h = header_h + 20;
-    if is_loading {
+    if show_loading_card {
         content_h += 66 + 16;
     }
     if !hint_lines.is_empty() {
@@ -2583,7 +2815,19 @@ fn draw_comments_overlay(
         content_h += 22;
     }
     let actual_h = content_h.clamp(190, max_r.h);
-    let r = Rect::new(max_r.x, max_r.y, max_r.w, actual_h);
+
+    // Anchor Single comment card vertically right next to its `C` pin (clamped cleanly on screen)!
+    let overlay_y = if is_single_mode {
+        let rep = layouts[0].rep;
+        let anchor_y = compute_strokes_bounds(page_strokes, &rep.stroke_ids)
+            .map(|b| b.y)
+            .unwrap_or(rep.placement.y);
+        let max_y = DISPLAY_HEIGHT.saturating_sub(actual_h + 24);
+        anchor_y.saturating_sub(32).clamp(max_r.y, max_y.max(max_r.y))
+    } else {
+        max_r.y
+    };
+    let r = Rect::new(max_r.x, overlay_y, max_r.w, actual_h);
 
     // Industrial hard shadow + crisp white card frame
     canvas.fill_rect(Rect::new(r.x + 8, r.y + 8, r.w, r.h), 40);
@@ -2599,7 +2843,11 @@ fn draw_comments_overlay(
     );
     canvas.draw_hline(r.x, r.y + header_h, r.w, 2, 18);
 
-    let title = format!("COMMENTS // P{:02} [{:02}]", page_idx + 1, replies.len());
+    let title = if is_single_mode {
+        format!("COMMENT C{} // P{:02}", layouts[0].num, page_idx + 1)
+    } else {
+        format!("COMMENTS // P{:02} [{:02}]", page_idx + 1, replies.len())
+    };
     text.draw_text(
         canvas,
         (r.x + 20) as i32,
@@ -2610,6 +2858,28 @@ fn draw_comments_overlay(
         FontStyle::Mono,
         Some(r),
     );
+
+    // Optional [ALL N] button when viewing a single comment on a page with multiple comments
+    let all_btn = if is_single_mode && replies.len() > 1 {
+        let ab = Rect::new(r.right() - 224, r.y + 12, 92, 40);
+        canvas.fill_rect(ab, 255);
+        canvas.stroke_rect(ab, 2, 18);
+        let lbl = format!("ALL {}", replies.len());
+        let tw = text.measure_width(&lbl, 17.5, FontStyle::Mono);
+        text.draw_text(
+            canvas,
+            (ab.x as f32 + (ab.w as f32 - tw) * 0.5).round() as i32,
+            (ab.y + 11) as i32,
+            &lbl,
+            17.5,
+            18,
+            FontStyle::Mono,
+            Some(ab),
+        );
+        Some(ab)
+    } else {
+        None
+    };
 
     // Close button in top-right of the overlay
     let close_btn = Rect::new(r.right() - 122, r.y + 12, 108, 40);
@@ -2630,8 +2900,7 @@ fn draw_comments_overlay(
     let mut y = r.y + header_h + 18;
     let bot_limit = r.bottom().saturating_sub(14);
 
-    // 1. Loading indicator card
-    if is_loading {
+    if show_loading_card {
         let load_r = Rect::new(card_x, y, card_w, 66);
         canvas.fill_rect(load_r, 242);
         canvas.stroke_rect(load_r, 2, 18);
@@ -2654,7 +2923,6 @@ fn draw_comments_overlay(
         y = load_r.bottom() + 16;
     }
 
-    // 2. Empty state
     if !hint_lines.is_empty() {
         for line in hint_lines {
             text.draw_text(
@@ -2669,11 +2937,10 @@ fn draw_comments_overlay(
             );
             y += 30;
         }
-        return (r, close_btn);
+        return (r, close_btn, all_btn);
     }
 
-    // 3. Cleanly stacked Q&A cards
-    for (idx, lay) in layouts.into_iter().enumerate() {
+    for lay in layouts {
         if y + 72 >= bot_limit {
             break;
         }
@@ -2699,10 +2966,10 @@ fn draw_comments_overlay(
             FontStyle::Mono,
             Some(badge_r),
         );
-        let idx_tag = format!("#{:02}", idx + 1);
+        let idx_tag = format!("C{}", lay.num);
         text.draw_text(
             canvas,
-            (card.right() - 48) as i32,
+            (card.right() - 44) as i32,
             (card.y + 13) as i32,
             &idx_tag,
             15.0,
@@ -2722,15 +2989,15 @@ fn draw_comments_overlay(
                     (card.x + 16) as i32,
                     ty as i32,
                     &line,
-                    17.0,
-                    70,
+                    17.5,
+                    60,
                     FontStyle::Mono,
                     Some(card),
                 );
-                ty += 23;
+                ty += 24;
             }
-            canvas.draw_hline(card.x + 16, ty + 2, card.w - 32, 1, 185);
-            ty += 10;
+            canvas.draw_hline(card.x + 16, ty + 3, card.w - 32, 1, 185);
+            ty += 12;
         }
 
         for line in lay.a_lines {
@@ -2753,11 +3020,12 @@ fn draw_comments_overlay(
         y = card.bottom() + gap;
     }
 
-    (r, close_btn)
+    (r, close_btn, all_btn)
 }
 
-/// Draws crisp, non-overlapping `C1` / `C2` / `C...` comment pins in the pristine 60px right gutter
-/// (`x = 1344..1398`, outside the 1260px text column) aligned vertically with each asked note.
+/// Draws crisp, non-overlapping `C1` / `C2` / `C..` comment pins in the pristine right gutter
+/// (`x = 1346..1398`, completely outside the 1108px book column!) aligned vertically with each asked note.
+/// Each `C1`/`C2` pin is decoupled and opens ONLY its own comment card!
 fn draw_gutter_comment_pins(
     canvas: &mut Canvas,
     text: &TextRenderer,
@@ -2766,35 +3034,44 @@ fn draw_gutter_comment_pins(
     queued: &[QueuedMarginNote],
     pending_y: Option<u32>,
     top_limit: u32,
-) -> Vec<Rect> {
-    let mut pins: Vec<(u32, String, bool)> = Vec::new();
+) -> Vec<(Rect, UiAction)> {
+    let mut pins: Vec<(u32, String, bool, UiAction)> = Vec::new();
     for (idx, rep) in replies.iter().enumerate() {
-        // Prefer the exact vertical center of the strokes this reply answered, falling back to placement.y.
         let y = compute_strokes_bounds(page_strokes, &rep.stroke_ids)
             .map(|b| b.y)
             .unwrap_or(rep.placement.y)
             .max(top_limit);
-        pins.push((y, format!("C{}", idx + 1), false));
+        pins.push((y, format!("C{}", idx + 1), false, UiAction::OpenComment(idx)));
     }
     for q in queued {
-        pins.push((q.anchor_y.max(top_limit), "C..".to_string(), true));
+        pins.push((
+            q.anchor_y.max(top_limit),
+            "C..".to_string(),
+            true,
+            UiAction::ToggleCommentsAll,
+        ));
     }
     if let Some(py) = pending_y {
-        pins.push((py.max(top_limit), "C..".to_string(), true));
+        pins.push((
+            py.max(top_limit),
+            "C..".to_string(),
+            true,
+            UiAction::ToggleCommentsAll,
+        ));
     }
     if pins.is_empty() {
         return Vec::new();
     }
-    pins.sort_by_key(|(y, _, _)| *y);
+    pins.sort_by_key(|(y, _, _, _)| *y);
 
-    let pin_x = DISPLAY_WIDTH - 58; // 1346..1398 (sits cleanly in the 68px right gutter!)
+    let pin_x = DISPLAY_WIDTH - 58;
     let pin_w = 52u32;
     let pin_h = 44u32;
     let bot_limit = DISPLAY_HEIGHT.saturating_sub(pin_h + 16);
 
     let mut placed = Vec::with_capacity(pins.len());
     let mut min_next_y = top_limit;
-    for (desired_y, label, loading) in pins {
+    for (desired_y, label, loading, action) in pins {
         let y = desired_y.max(min_next_y).min(bot_limit);
         let r = Rect::new(pin_x, y, pin_w, pin_h);
 
@@ -2820,7 +3097,7 @@ fn draw_gutter_comment_pins(
             Some(r),
         );
 
-        placed.push(r);
+        placed.push((r, action));
         min_next_y = y + pin_h + 10;
     }
     placed
