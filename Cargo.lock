@@ -662,61 +662,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "inkloop-daemon"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "base64",
- "chrono",
- "clap",
- "inkloop-hal",
- "inkloop-protocol",
- "png",
- "pulldown-cmark",
- "roxmltree",
- "serde",
- "serde_json",
- "toml",
- "ureq",
- "uuid",
-]
-
-[[package]]
-name = "inkloop-device"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "inkloop-hal",
- "inkloop-protocol",
- "libc",
- "png",
- "serde",
- "serde_json",
- "uuid",
-]
-
-[[package]]
-name = "inkloop-hal"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "fontdue",
- "inkloop-protocol",
- "libc",
- "minifb",
-]
-
-[[package]]
-name = "inkloop-protocol"
-version = "0.2.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "instant"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -749,6 +694,61 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "kainote-daemon"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "chrono",
+ "clap",
+ "kainote-hal",
+ "kainote-protocol",
+ "png",
+ "pulldown-cmark",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "toml",
+ "ureq",
+ "uuid",
+]
+
+[[package]]
+name = "kainote-device"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "kainote-hal",
+ "kainote-protocol",
+ "libc",
+ "png",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "kainote-hal"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "fontdue",
+ "kainote-protocol",
+ "libc",
+ "minifb",
+]
+
+[[package]]
+name = "kainote-protocol"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

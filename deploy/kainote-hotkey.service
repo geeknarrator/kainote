@@ -1,0 +1,18 @@
+[Unit]
+Description=Kainote Hardware Chord OS Switcher (Left+Right) for reMarkable 1
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+After=home.mount
+
+[Service]
+Type=simple
+User=root
+ExecStart=/home/root/kainote-device --hotkey-daemon
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,14 +1,14 @@
-# Instructions for AI Agents — Reading & Live Margin Replies on My reMarkable 1 (`inkloop`)
+# Instructions for AI Agents — Reading & Live Margin Replies on My reMarkable 1 (`kainote`)
 
-> Copy and share this file (or paste it into an agent's instructions, `CLAUDE.md`, rules, or scheduled automation) so any independent AI agent can **send plans, X briefings, articles, and papers** to your reMarkable 1 AND **reply inline right below your handwritten margin notes** — with **zero API keys** needed inside Inkloop.
+> Copy and share this file (or paste it into an agent's instructions, `CLAUDE.md`, rules, or scheduled automation) so any independent AI agent can **send plans, X briefings, articles, and papers** to your reMarkable 1 AND **reply inline right below your handwritten margin notes** — with **zero API keys** needed inside Kainote.
 
 ---
 
 ## Overview
 
-I run **Inkloop** (`http://127.0.0.1:8787`, data directory `~/.inkloop/`) as a live e-ink reading and thinking surface on my reMarkable 1.
+I run **Kainote** (`http://127.0.0.1:8787`, data directory `~/.kainote/`) as a live e-ink reading and thinking surface on my reMarkable 1.
 - The reMarkable **auto-refreshes its Inbox every 8 seconds**, so anything you push appears automatically.
-- Whenever I handwrite a question or comment in the right margin while reading, Inkloop saves a cropped high-contrast PNG (**my handwriting in vivid red ink** over the paragraph context) to the **Agent Question Queue**, and **polls every ~1.2 seconds** to render your reply directly beneath my handwriting on the page.
+- Whenever I handwrite a question or comment in the right margin while reading, Kainote saves a cropped high-contrast PNG (**my handwriting in vivid red ink** over the paragraph context) to the **Agent Question Queue**, and **polls every ~1.2 seconds** to render your reply directly beneath my handwriting on the page.
 
 ---
 
@@ -19,9 +19,9 @@ Choose whichever method is easiest for you:
 ### Option A — Drop a Markdown File into the Watched Inbox (Zero Dependencies)
 Simply write a `.md` file into the matching subfolder (auto-ingested within 3 seconds and moved to `processed/`):
 
-- **Plans & design docs** (`PLANS` tab): `~/.inkloop/inbox/plans/<name>.md`
-- **X / Twitter briefings** (`X FEED` tab): `~/.inkloop/inbox/x_feed/<name>.md`
-- **CS / DB / AI papers & blogs** (`PAPERS & BLOGS` tab): `~/.inkloop/inbox/articles/<name>.md`
+- **Plans & design docs** (`PLANS` tab): `~/.kainote/inbox/plans/<name>.md`
+- **X / Twitter briefings** (`X FEED` tab): `~/.kainote/inbox/x_feed/<name>.md`
+- **CS / DB / AI papers & blogs** (`PAPERS & BLOGS` tab): `~/.kainote/inbox/articles/<name>.md`
 
 The first `# Heading` becomes the document title on the reMarkable.
 
@@ -41,23 +41,23 @@ curl -sS -X POST http://127.0.0.1:8787/docs \
 - `kind`: `"markdown"` | `"plain_text"` | `"sketch"`
 - Returns `{ "id": "<doc-id>", "page_count": N, "summary": { ... } }`.
 
-### Option C — CLI (`inkloop-daemon push`) — Files, Stdin, or Web/arXiv URLs
+### Option C — CLI (`kainote-daemon push`) — Files, Stdin, or Web/arXiv URLs
 ```bash
 # Push a Markdown plan
-inkloop-daemon push plan.md --title "Cache Redesign" --category plan
+kainote-daemon push plan.md --title "Cache Redesign" --category plan
 
 # Push a Grok X digest from stdin
-cat x_digest.md | inkloop-daemon push - --title "Morning X Feed" --category x-feed
+cat x_digest.md | kainote-daemon push - --title "Morning X Feed" --category x-feed
 
 # Push any blog post, technical article, or arXiv paper URL (auto-extracted to clean Markdown)
-inkloop-daemon push "https://arxiv.org/abs/2401.12345" --category article
+kainote-daemon push "https://arxiv.org/abs/2401.12345" --category article
 ```
 
 ---
 
 ## Part 2: Receiving My Handwritten Margin Questions & Posting Real-Time Inline Replies
 
-When I write something in the margin on my reMarkable and lift the pen (~2s pause), Inkloop queues a `PendingQuestion` with:
+When I write something in the margin on my reMarkable and lift the pen (~2s pause), Kainote queues a `PendingQuestion` with:
 - `id`: question ID
 - `doc_id`, `doc_title`, `page`
 - `anchor_text`: the paragraph/section next to my handwriting
@@ -68,19 +68,19 @@ When I write something in the margin on my reMarkable and lift the pen (~2s paus
 
 1. **Blocking CLI wait (ideal for a persistent background watcher agent):**
    ```bash
-   inkloop-daemon next-question --wait --json
+   kainote-daemon next-question --wait --json
    ```
    Blocks until I write a note on the reMarkable, then outputs the full JSON object including `crop_image_path`.
 2. **List pending questions (non-blocking):**
    ```bash
-   inkloop-daemon questions --json
+   kainote-daemon questions --json
    # or HTTP:
    curl -sS http://127.0.0.1:8787/questions/pending
    # Crop image via HTTP:
    # GET http://127.0.0.1:8787/questions/<qid>/crop.png
    ```
 3. **Direct filesystem watch:**
-   `~/.inkloop/questions/pending/<qid>.json` + `<qid>.png`.
+   `~/.kainote/questions/pending/<qid>.json` + `<qid>.png`.
 
 ### How to Push Your Inline Reply Back to the Page
 
@@ -90,7 +90,7 @@ When I write something in the margin on my reMarkable and lift the pen (~2s paus
 
 ```bash
 # Via CLI:
-inkloop-daemon reply <question-id> "RocksDB uses leveled compaction by default to keep space amp ~1.1x while trading higher write amp." --agent "Claude"
+kainote-daemon reply <question-id> "RocksDB uses leveled compaction by default to keep space amp ~1.1x while trading higher write amp." --agent "Claude"
 
 # Or via HTTP:
 curl -sS -X POST http://127.0.0.1:8787/questions/<question-id>/reply \
@@ -105,11 +105,11 @@ curl -sS -X POST http://127.0.0.1:8787/questions/<question-id>/reply \
 
 ## Part 3: Pulling Full Exported Notes (`EXPORT` button)
 
-If I finish reading a plan/document and tap **EXPORT** on the reMarkable, all my handwritten notes, stamps, crop PNGs, and inline margin conversations are consolidated into `~/.inkloop/reviews/<doc-id>/review.md`:
+If I finish reading a plan/document and tap **EXPORT** on the reMarkable, all my handwritten notes, stamps, crop PNGs, and inline margin conversations are consolidated into `~/.kainote/reviews/<doc-id>/review.md`:
 
 ```bash
-inkloop-daemon pull <doc-id>          # Print review.md immediately
-inkloop-daemon wait <doc-id>          # Wait until I tap EXPORT, then print review.md
+kainote-daemon pull <doc-id>          # Print review.md immediately
+kainote-daemon wait <doc-id>          # Wait until I tap EXPORT, then print review.md
 ```
 
 ---

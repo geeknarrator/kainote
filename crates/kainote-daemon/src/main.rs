@@ -1,0 +1,437 @@
+mod ai;
+mod config;
+mod exporter;
+mod feeds;
+mod paginator;
+mod server;
+mod service;
+mod store;
+
+use std::io::Read;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use kainote_protocol::{AgentReplyRequest, DocCategory, DocKind, PushDocRequest, DEFAULT_PORT};
+
+use crate::config::AppConfig;
+use crate::feeds::{fetch_url_as_markdown, refresh_all_feeds};
+use crate::service::{install_launchd_service, uninstall_launchd_service};
+use crate::store::Store;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CategoryArg {
+    Plan,
+    XFeed,
+    Article,
+    Sketch,
+}
+
+impl From<CategoryArg> for DocCategory {
+    fn from(c: CategoryArg) -> Self {
+        match c {
+            CategoryArg::Plan => DocCategory::Plan,
+            CategoryArg::XFeed => DocCategory::XFeed,
+            CategoryArg::Article => DocCategory::Article,
+            CategoryArg::Sketch => DocCategory::Sketch,
+        }
+    }
+}
+
+#[derive(Parser)]
+#[command(
+    name = "kainote-daemon",
+    about = "Companion daemon & agent CLI for Kainote (reMarkable 1 reading, X feed, papers & inline AI replies)"
+)]
+struct Cli {
+    /// Directory where documents, config.toml, inbox/, and exported notes live (default: ~/.kainote)
+    #[arg(long, global = true)]
+    data_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Start the HTTP companion daemon (also watches ~/.kainote/inbox/ and refreshes feeds)
+    Serve {
+        /// Address to listen on (0.0.0.0:8787 allows Wi-Fi & USB Ethernet connections from rM1)
+        #[arg(long, default_value_t = format!("0.0.0.0:{DEFAULT_PORT}"))]
+        bind: String,
+        /// Optional bearer token (or set KAINOTE_TOKEN)
+        #[arg(long)]
+        token: Option<String>,
+        /// Seed sample Plan, X Briefing, Paper, and Sketchpad if the inbox is empty
+        #[arg(long)]
+        seed_demo: bool,
+    },
+    /// Push a local file, stdin ('-'), web article/arXiv URL, or blank sketchpad to the reMarkable
+    Push {
+        /// File path, URL (https://...), or '-' to read from stdin (omit when using --sketch)
+        source: Option<String>,
+        /// Title displayed in the reMarkable inbox
+        #[arg(long)]
+        title: Option<String>,
+        /// Inbox category tab (plan, x-feed, article, sketch)
+        #[arg(long, value_enum)]
+        category: Option<CategoryArg>,
+        /// Force plain text rendering
+        #[arg(long)]
+        text: bool,
+        /// Create a blank dot-grid sketchpad page
+        #[arg(long)]
+        sketch: bool,
+        /// Optional author/source label
+        #[arg(long)]
+        author: Option<String>,
+    },
+    /// Pull fresh X Feed briefing (via Grok) + arXiv DB/AI/SE papers + RSS engineering blogs
+    SyncFeeds {
+        /// Only fetch the Grok X Feed briefing
+        #[arg(long)]
+        x_only: bool,
+        /// Only fetch arXiv papers and RSS engineering blogs
+        #[arg(long)]
+        papers_only: bool,
+    },
+    /// List documents in the inbox and their status
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the exported notes & inline replies (review.md or review.json) for a document
+    Pull {
+        /// Document ID (8-char prefix)
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List pending handwritten margin questions waiting for an agent to reply
+    Questions {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch (or block waiting for) the next handwritten question from the reMarkable
+    NextQuestion {
+        /// Block until the user writes a new question on the reMarkable
+        #[arg(long)]
+        wait: bool,
+        /// Timeout in seconds when --wait is set (0 = wait indefinitely)
+        #[arg(long, default_value_t = 0)]
+        timeout: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Push an inline margin reply directly onto the reMarkable page below the user's handwriting
+    Reply {
+        /// Pending question ID from `questions` / `next-question`
+        question_id: String,
+        /// Concise reply text (pass '-' to read from stdin)
+        text: String,
+        /// Agent badge shown in the reply card header (e.g. Claude, Gemini, Grok, Agent)
+        #[arg(long, default_value = "AGENT")]
+        agent: String,
+    },
+    /// Wait until notes are exported from the reMarkable, then print review.md to stdout
+    Wait {
+        /// Document ID to watch
+        id: String,
+        /// Timeout in seconds (0 = wait indefinitely)
+        #[arg(long, default_value_t = 0)]
+        timeout: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install macOS LaunchAgent so kainote-daemon stays running automatically in the background
+    InstallService {
+        #[arg(long, default_value_t = format!("0.0.0.0:{DEFAULT_PORT}"))]
+        bind: String,
+    },
+    /// Stop and remove the macOS LaunchAgent
+    UninstallService,
+    /// Push sample documents (Plan, X Feed sample, DB/AI Paper, Sketchpad) for immediate testing
+    Demo,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let data_dir = cli.data_dir.unwrap_or_else(Store::default_data_dir);
+    let store = Store::open(data_dir.clone())?;
+    let cfg = AppConfig::load_or_create(&data_dir)?;
+
+    match cli.cmd {
+        Command::Serve {
+            bind,
+            token,
+            seed_demo,
+        } => {
+            if seed_demo && store.list_docs()?.is_empty() {
+                let seeded = store.seed_demo_docs()?;
+                println!("Seeded {} sample documents into inbox.", seeded.len());
+            }
+            let tok = token.or_else(|| std::env::var("KAINOTE_TOKEN").ok());
+            server::run_server(&bind, store, cfg, tok)
+        }
+        Command::Push {
+            source,
+            title,
+            category,
+            text,
+            sketch,
+            author,
+        } => {
+            let (content, source_path, source_url, default_title, default_cat, kind) = if sketch {
+                (
+                    String::new(),
+                    None,
+                    None,
+                    title.clone().unwrap_or_else(|| "Sketchpad".into()),
+                    DocCategory::Sketch,
+                    DocKind::Sketch,
+                )
+            } else {
+                let Some(src) = source else {
+                    bail!("provide a file path, URL (https://...), '-' for stdin, or --sketch");
+                };
+                if src.starts_with("http://") || src.starts_with("https://") {
+                    let (fetched_title, md) = fetch_url_as_markdown(&src)?;
+                    (
+                        md,
+                        None,
+                        Some(src),
+                        fetched_title,
+                        DocCategory::Article,
+                        DocKind::Markdown,
+                    )
+                } else if src == "-" {
+                    let mut s = String::new();
+                    std::io::stdin().read_to_string(&mut s)?;
+                    let kind = if text {
+                        DocKind::PlainText
+                    } else {
+                        DocKind::Markdown
+                    };
+                    (
+                        s,
+                        None,
+                        None,
+                        "Agent Document".into(),
+                        DocCategory::Plan,
+                        kind,
+                    )
+                } else {
+                    let path = PathBuf::from(&src);
+                    let s = std::fs::read_to_string(&path)
+                        .with_context(|| format!("failed to read {}", path.display()))?;
+                    let fname = path
+                        .file_stem()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "Document".into());
+                    let kind = if text {
+                        DocKind::PlainText
+                    } else {
+                        DocKind::Markdown
+                    };
+                    (
+                        s,
+                        Some(path.display().to_string()),
+                        None,
+                        fname,
+                        DocCategory::Plan,
+                        kind,
+                    )
+                }
+            };
+
+            let cat = category.map(DocCategory::from).unwrap_or(default_cat);
+            let resp = store.push_doc(PushDocRequest {
+                title: title.unwrap_or(default_title),
+                category: cat,
+                kind,
+                content,
+                source_path,
+                source_url,
+                author,
+            })?;
+            println!(
+                "Pushed `{}` [{}] ({} page{}) -> id: {}",
+                resp.summary.title,
+                resp.summary.category.badge(),
+                resp.page_count,
+                if resp.page_count == 1 { "" } else { "s" },
+                resp.id
+            );
+            Ok(())
+        }
+        Command::SyncFeeds {
+            x_only,
+            papers_only,
+        } => {
+            let res = refresh_all_feeds(&store, &cfg, x_only, papers_only)?;
+            for m in &res.messages {
+                println!("{m}");
+            }
+            println!(
+                "Sync complete: {} X briefings, {} arXiv papers, {} blog posts added.",
+                res.x_feed_added, res.papers_added, res.blogs_added
+            );
+            Ok(())
+        }
+        Command::List { json } => {
+            let docs = store.list_docs()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&docs)?);
+            } else if docs.is_empty() {
+                println!(
+                    "Inbox is empty. Run `kainote-daemon demo`, `kainote-daemon sync-feeds`, or `kainote-daemon push <file-or-url>`."
+                );
+            } else {
+                println!(
+                    "{:<10} {:<8} {:<8} {:<5} {:<7} {}",
+                    "ID", "TAB", "STATUS", "PGS", "REPLIES", "TITLE"
+                );
+                for d in docs {
+                    println!(
+                        "{:<10} {:<8} {:<8} {:<5} {:<7} {}",
+                        d.id,
+                        d.category.badge(),
+                        d.status.label(),
+                        d.page_count,
+                        d.reply_count,
+                        d.title
+                    );
+                }
+            }
+            Ok(())
+        }
+        Command::Pull { id, json } => {
+            if json {
+                let exp = store
+                    .load_review_export(&id)?
+                    .with_context(|| format!("no exported notes yet for `{id}`"))?;
+                println!("{}", serde_json::to_string_pretty(&exp)?);
+            } else {
+                println!("{}", store.load_review_markdown(&id)?);
+            }
+            Ok(())
+        }
+        Command::Questions { json } => {
+            let qs = store.list_pending_questions()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&qs)?);
+            } else if qs.is_empty() {
+                println!("No pending handwritten questions.");
+            } else {
+                println!("{:<10} {:<10} {:<4} {:<30} {}", "QID", "DOC_ID", "PG", "TITLE", "CROP_PNG");
+                for q in qs {
+                    println!(
+                        "{:<10} {:<10} {:<4} {:<30} {}",
+                        q.id,
+                        q.doc_id,
+                        q.page + 1,
+                        q.doc_title.chars().take(28).collect::<String>(),
+                        q.crop_image_path
+                    );
+                }
+            }
+            Ok(())
+        }
+        Command::NextQuestion {
+            wait,
+            timeout,
+            json,
+        } => {
+            let start = Instant::now();
+            loop {
+                let qs = store.list_pending_questions()?;
+                if let Some(q) = qs.into_iter().next() {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&q)?);
+                    } else {
+                        println!("question_id: {}", q.id);
+                        println!("doc_id:      {}", q.doc_id);
+                        println!("doc_title:   {}", q.doc_title);
+                        println!("page:        {}", q.page + 1);
+                        println!("crop_image:  {}", q.crop_image_path);
+                        if let Some(ctx) = &q.anchor_text {
+                            println!("context:     {ctx}");
+                        }
+                    }
+                    return Ok(());
+                }
+                if !wait {
+                    bail!("no pending questions right now (pass --wait to block for the next handwritten note)");
+                }
+                if timeout > 0 && start.elapsed() >= Duration::from_secs(timeout) {
+                    bail!("timed out waiting for next handwritten question");
+                }
+                thread::sleep(Duration::from_millis(400));
+            }
+        }
+        Command::Reply {
+            question_id,
+            text,
+            agent,
+        } => {
+            let reply_text = if text == "-" {
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s)?;
+                s
+            } else {
+                text
+            };
+            let reply = store.answer_question(
+                &question_id,
+                AgentReplyRequest {
+                    reply_text,
+                    agent: Some(agent),
+                    handwriting_summary: None,
+                },
+            )?;
+            println!(
+                "Posted inline reply [{}] onto page {} (qid={})",
+                reply.provider,
+                reply.page + 1,
+                reply.id
+            );
+            Ok(())
+        }
+        Command::Wait { id, timeout, json } => {
+            let _ = store.load_manifest(&id)?;
+            eprintln!("Waiting for notes export on `{id}`...");
+            let start = Instant::now();
+            loop {
+                if let Some(exp) = store.load_review_export(&id)? {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&exp)?);
+                    } else {
+                        println!("{}", store.load_review_markdown(&id)?);
+                    }
+                    return Ok(());
+                }
+                if timeout > 0 && start.elapsed() >= Duration::from_secs(timeout) {
+                    bail!("timed out waiting for notes on `{id}`");
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+        Command::InstallService { bind } => install_launchd_service(&bind, &data_dir),
+        Command::UninstallService => uninstall_launchd_service(),
+        Command::Demo => {
+            let seeded = store.seed_demo_docs()?;
+            for r in seeded {
+                println!(
+                    "Pushed `{}` [{}] ({} pages) -> id: {}",
+                    r.summary.title,
+                    r.summary.category.badge(),
+                    r.page_count,
+                    r.id
+                );
+            }
+            Ok(())
+        }
+    }
+}

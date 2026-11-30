@@ -10,5 +10,5 @@
 .idea/
 
 # Local runtime state (if ever placed inside repo)
-.inkloop/
+.kainote/
 *.log

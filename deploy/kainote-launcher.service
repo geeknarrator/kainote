@@ -1,0 +1,18 @@
+[Unit]
+Description=Kainote Boot OS Selector for reMarkable 1
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+After=home.mount dbus.socket
+Requires=dbus.socket
+
+[Service]
+Type=simple
+User=root
+ExecStart=/home/root/kainote-boot.sh
+Restart=no
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

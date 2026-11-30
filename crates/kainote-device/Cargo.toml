@@ -1,0 +1,24 @@
+[package]
+name = "kainote-device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["sim"]
+sim = ["kainote-hal/sim"]
+rm1 = ["kainote-hal/rm1"]
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+kainote-hal = { path = "../kainote-hal", default-features = false }
+kainote-protocol.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
