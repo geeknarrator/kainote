@@ -13,18 +13,22 @@ pub enum FontStyle {
     Sans,
     SansBold,
     Serif,
+    SerifBold,
+    SerifItalic,
     Mono,
 }
 
 type GlyphKey = (FontStyle, u16, char);
 
-/// Font renderer that loads crisp TTF fonts (macOS or reMarkable 1 system paths),
-/// caches rasterized glyphs for 50x+ faster e-ink redraws on ARMv7, and falls back
-/// to a built-in pure-Rust 5x7 bitmap font if no TTF is present.
+/// Font renderer that loads literary TTF/TTC fonts (Charter, Avenir Next, SF Mono on macOS;
+/// EBGaramond & Noto on reMarkable 1), caches rasterized glyphs & metrics for fast ARMv7 redraws,
+/// and falls back to a built-in pure-Rust 5x7 bitmap font if no TTF is present.
 pub struct TextRenderer {
     sans: Option<Rc<Font>>,
     sans_bold: Option<Rc<Font>>,
     serif: Option<Rc<Font>>,
+    serif_bold: Option<Rc<Font>>,
+    serif_italic: Option<Rc<Font>>,
     mono: Option<Rc<Font>>,
     glyph_cache: RefCell<HashMap<GlyphKey, (Metrics, Vec<u8>)>>,
     advance_cache: RefCell<HashMap<GlyphKey, f32>>,
@@ -38,16 +42,35 @@ impl Default for TextRenderer {
 
 impl TextRenderer {
     pub fn load_system() -> Self {
-        let mut loaded: HashMap<String, Rc<Font>> = HashMap::new();
-        let mut load_first = |paths: &[&str]| -> Option<Rc<Font>> {
-            for p in paths {
-                if let Some(f) = loaded.get(*p) {
+        let mut raw_files: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut loaded_faces: HashMap<(String, u32), Rc<Font>> = HashMap::new();
+        let mut load_first = |candidates: &[(&str, u32)]| -> Option<Rc<Font>> {
+            for &(p, idx) in candidates {
+                let key = (p.to_string(), idx);
+                if let Some(f) = loaded_faces.get(&key) {
                     return Some(Rc::clone(f));
                 }
-                if let Some(raw) = try_load_font(p) {
-                    let f = Rc::new(raw);
-                    loaded.insert((*p).to_string(), Rc::clone(&f));
-                    return Some(f);
+                if !Path::new(p).exists() {
+                    continue;
+                }
+                let bytes_opt = if let Some(b) = raw_files.get(p) {
+                    Some(b.as_slice())
+                } else if let Ok(b) = std::fs::read(p) {
+                    raw_files.insert(p.to_string(), b);
+                    raw_files.get(p).map(|v| v.as_slice())
+                } else {
+                    None
+                };
+                if let Some(bytes) = bytes_opt {
+                    let settings = FontSettings {
+                        collection_index: idx,
+                        ..FontSettings::default()
+                    };
+                    if let Ok(raw) = Font::from_bytes(bytes, settings) {
+                        let f = Rc::new(raw);
+                        loaded_faces.insert(key, Rc::clone(&f));
+                        return Some(f);
+                    }
                 }
             }
             None
@@ -56,48 +79,69 @@ impl TextRenderer {
         let env_sans = std::env::var("KAINOTE_FONT").ok();
         let env_mono = std::env::var("KAINOTE_MONO_FONT").ok();
 
-        let mut sans_paths: Vec<&str> = Vec::new();
+        let mut sans_paths: Vec<(&str, u32)> = Vec::new();
         if let Some(ref p) = env_sans {
-            sans_paths.push(p.as_str());
+            sans_paths.push((p.as_str(), 0));
         }
         sans_paths.extend_from_slice(&[
-            "/usr/share/fonts/ttf/noto/NotoSans-VariableFont_wdth,wght.ttf",
-            "/usr/share/fonts/ttf/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/System/Library/Fonts/Supplemental/Arial.ttf",
-            "/System/Library/Fonts/Supplemental/Verdana.ttf",
-            "/System/Library/Fonts/Supplemental/Tahoma.ttf",
+            ("/usr/share/fonts/ttf/noto/NotoSans-VariableFont_wdth,wght.ttf", 0),
+            ("/usr/share/fonts/ttf/noto/NotoSans-Regular.ttf", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+            ("/System/Library/Fonts/Avenir Next.ttc", 7), // Avenir Next Regular
+            ("/System/Library/Fonts/SFNS.ttf", 0),
+            ("/System/Library/Fonts/Supplemental/Arial.ttf", 0),
         ]);
         let sans = load_first(&sans_paths);
 
         let sans_bold = load_first(&[
-            "/usr/share/fonts/ttf/noto/NotoSans-Bold.ttf",
-            "/usr/share/fonts/ttf/noto/NotoSans-VariableFont_wdth,wght.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-            "/System/Library/Fonts/Supplemental/Verdana Bold.ttf",
-            "/System/Library/Fonts/Supplemental/Tahoma Bold.ttf",
+            ("/usr/share/fonts/ttf/noto/NotoSans-Bold.ttf", 0),
+            ("/usr/share/fonts/ttf/noto/NotoSans-VariableFont_wdth,wght.ttf", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
+            ("/System/Library/Fonts/Avenir Next.ttc", 2), // Avenir Next Demi Bold
+            ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 0),
         ]);
 
+        // Matthew Carter's Charter (designed specifically for crisp low/mid-DPI & e-ink reading!)
         let serif = load_first(&[
-            "/usr/share/fonts/ttf/ebgaramond/EBGaramond-VariableFont_wght.ttf",
-            "/usr/share/fonts/ttf/noto/NotoSerif-Regular.ttf",
-            "/usr/share/fonts/ttf/ebgaramond/EBGaramond-Regular.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
-            "/System/Library/Fonts/Supplemental/Georgia.ttf",
-            "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+            ("/usr/share/fonts/ttf/ebgaramond/EBGaramond-VariableFont_wght.ttf", 0),
+            ("/usr/share/fonts/ttf/noto/NotoSerif-Regular.ttf", 0),
+            ("/usr/share/fonts/ttf/ebgaramond/EBGaramond-Regular.ttf", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", 0),
+            ("/System/Library/Fonts/Supplemental/Charter.ttc", 0), // Charter Roman
+            ("/System/Library/Fonts/NewYork.ttf", 0),
+            ("/System/Library/Fonts/Supplemental/Iowan Old Style.ttc", 0),
+            ("/System/Library/Fonts/Supplemental/Georgia.ttf", 0),
         ]);
 
-        let mut mono_paths: Vec<&str> = Vec::new();
+        let serif_bold = load_first(&[
+            ("/usr/share/fonts/ttf/noto/NotoSerif-Bold.ttf", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", 0),
+            ("/System/Library/Fonts/Supplemental/Charter.ttc", 3), // Charter Bold
+            ("/System/Library/Fonts/Supplemental/Iowan Old Style.ttc", 1),
+            ("/System/Library/Fonts/Supplemental/Georgia Bold.ttf", 0),
+        ]);
+
+        let serif_italic = load_first(&[
+            ("/usr/share/fonts/ttf/ebgaramond/EBGaramond-Italic-VariableFont_wght.ttf", 0),
+            ("/usr/share/fonts/ttf/noto/NotoSerif-Italic.ttf", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf", 0),
+            ("/System/Library/Fonts/Supplemental/Charter.ttc", 1), // Charter Italic
+            ("/System/Library/Fonts/NewYorkItalic.ttf", 0),
+            ("/System/Library/Fonts/Supplemental/Iowan Old Style.ttc", 2),
+            ("/System/Library/Fonts/Supplemental/Georgia Italic.ttf", 0),
+        ]);
+
+        let mut mono_paths: Vec<(&str, u32)> = Vec::new();
         if let Some(ref p) = env_mono {
-            mono_paths.push(p.as_str());
+            mono_paths.push((p.as_str(), 0));
         }
         mono_paths.extend_from_slice(&[
-            "/usr/share/fonts/ttf/noto/NotoSansMono-VariableFont_wdth,wght.ttf",
-            "/usr/share/fonts/ttf/noto/NotoMono-Regular.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-            "/System/Library/Fonts/Supplemental/Andale Mono.ttf",
-            "/System/Library/Fonts/Supplemental/Courier New.ttf",
+            ("/usr/share/fonts/ttf/noto/NotoSansMono-VariableFont_wdth,wght.ttf", 0),
+            ("/usr/share/fonts/ttf/noto/NotoMono-Regular.ttf", 0),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0),
+            ("/System/Library/Fonts/SFNSMono.ttf", 0),
+            ("/System/Library/Fonts/Menlo.ttc", 0),
+            ("/System/Library/Fonts/Supplemental/Andale Mono.ttf", 0),
         ]);
         let mono = load_first(&mono_paths);
 
@@ -105,6 +149,8 @@ impl TextRenderer {
             sans,
             sans_bold,
             serif,
+            serif_bold,
+            serif_italic,
             mono,
             glyph_cache: RefCell::new(HashMap::with_capacity(512)),
             advance_cache: RefCell::new(HashMap::with_capacity(512)),
@@ -120,6 +166,16 @@ impl TextRenderer {
                 .or(self.sans.as_deref())
                 .or(self.serif.as_deref()),
             FontStyle::Serif => self.serif.as_deref().or(self.sans.as_deref()),
+            FontStyle::SerifBold => self
+                .serif_bold
+                .as_deref()
+                .or(self.sans_bold.as_deref())
+                .or(self.serif.as_deref()),
+            FontStyle::SerifItalic => self
+                .serif_italic
+                .as_deref()
+                .or(self.serif.as_deref())
+                .or(self.sans.as_deref()),
             FontStyle::Mono => self.mono.as_deref().or(self.sans.as_deref()),
         }
     }
@@ -314,14 +370,6 @@ impl TextRenderer {
         }
         lines
     }
-}
-
-fn try_load_font(path: &str) -> Option<Font> {
-    if !Path::new(path).exists() {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    Font::from_bytes(bytes, FontSettings::default()).ok()
 }
 
 /// Tiny pure-Rust 5x7 fallback bitmap font for headless / fontless environments.

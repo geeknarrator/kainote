@@ -25,6 +25,7 @@ pub struct RenderedPage {
 enum SpanStyle {
     Normal,
     Bold,
+    Italic,
     Code,
 }
 
@@ -445,11 +446,15 @@ impl<'a> PageBuilder<'a> {
             SpanStyle::Normal => self.text.measure_width(&word.text, base_size, FontStyle::Serif),
             SpanStyle::Bold => {
                 self.text
-                    .measure_width(&word.text, base_size - 1.5, FontStyle::SansBold)
+                    .measure_width(&word.text, base_size, FontStyle::SerifBold)
+            }
+            SpanStyle::Italic => {
+                self.text
+                    .measure_width(&word.text, base_size, FontStyle::SerifItalic)
             }
             SpanStyle::Code => {
                 self.text
-                    .measure_width(&word.text, base_size - 5.0, FontStyle::Mono)
+                    .measure_width(&word.text, base_size - 5.5, FontStyle::Mono)
                     + 14.0
             }
         }
@@ -630,14 +635,19 @@ impl<'a> PageBuilder<'a> {
                     }
                     match word.style {
                         SpanStyle::Normal => {
+                            let font = if quote {
+                                FontStyle::SerifItalic
+                            } else {
+                                FontStyle::Serif
+                            };
                             let w = self.text.draw_text(
                                 &mut self.canvas,
                                 pen_x.round() as i32,
                                 self.cursor_y as i32,
                                 &word.text,
                                 size,
-                                20,
-                                FontStyle::Serif,
+                                18,
+                                font,
                                 None,
                             );
                             pen_x += w;
@@ -646,24 +656,37 @@ impl<'a> PageBuilder<'a> {
                             let w = self.text.draw_text(
                                 &mut self.canvas,
                                 pen_x.round() as i32,
-                                (self.cursor_y + 1) as i32,
+                                self.cursor_y as i32,
                                 &word.text,
-                                size - 1.5,
-                                12,
-                                FontStyle::SansBold,
+                                size,
+                                10,
+                                FontStyle::SerifBold,
+                                None,
+                            );
+                            pen_x += w;
+                        }
+                        SpanStyle::Italic => {
+                            let w = self.text.draw_text(
+                                &mut self.canvas,
+                                pen_x.round() as i32,
+                                self.cursor_y as i32,
+                                &word.text,
+                                size,
+                                22,
+                                FontStyle::SerifItalic,
                                 None,
                             );
                             pen_x += w;
                         }
                         SpanStyle::Code => {
-                            let c_size = size - 5.0;
+                            let c_size = size - 5.5;
                             let tw = self.text.measure_width(&word.text, c_size, FontStyle::Mono);
                             let pill_w = tw.ceil() as u32 + 12;
                             let pill = Rect::new(
                                 pen_x.round() as u32,
-                                self.cursor_y + 3,
+                                self.cursor_y + 4,
                                 pill_w,
-                                30,
+                                29,
                             );
                             self.canvas.fill_rect(pill, 240);
                             self.canvas.stroke_rect(pill, 1, 200);
@@ -673,7 +696,7 @@ impl<'a> PageBuilder<'a> {
                                 (pill.y + 4) as i32,
                                 &word.text,
                                 c_size,
-                                20,
+                                18,
                                 FontStyle::Mono,
                                 Some(pill),
                             );
@@ -873,6 +896,7 @@ fn render_markdown(builder: &mut PageBuilder, content: &str, source_path: Option
     let mut in_item = false;
     let mut in_code_block = false;
     let mut bold_depth: usize = 0;
+    let mut italic_depth: usize = 0;
     let mut list_index: Vec<Option<u64>> = Vec::new();
     let mut task_marker: Option<bool> = None;
     let mut plain_buf = String::new();
@@ -921,6 +945,9 @@ fn render_markdown(builder: &mut PageBuilder, content: &str, source_path: Option
                 }
                 Tag::Strong => {
                     bold_depth += 1;
+                }
+                Tag::Emphasis => {
+                    italic_depth += 1;
                 }
                 Tag::List(first) => {
                     list_index.push(first);
@@ -971,6 +998,9 @@ fn render_markdown(builder: &mut PageBuilder, content: &str, source_path: Option
                     TagEnd::Strong => {
                         bold_depth = bold_depth.saturating_sub(1);
                     }
+                    TagEnd::Emphasis => {
+                        italic_depth = italic_depth.saturating_sub(1);
+                    }
                     TagEnd::List(_) => {
                         list_index.pop();
                         builder.cursor_y = builder.cursor_y.saturating_add(10);
@@ -1011,6 +1041,8 @@ fn render_markdown(builder: &mut PageBuilder, content: &str, source_path: Option
                 } else {
                     let style = if bold_depth > 0 {
                         SpanStyle::Bold
+                    } else if italic_depth > 0 {
+                        SpanStyle::Italic
                     } else {
                         SpanStyle::Normal
                     };
