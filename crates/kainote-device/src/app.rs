@@ -185,6 +185,12 @@ struct ReaderState {
     stroke_size: StrokeSize,
     /// Iconic reMarkable collapsible left vector icon rail (false = 100% pure paper!).
     rail_open: bool,
+    /// Multi-touch pinch-to-zoom factor (`1.0 ..= 3.2`) and top-left document viewport offset.
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    gesture_active: bool,
+    last_gesture_flush: Instant,
     /// Decoupled per-comment overlay state (Closed | Single(reply_id) | All).
     comment_view: CommentView,
     /// Actual compact bounding rect of the currently rendered Comments overlay (for tap-outside-to-close).
@@ -203,6 +209,55 @@ impl ReaderState {
         let left = if self.rail_open { RAIL_W } else { 0 };
         let top = if self.rail_open { READER_TOP_H } else { 0 };
         Rect::new(left, top, DISPLAY_WIDTH - left, DISPLAY_HEIGHT - top)
+    }
+
+    #[inline]
+    fn is_zoomed(&self) -> bool {
+        self.zoom > 1.01
+    }
+
+    fn clamp_pan(&mut self) {
+        if self.zoom <= 1.01 {
+            self.zoom = 1.0;
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+        } else {
+            let max_px = (DISPLAY_WIDTH as f32 * (1.0 - 1.0 / self.zoom)).max(0.0);
+            let max_py = (DISPLAY_HEIGHT as f32 * (1.0 - 1.0 / self.zoom)).max(0.0);
+            self.pan_x = self.pan_x.clamp(0.0, max_px);
+            self.pan_y = self.pan_y.clamp(0.0, max_py);
+        }
+    }
+
+    fn reset_zoom(&mut self) {
+        self.zoom = 1.0;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.gesture_active = false;
+    }
+
+    #[inline]
+    fn screen_to_doc(&self, sx: f32, sy: f32) -> (f32, f32) {
+        (self.pan_x + sx / self.zoom, self.pan_y + sy / self.zoom)
+    }
+
+    fn doc_rect_to_screen(&self, dr: Rect) -> Rect {
+        if !self.is_zoomed() {
+            return dr;
+        }
+        let x0 = ((dr.x as f32 - self.pan_x) * self.zoom)
+            .floor()
+            .clamp(0.0, DISPLAY_WIDTH as f32) as u32;
+        let y0 = ((dr.y as f32 - self.pan_y) * self.zoom)
+            .floor()
+            .clamp(0.0, DISPLAY_HEIGHT as f32) as u32;
+        let x1 = ((dr.right() as f32 - self.pan_x) * self.zoom)
+            .ceil()
+            .clamp(0.0, DISPLAY_WIDTH as f32) as u32;
+        let y1 = ((dr.bottom() as f32 - self.pan_y) * self.zoom)
+            .ceil()
+            .clamp(0.0, DISPLAY_HEIGHT as f32) as u32;
+        Rect::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
     }
 }
 
@@ -234,6 +289,7 @@ enum UiAction {
     InboxNext,
     // Reader chrome
     ToggleRail,
+    ResetZoom,
     ToggleCommentsAll,
     OpenComment(usize),
     CloseComments,
@@ -780,6 +836,11 @@ impl App {
                     mode: ActiveMode::Tool(ToolKind::Pen),
                     stroke_size: StrokeSize::Medium,
                     rail_open: true,
+                    zoom: 1.0,
+                    pan_x: 0.0,
+                    pan_y: 0.0,
+                    gesture_active: false,
+                    last_gesture_flush: Instant::now(),
                     comment_view: CommentView::Closed,
                     comments_overlay_rect: None,
                     last_pen_activity: None,
@@ -876,6 +937,59 @@ impl App {
                     }
                 }
             }
+            InputEvent::PinchZoom {
+                scale_ratio,
+                center_x,
+                center_y,
+            } => {
+                if let Screen::Reader(r) = &mut self.screen {
+                    if r.comment_view == CommentView::Closed {
+                        let (doc_cx, doc_cy) = r.screen_to_doc(center_x, center_y);
+                        let mut new_zoom = (r.zoom * scale_ratio).clamp(1.0, 3.2);
+                        if new_zoom < 1.03 && scale_ratio < 1.0 {
+                            new_zoom = 1.0;
+                        }
+                        if (new_zoom - r.zoom).abs() >= 0.005 {
+                            r.zoom = new_zoom;
+                            r.pan_x = doc_cx - center_x / r.zoom;
+                            r.pan_y = doc_cy - center_y / r.zoom;
+                            r.clamp_pan();
+                            r.gesture_active = true;
+                            if r.last_gesture_flush.elapsed() >= Duration::from_millis(115) {
+                                r.last_gesture_flush = Instant::now();
+                                self.pending_refresh =
+                                    Some(RefreshScope::Full(RefreshMode::FastInk));
+                            }
+                        }
+                    }
+                }
+            }
+            InputEvent::TouchPan { dx, dy } => {
+                if let Screen::Reader(r) = &mut self.screen {
+                    if r.comment_view == CommentView::Closed && r.is_zoomed() {
+                        r.pan_x -= dx / r.zoom;
+                        r.pan_y -= dy / r.zoom;
+                        r.clamp_pan();
+                        r.gesture_active = true;
+                        if r.last_gesture_flush.elapsed() >= Duration::from_millis(115) {
+                            r.last_gesture_flush = Instant::now();
+                            self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastInk));
+                        }
+                    }
+                }
+            }
+            InputEvent::TouchGestureEnd => {
+                if let Screen::Reader(r) = &mut self.screen {
+                    if r.gesture_active {
+                        r.gesture_active = false;
+                        if r.zoom < 1.03 {
+                            r.reset_zoom();
+                        }
+                        // Settle zoomed page with precomputed bilinear GL16 grayscale!
+                        self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
+                    }
+                }
+            }
             InputEvent::PenDown { x, y, pressure } => {
                 let ux = x as u32;
                 let uy = y as u32;
@@ -936,19 +1050,36 @@ impl App {
                             ActiveMode::Tool(ToolKind::Eraser) => {
                                 r.eraser_active = true;
                                 r.erased_batch.clear();
-                                if let Some(patch) = erase_near(r, x, y) {
-                                    // Borrow ends cleanly right after matching `self.screen`? No — restore right here using `self.canvas`!
+                                let (doc_x, doc_y) = r.screen_to_doc(x, y);
+                                if let Some(doc_patch) = erase_near(r, doc_x, doc_y) {
                                     let pidx = r.page_idx;
-                                    let clamped = clamp_rect_to(patch, vp);
+                                    let screen_patch = r.doc_rect_to_screen(doc_patch);
+                                    let clamped = clamp_rect_to(screen_patch, vp);
                                     if !clamped.is_empty() {
                                         if let Some(bg) = r.page_cache.get(&pidx) {
-                                            self.canvas.restore_from_bg(bg, clamped);
+                                            self.canvas.blit_zoomed_region(
+                                                bg,
+                                                clamped,
+                                                r.zoom,
+                                                r.pan_x,
+                                                r.pan_y,
+                                                true,
+                                            );
                                         } else {
                                             self.canvas.fill_rect(clamped, 255);
                                         }
                                         for s in r.strokes.iter().filter(|s| s.page == pidx) {
-                                            if s.bounds().is_some_and(|b| rects_intersect(b, clamped)) {
-                                                replay_stroke(&mut self.canvas, s, Some(clamped));
+                                            if s.bounds().is_some_and(|b| {
+                                                rects_intersect(r.doc_rect_to_screen(b), clamped)
+                                            }) {
+                                                replay_stroke_zoomed(
+                                                    &mut self.canvas,
+                                                    s,
+                                                    r.zoom,
+                                                    r.pan_x,
+                                                    r.pan_y,
+                                                    Some(clamped),
+                                                );
                                             }
                                         }
                                         self.canvas.take_dirty();
@@ -960,21 +1091,27 @@ impl App {
                                 tool @ (ToolKind::Pen | ToolKind::Pencil | ToolKind::Highlighter),
                             ) => {
                                 let width = r.stroke_size.width_for(tool);
-                                let pt = StrokePoint { x, y, pressure };
+                                let (doc_x, doc_y) = r.screen_to_doc(x, y);
+                                let doc_pt = StrokePoint {
+                                    x: doc_x,
+                                    y: doc_y,
+                                    pressure,
+                                };
+                                let screen_pt = StrokePoint { x, y, pressure };
                                 let stroke = Stroke {
                                     id: Uuid::new_v4().to_string()[..8].to_string(),
                                     page: r.page_idx,
                                     tool,
                                     width,
-                                    points: vec![pt],
+                                    points: vec![doc_pt],
                                     timestamp_ms: now_ms(),
                                 };
                                 let dirty = draw_stroke_segment(
                                     &mut self.canvas,
                                     tool,
-                                    width,
-                                    pt,
-                                    pt,
+                                    width * r.zoom,
+                                    screen_pt,
+                                    screen_pt,
                                     Some(vp),
                                 );
                                 r.active_stroke = Some(stroke);
@@ -1042,40 +1179,72 @@ impl App {
                     }
 
                     if r.eraser_active {
-                        if let Some(patch) = erase_near(r, x, y) {
+                        let (doc_x, doc_y) = r.screen_to_doc(x, y);
+                        if let Some(doc_patch) = erase_near(r, doc_x, doc_y) {
                             let pidx = r.page_idx;
-                            let clamped = clamp_rect_to(patch, vp);
+                            let screen_patch = r.doc_rect_to_screen(doc_patch);
+                            let clamped = clamp_rect_to(screen_patch, vp);
                             if !clamped.is_empty() {
                                 if let Some(bg) = r.page_cache.get(&pidx) {
-                                    self.canvas.restore_from_bg(bg, clamped);
+                                    self.canvas.blit_zoomed_region(
+                                        bg,
+                                        clamped,
+                                        r.zoom,
+                                        r.pan_x,
+                                        r.pan_y,
+                                        true,
+                                    );
                                 } else {
                                     self.canvas.fill_rect(clamped, 255);
                                 }
                                 for s in r.strokes.iter().filter(|s| s.page == pidx) {
-                                    if s.bounds().is_some_and(|b| rects_intersect(b, clamped)) {
-                                        replay_stroke(&mut self.canvas, s, Some(clamped));
+                                    if s.bounds().is_some_and(|b| {
+                                        rects_intersect(r.doc_rect_to_screen(b), clamped)
+                                    }) {
+                                        replay_stroke_zoomed(
+                                            &mut self.canvas,
+                                            s,
+                                            r.zoom,
+                                            r.pan_x,
+                                            r.pan_y,
+                                            Some(clamped),
+                                        );
                                     }
                                 }
                                 self.canvas.take_dirty();
                                 let _ = backend.present(&self.canvas, clamped, RefreshMode::FastUi);
                             }
                         }
-                    } else if let Some(stroke) = &mut r.active_stroke {
+                    } else if let (zoom, pan_x, pan_y, Some(stroke)) =
+                        (r.zoom, r.pan_x, r.pan_y, &mut r.active_stroke)
+                    {
                         if vp.contains(x as u32, y as u32) {
-                            let prev = *stroke.points.last().unwrap();
-                            let next = StrokePoint { x, y, pressure };
-                            let dx = next.x - prev.x;
-                            let dy = next.y - prev.y;
+                            let prev_doc = *stroke.points.last().unwrap();
+                            let prev_sx = (prev_doc.x - pan_x) * zoom;
+                            let prev_sy = (prev_doc.y - pan_y) * zoom;
+                            let dx = x - prev_sx;
+                            let dy = y - prev_sy;
                             if dx * dx + dy * dy >= 2.25 {
+                                let prev_screen = StrokePoint {
+                                    x: prev_sx,
+                                    y: prev_sy,
+                                    pressure: prev_doc.pressure,
+                                };
+                                let next_screen = StrokePoint { x, y, pressure };
+                                let next_doc = StrokePoint {
+                                    x: pan_x + x / zoom,
+                                    y: pan_y + y / zoom,
+                                    pressure,
+                                };
                                 let dirty = draw_stroke_segment(
                                     &mut self.canvas,
                                     stroke.tool,
-                                    stroke.width,
-                                    prev,
-                                    next,
+                                    stroke.width * zoom,
+                                    prev_screen,
+                                    next_screen,
                                     Some(vp),
                                 );
-                                stroke.points.push(next);
+                                stroke.points.push(next_doc);
                                 if !dirty.is_empty() {
                                     ink_dirty = ink_dirty.union(&dirty);
                                 }
@@ -1153,18 +1322,36 @@ impl App {
             InputEvent::AltEraserDown { x, y } | InputEvent::AltEraserMove { x, y } => {
                 if let Screen::Reader(r) = &mut self.screen {
                     let vp = r.viewport();
-                    if let Some(patch) = erase_near(r, x, y) {
+                    let (doc_x, doc_y) = r.screen_to_doc(x, y);
+                    if let Some(doc_patch) = erase_near(r, doc_x, doc_y) {
                         let pidx = r.page_idx;
-                        let clamped = clamp_rect_to(patch, vp);
+                        let screen_patch = r.doc_rect_to_screen(doc_patch);
+                        let clamped = clamp_rect_to(screen_patch, vp);
                         if !clamped.is_empty() {
                             if let Some(bg) = r.page_cache.get(&pidx) {
-                                self.canvas.restore_from_bg(bg, clamped);
+                                self.canvas.blit_zoomed_region(
+                                    bg,
+                                    clamped,
+                                    r.zoom,
+                                    r.pan_x,
+                                    r.pan_y,
+                                    true,
+                                );
                             } else {
                                 self.canvas.fill_rect(clamped, 255);
                             }
                             for s in r.strokes.iter().filter(|s| s.page == pidx) {
-                                if s.bounds().is_some_and(|b| rects_intersect(b, clamped)) {
-                                    replay_stroke(&mut self.canvas, s, Some(clamped));
+                                if s.bounds().is_some_and(|b| {
+                                    rects_intersect(r.doc_rect_to_screen(b), clamped)
+                                }) {
+                                    replay_stroke_zoomed(
+                                        &mut self.canvas,
+                                        s,
+                                        r.zoom,
+                                        r.pan_x,
+                                        r.pan_y,
+                                        Some(clamped),
+                                    );
                                 }
                             }
                             self.canvas.take_dirty();
@@ -1313,6 +1500,13 @@ impl App {
             UiAction::ToggleRail => {
                 if let Screen::Reader(r) = &mut self.screen {
                     r.rail_open = !r.rail_open;
+                    self.status_msg = None;
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
+                }
+            }
+            UiAction::ResetZoom => {
+                if let Screen::Reader(r) = &mut self.screen {
+                    r.reset_zoom();
                     self.status_msg = None;
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
                 }
@@ -1480,6 +1674,7 @@ impl App {
                 if let Screen::Reader(r) = &mut self.screen {
                     if r.page_idx > 0 {
                         r.page_idx -= 1;
+                        r.reset_zoom();
                         r.comment_view = CommentView::Closed;
                         r.comments_overlay_rect = None;
                         r.selection = None;
@@ -1493,6 +1688,7 @@ impl App {
                 if let Screen::Reader(r) = &mut self.screen {
                     if r.page_idx + 1 < r.manifest.pages.len() {
                         r.page_idx += 1;
+                        r.reset_zoom();
                         r.comment_view = CommentView::Closed;
                         r.comments_overlay_rect = None;
                         r.selection = None;
@@ -1920,11 +2116,23 @@ impl App {
 
     /// Swiss Hardware Reader with iconic 60px collapsible left vector icon rail & zero bottom bar.
     fn render_reader_swiss(&mut self, _battery: Option<u8>) {
-        // 1. Zero-copy background page blit (avoids cloning 2.63 MB Vec<u8> every frame!)
+        // 1. Background page blit: single-memcpy at 1.0x, fast nearest during live pinch/pan,
+        //    and crisp precomputed bilinear grayscale interpolation when settled!
         if let Screen::Reader(r) = &self.screen {
             let p = r.page_idx;
             if let Some(bg) = r.page_cache.get(&p) {
-                self.canvas.blit_gray(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, bg);
+                if r.is_zoomed() {
+                    self.canvas.blit_zoomed_region(
+                        bg,
+                        self.canvas.full_rect(),
+                        r.zoom,
+                        r.pan_x,
+                        r.pan_y,
+                        !r.gesture_active,
+                    );
+                } else {
+                    self.canvas.blit_gray(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, bg);
+                }
             } else {
                 self.canvas.clear(255);
             }
@@ -1940,6 +2148,9 @@ impl App {
             mode,
             stroke_size,
             rail_open,
+            zoom,
+            pan_x,
+            pan_y,
             comment_view,
             strokes,
             stamps,
@@ -1974,6 +2185,9 @@ impl App {
                 r.mode,
                 r.stroke_size,
                 r.rail_open,
+                r.zoom,
+                r.pan_x,
+                r.pan_y,
                 r.comment_view.clone(),
                 r.strokes
                     .iter()
@@ -1996,20 +2210,20 @@ impl App {
                 r.selection
                     .as_ref()
                     .filter(|s| s.page == p)
-                    .map(|s| s.bounds),
+                    .map(|s| r.doc_rect_to_screen(s.bounds)),
                 r.viewport(),
             )
         };
 
-        // 2. Highlighters, pen/pencil strokes, and stamps on clean full-width page (zero static margin notes!)
+        // 2. Highlighters, pen/pencil strokes, and stamps anchored cleanly to document coordinates!
         for s in strokes.iter().filter(|s| s.tool == ToolKind::Highlighter) {
-            replay_stroke(&mut self.canvas, s, Some(vp));
+            replay_stroke_zoomed(&mut self.canvas, s, zoom, pan_x, pan_y, Some(vp));
         }
         for s in strokes
             .iter()
             .filter(|s| matches!(s.tool, ToolKind::Pen | ToolKind::Pencil))
         {
-            replay_stroke(&mut self.canvas, s, Some(vp));
+            replay_stroke_zoomed(&mut self.canvas, s, zoom, pan_x, pan_y, Some(vp));
         }
         for st in &stamps {
             self.draw_stamp(st);
@@ -2067,6 +2281,7 @@ impl App {
                 &title,
                 page_idx,
                 page_count,
+                zoom,
                 replies.len(),
                 is_loading,
                 comments_open,
@@ -2089,7 +2304,7 @@ impl App {
                 );
             }
         } else {
-            // Pure-Paper Collapsed Mode: iconic circular toggle dot top-left + floating C comment badge + page counter!
+            // Pure-Paper Collapsed Mode: iconic circular toggle dot top-left + floating zoom/C pills + page counter!
             let dot = Rect::new(8, 8, 46, 46);
             self.canvas.fill_circle(31, 31, 21, 255);
             draw_icon(&mut self.canvas, Icon::CollapseClosed, dot, 20);
@@ -2097,6 +2312,17 @@ impl App {
                 rect: Rect::new(0, 0, 62, 62),
                 action: UiAction::ToggleRail,
             });
+
+            if zoom > 1.02 {
+                let z_lbl = format!("{zoom:.1}x x");
+                self.draw_swiss_pill_opt(
+                    Rect::new(DISPLAY_WIDTH - 332, 10, 106, 40),
+                    &z_lbl,
+                    false,
+                    UiAction::ResetZoom,
+                    true,
+                );
+            }
 
             if is_loading || !replies.is_empty() || comments_open {
                 let c_pill = Rect::new(DISPLAY_WIDTH - 216, 10, 96, 40);
@@ -2141,6 +2367,8 @@ impl App {
             &replies,
             &queued,
             pending_y,
+            zoom,
+            pan_y,
             if rail_open { READER_TOP_H + 14 } else { 66 },
         );
         if !comments_open {
@@ -2193,6 +2421,8 @@ impl App {
             page_idx,
             page_count,
             rail_open,
+            zoom,
+            pan_y,
             comments_open,
             strokes,
             replies,
@@ -2205,7 +2435,8 @@ impl App {
             };
             let p = r.page_idx;
             if let Some(bg) = r.page_cache.get(&p) {
-                self.canvas.restore_from_bg(bg, gutter);
+                self.canvas
+                    .blit_zoomed_region(bg, gutter, r.zoom, r.pan_x, r.pan_y, true);
             } else {
                 self.canvas.fill_rect(gutter, 255);
             }
@@ -2227,6 +2458,8 @@ impl App {
                 p,
                 r.manifest.pages.len().max(1),
                 r.rail_open,
+                r.zoom,
+                r.pan_y,
                 r.comment_view != CommentView::Closed,
                 r.strokes
                     .iter()
@@ -2251,6 +2484,7 @@ impl App {
                 &title,
                 page_idx,
                 page_count,
+                zoom,
                 replies.len(),
                 is_loading,
                 comments_open,
@@ -2278,6 +2512,8 @@ impl App {
             &replies,
             &queued,
             pending_y,
+            zoom,
+            pan_y,
             if rail_open { READER_TOP_H + 14 } else { 66 },
         );
         for (pin, action) in pin_buttons {
@@ -2307,6 +2543,7 @@ impl App {
         title: &str,
         page_idx: usize,
         page_count: usize,
+        zoom: f32,
         reply_count: usize,
         is_loading: bool,
         comments_open: bool,
@@ -2329,10 +2566,12 @@ impl App {
         }
 
         // Document index & title in crisp Swiss mono
+        let zoomed = zoom > 1.02;
+        let max_title_w = if zoomed { 672.0 } else { 790.0 };
         let header_title = format!("{doc_idx_lbl} / {}", title.to_ascii_uppercase());
         let fit = self
             .text
-            .fit_text(&header_title, 20.0, FontStyle::Mono, 790.0);
+            .fit_text(&header_title, 20.0, FontStyle::Mono, max_title_w);
         self.text.draw_text(
             &mut self.canvas,
             (RAIL_W + 18) as i32,
@@ -2343,6 +2582,18 @@ impl App {
             FontStyle::Mono,
             None,
         );
+
+        // One-tap zoom indicator & reset pill (`[ 1.5x x ]`) when pinched in
+        if zoomed {
+            let z_lbl = format!("{zoom:.1}x x");
+            self.draw_swiss_pill_opt(
+                Rect::new(764, 12, 108, 40),
+                &z_lbl,
+                false,
+                UiAction::ResetZoom,
+                register,
+            );
+        }
 
         // Pull-based [ASK AI] hardware button with crisp vector spark icon right in the top bar!
         self.draw_swiss_icon_label_btn_opt(
@@ -2913,6 +3164,7 @@ fn draw_comments_overlay(
 /// Draws crisp, non-overlapping `C1` / `C2` / `C..` comment pins in the pristine right gutter
 /// (`x = 1346..1398`, completely outside the 1108px book column!) aligned vertically with each asked note.
 /// Each `C1`/`C2` pin is decoupled and opens ONLY its own comment card!
+#[allow(clippy::too_many_arguments)]
 fn draw_gutter_comment_pins(
     canvas: &mut Canvas,
     text: &TextRenderer,
@@ -2920,19 +3172,28 @@ fn draw_gutter_comment_pins(
     replies: &[InlineReply],
     queued: &[QueuedMarginNote],
     pending_y: Option<u32>,
+    zoom: f32,
+    pan_y: f32,
     top_limit: u32,
 ) -> Vec<(Rect, UiAction)> {
+    let map_y = |doc_y: u32| -> u32 {
+        if zoom > 1.01 {
+            ((doc_y as f32 - pan_y) * zoom).round().max(0.0) as u32
+        } else {
+            doc_y
+        }
+    };
     let mut pins: Vec<(u32, String, bool, UiAction)> = Vec::new();
     for (idx, rep) in replies.iter().enumerate() {
-        let y = compute_strokes_bounds(page_strokes, &rep.stroke_ids)
+        let doc_y = compute_strokes_bounds(page_strokes, &rep.stroke_ids)
             .map(|b| b.y)
-            .unwrap_or(rep.placement.y)
-            .max(top_limit);
+            .unwrap_or(rep.placement.y);
+        let y = map_y(doc_y).max(top_limit);
         pins.push((y, format!("C{}", idx + 1), false, UiAction::OpenComment(idx)));
     }
     for q in queued {
         pins.push((
-            q.anchor_y.max(top_limit),
+            map_y(q.anchor_y).max(top_limit),
             "C..".to_string(),
             true,
             UiAction::ToggleCommentsAll,
@@ -2940,7 +3201,7 @@ fn draw_gutter_comment_pins(
     }
     if let Some(py) = pending_y {
         pins.push((
-            py.max(top_limit),
+            map_y(py).max(top_limit),
             "C..".to_string(),
             true,
             UiAction::ToggleCommentsAll,
@@ -3195,6 +3456,37 @@ fn replay_stroke(canvas: &mut Canvas, stroke: &Stroke, clip: Option<Rect>) {
     }
     for win in stroke.points.windows(2) {
         draw_stroke_segment(canvas, stroke.tool, stroke.width, win[0], win[1], clip);
+    }
+}
+
+fn replay_stroke_zoomed(
+    canvas: &mut Canvas,
+    stroke: &Stroke,
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    clip: Option<Rect>,
+) {
+    if zoom <= 1.005 && pan_x.abs() < 0.5 && pan_y.abs() < 0.5 {
+        replay_stroke(canvas, stroke, clip);
+        return;
+    }
+    if stroke.points.is_empty() {
+        return;
+    }
+    let map_pt = |p: StrokePoint| StrokePoint {
+        x: (p.x - pan_x) * zoom,
+        y: (p.y - pan_y) * zoom,
+        pressure: p.pressure,
+    };
+    let w = stroke.width * zoom;
+    if stroke.points.len() == 1 {
+        let sp = map_pt(stroke.points[0]);
+        draw_stroke_segment(canvas, stroke.tool, w, sp, sp, clip);
+        return;
+    }
+    for win in stroke.points.windows(2) {
+        draw_stroke_segment(canvas, stroke.tool, w, map_pt(win[0]), map_pt(win[1]), clip);
     }
 }
 

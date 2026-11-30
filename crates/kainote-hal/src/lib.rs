@@ -48,6 +48,16 @@ pub enum InputEvent {
     AltEraserMove { x: f32, y: f32 },
     AltEraserUp,
     TouchTap { x: u32, y: u32 },
+    /// Two-finger capacitive pinch/spread zoom around display `(center_x, center_y)`.
+    PinchZoom {
+        scale_ratio: f32,
+        center_x: f32,
+        center_y: f32,
+    },
+    /// Capacitive finger pan delta `(dx, dy)` in display pixels while zoomed in.
+    TouchPan { dx: f32, dy: f32 },
+    /// All fingers lifted after a pinch or pan gesture (triggers crisp grayscale settle).
+    TouchGestureEnd,
     ButtonPress(PhysicalButton),
     /// Simulator keyboard shortcut to switch tools (0=Pen, 1=Highlighter, 2=Eraser).
     QuickTool(u8),

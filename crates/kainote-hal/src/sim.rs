@@ -158,6 +158,22 @@ impl PlatformBackend for SimBackend {
         if self.window.is_key_pressed(Key::R, KeyRepeat::No) {
             out.push(InputEvent::ForceRefresh);
         }
+        if self.window.is_key_pressed(Key::Equal, KeyRepeat::No) {
+            out.push(InputEvent::PinchZoom {
+                scale_ratio: 1.25,
+                center_x: (DISPLAY_WIDTH / 2) as f32,
+                center_y: (DISPLAY_HEIGHT / 2) as f32,
+            });
+            out.push(InputEvent::TouchGestureEnd);
+        }
+        if self.window.is_key_pressed(Key::Minus, KeyRepeat::No) {
+            out.push(InputEvent::PinchZoom {
+                scale_ratio: 0.8,
+                center_x: (DISPLAY_WIDTH / 2) as f32,
+                center_y: (DISPLAY_HEIGHT / 2) as f32,
+            });
+            out.push(InputEvent::TouchGestureEnd);
+        }
 
         // Mouse -> stylus pen (left button) / quick eraser (right button).
         let pos = self.window.get_mouse_pos(MouseMode::Clamp).map(|(mx, my)| {

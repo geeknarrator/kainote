@@ -49,9 +49,11 @@ const KEY_POWER: u16 = 116;
 const ABS_X: u16 = 0x00;
 const ABS_Y: u16 = 0x01;
 const ABS_PRESSURE: u16 = 0x18;
+const ABS_MT_SLOT: u16 = 0x2f;
 const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
+const MAX_MT_SLOTS: usize = 5;
 
 /// Exact 32-bit ARMv7 Linux kernel `struct input_event` layout (16 bytes).
 /// Crucial: musl 1.2+ on ARMv7 uses 64-bit `time_t` (making `libc::input_event` 24 bytes),
@@ -219,13 +221,39 @@ struct WacomState {
     rubber_active: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct TouchSlot {
+    active: bool,
+    raw_x: i32,
+    raw_y: i32,
+}
+
 struct TouchState {
     file: File,
     max_x: f32,
     max_y: f32,
-    cur_x: i32,
-    cur_y: i32,
-    down: bool,
+    cur_slot: usize,
+    slot_valid: bool,
+    slots: [TouchSlot; MAX_MT_SLOTS],
+    session_active: bool,
+    gesture_moved: bool,
+    had_multi: bool,
+    single_start: Option<(f32, f32)>,
+    single_last: Option<(f32, f32)>,
+    prev_pinch_dist: Option<f32>,
+    prev_mid: Option<(f32, f32)>,
+}
+
+impl TouchState {
+    #[inline]
+    fn map_slot(&self, s: &TouchSlot) -> (f32, f32) {
+        // rM1 cyttsp5_mt portrait mapping (inverted on both axes).
+        let x = (((self.max_x - s.raw_x as f32) / self.max_x) * DISPLAY_WIDTH as f32)
+            .clamp(0.0, (DISPLAY_WIDTH - 1) as f32);
+        let y = (((self.max_y - s.raw_y as f32) / self.max_y) * DISPLAY_HEIGHT as f32)
+            .clamp(0.0, (DISPLAY_HEIGHT - 1) as f32);
+        (x, y)
+    }
 }
 
 pub struct Rm1Backend {
@@ -585,27 +613,139 @@ impl PlatformBackend for Rm1Backend {
             }
         }
 
-        // 2. Capacitive touchscreen (cyttsp5_mt)
+        // 2. Capacitive touchscreen (cyttsp5_mt — Linux Type-B multi-touch: tap, pinch-zoom, finger pan)
         if let Some(t) = &mut self.touch {
             self.ev_buf.clear();
             read_input_events(&mut t.file, &mut self.ev_buf);
             for &ev in &self.ev_buf {
                 match (ev.type_, ev.code) {
-                    (EV_ABS, ABS_MT_POSITION_X) => t.cur_x = ev.value,
-                    (EV_ABS, ABS_MT_POSITION_Y) => t.cur_y = ev.value,
-                    (EV_ABS, ABS_MT_TRACKING_ID) => {
-                        if ev.value >= 0 {
-                            t.down = true;
-                        } else if t.down {
-                            t.down = false;
-                            // rM1 cyttsp5_mt portrait mapping (inverted on both axes).
-                            let x = (((t.max_x - t.cur_x as f32) / t.max_x) * DISPLAY_WIDTH as f32)
-                                .clamp(0.0, (DISPLAY_WIDTH - 1) as f32)
-                                as u32;
-                            let y = (((t.max_y - t.cur_y as f32) / t.max_y) * DISPLAY_HEIGHT as f32)
-                                .clamp(0.0, (DISPLAY_HEIGHT - 1) as f32)
-                                as u32;
-                            out.push(InputEvent::TouchTap { x, y });
+                    (EV_ABS, ABS_MT_SLOT) => {
+                        if ev.value >= 0 && (ev.value as usize) < MAX_MT_SLOTS {
+                            t.cur_slot = ev.value as usize;
+                            t.slot_valid = true;
+                        } else {
+                            t.slot_valid = false;
+                        }
+                    }
+                    (EV_ABS, ABS_MT_TRACKING_ID) if t.slot_valid => {
+                        t.slots[t.cur_slot].active = ev.value >= 0;
+                    }
+                    (EV_ABS, ABS_MT_POSITION_X) if t.slot_valid => {
+                        t.slots[t.cur_slot].raw_x = ev.value;
+                    }
+                    (EV_ABS, ABS_MT_POSITION_Y) if t.slot_valid => {
+                        t.slots[t.cur_slot].raw_y = ev.value;
+                    }
+                    (EV_SYN, 0) => {
+                        let mut active_pts = [(0.0f32, 0.0f32); 2];
+                        let mut active_count = 0usize;
+                        for s in &t.slots {
+                            if s.active {
+                                if active_count < 2 {
+                                    active_pts[active_count] = t.map_slot(s);
+                                }
+                                active_count += 1;
+                            }
+                        }
+
+                        if active_count >= 2 {
+                            t.session_active = true;
+                            t.had_multi = true;
+                            t.single_last = None;
+
+                            let (x0, y0) = active_pts[0];
+                            let (x1, y1) = active_pts[1];
+                            let mx = 0.5 * (x0 + x1);
+                            let my = 0.5 * (y0 + y1);
+                            let dist = (x1 - x0).hypot(y1 - y0);
+
+                            if let (Some(prev_d), Some((pmx, pmy))) =
+                                (t.prev_pinch_dist, t.prev_mid)
+                            {
+                                let mdx = mx - pmx;
+                                let mdy = my - pmy;
+                                if mdx * mdx + mdy * mdy >= 9.0 {
+                                    out.push(InputEvent::TouchPan { dx: mdx, dy: mdy });
+                                    t.prev_mid = Some((mx, my));
+                                    t.gesture_moved = true;
+                                }
+                                if dist > 24.0 && prev_d > 24.0 {
+                                    let ratio = dist / prev_d;
+                                    if (ratio - 1.0).abs() >= 0.012 {
+                                        out.push(InputEvent::PinchZoom {
+                                            scale_ratio: ratio,
+                                            center_x: mx,
+                                            center_y: my,
+                                        });
+                                        t.prev_pinch_dist = Some(dist);
+                                        t.gesture_moved = true;
+                                    }
+                                }
+                            } else {
+                                t.prev_pinch_dist = Some(dist);
+                                t.prev_mid = Some((mx, my));
+                            }
+                        } else if active_count == 1 {
+                            t.session_active = true;
+                            let (x, y) = active_pts[0];
+                            if t.prev_pinch_dist.take().is_some() {
+                                // Smooth transition from 2 fingers down to 1 finger without coordinate jump.
+                                t.prev_mid = None;
+                                t.single_last = Some((x, y));
+                            } else if !t.had_multi {
+                                if let Some((sx0, sy0)) = t.single_start {
+                                    let (lx, ly) = t.single_last.unwrap_or((x, y));
+                                    if !t.gesture_moved {
+                                        let dx0 = x - sx0;
+                                        let dy0 = y - sy0;
+                                        if dx0 * dx0 + dy0 * dy0 >= 28.0 * 28.0 {
+                                            t.gesture_moved = true;
+                                            out.push(InputEvent::TouchPan {
+                                                dx: x - lx,
+                                                dy: y - ly,
+                                            });
+                                        }
+                                        t.single_last = Some((x, y));
+                                    } else {
+                                        let dx = x - lx;
+                                        let dy = y - ly;
+                                        if dx * dx + dy * dy >= 9.0 {
+                                            out.push(InputEvent::TouchPan { dx, dy });
+                                            t.single_last = Some((x, y));
+                                        }
+                                    }
+                                } else {
+                                    t.single_start = Some((x, y));
+                                    t.single_last = Some((x, y));
+                                }
+                            } else if let Some((lx, ly)) = t.single_last {
+                                let dx = x - lx;
+                                let dy = y - ly;
+                                if dx * dx + dy * dy >= 9.0 {
+                                    out.push(InputEvent::TouchPan { dx, dy });
+                                    t.single_last = Some((x, y));
+                                }
+                            } else {
+                                t.single_last = Some((x, y));
+                            }
+                        } else if t.session_active {
+                            if !t.gesture_moved && !t.had_multi {
+                                if let Some((lx, ly)) = t.single_last {
+                                    out.push(InputEvent::TouchTap {
+                                        x: lx.round() as u32,
+                                        y: ly.round() as u32,
+                                    });
+                                }
+                            } else {
+                                out.push(InputEvent::TouchGestureEnd);
+                            }
+                            t.session_active = false;
+                            t.gesture_moved = false;
+                            t.had_multi = false;
+                            t.single_start = None;
+                            t.single_last = None;
+                            t.prev_pinch_dist = None;
+                            t.prev_mid = None;
                         }
                     }
                     _ => {}
@@ -741,9 +881,16 @@ fn discover_input_devices() -> (Option<WacomState>, Option<TouchState>, Option<F
                 file,
                 max_x,
                 max_y,
-                cur_x: 0,
-                cur_y: 0,
-                down: false,
+                cur_slot: 0,
+                slot_valid: true,
+                slots: [TouchSlot::default(); MAX_MT_SLOTS],
+                session_active: false,
+                gesture_moved: false,
+                had_multi: false,
+                single_start: None,
+                single_last: None,
+                prev_pinch_dist: None,
+                prev_mid: None,
             });
         } else if (lower.contains("gpio") || lower.contains("keys")) && buttons.is_none() {
             eprintln!("[rm1] buttons={dev_path} ({})", name.trim());
