@@ -46,9 +46,12 @@ const EPDC_FLAG_FORCE_MONOCHROME: u32 = 0x01;
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
+const SYN_REPORT: u16 = 0;
+const SYN_DROPPED: u16 = 3;
 
-const BTN_TOUCH: u16 = 0x14a;
+const BTN_TOOL_PEN: u16 = 0x140;
 const BTN_TOOL_RUBBER: u16 = 0x141;
+const BTN_TOUCH: u16 = 0x14a;
 const KEY_HOME: u16 = 102;
 const KEY_LEFT: u16 = 105;
 const KEY_RIGHT: u16 = 106;
@@ -58,10 +61,13 @@ const ABS_X: u16 = 0x00;
 const ABS_Y: u16 = 0x01;
 const ABS_PRESSURE: u16 = 0x18;
 const ABS_MT_SLOT: u16 = 0x2f;
+const ABS_MT_TOUCH_MAJOR: u16 = 0x30;
 const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
 const MAX_MT_SLOTS: usize = 5;
+/// Lock out all capacitive touch for 1.1s while and after the Wacom stylus is in hover/touch proximity!
+const PALM_REJECT_COOLDOWN_MS: u128 = 1100;
 
 /// Exact 32-bit ARMv7 Linux kernel `struct input_event` layout (16 bytes).
 /// Crucial: musl 1.2+ on ARMv7 uses 64-bit `time_t` (making `libc::input_event` 24 bytes),
@@ -210,6 +216,16 @@ fn eviocgabs(axis: u16) -> libc::Ioctl {
     ((2u32 << 30) | (24u32 << 16) | ((b'E' as u32) << 8) | (0x40 + axis as u32)) as libc::Ioctl
 }
 
+fn eviocgkey(len: usize) -> libc::Ioctl {
+    ((2u32 << 30) | ((len as u32) << 16) | ((b'E' as u32) << 8) | 0x18) as libc::Ioctl
+}
+
+#[inline]
+fn test_key_bit(bits: &[u8], code: u16) -> bool {
+    let idx = (code as usize) / 8;
+    idx < bits.len() && (bits[idx] & (1u8 << (code & 7))) != 0
+}
+
 /// Precomputed grayscale -> RGB565 LUT for ultra-fast framebuffer blits on ARMv7.
 const fn build_rgb565_lut() -> [u16; 256] {
     let mut lut = [0u16; 256];
@@ -231,9 +247,11 @@ struct WacomState {
     raw_x: i32,
     raw_y: i32,
     raw_pressure: i32,
+    pen_prox: bool,
     touching: bool,
     was_touching: bool,
     rubber_active: bool,
+    last_active: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -242,6 +260,7 @@ struct TouchSlot {
     initialized: bool,
     raw_x: i32,
     raw_y: i32,
+    touch_major: i32,
     smooth_x: f32,
     smooth_y: f32,
 }
@@ -250,16 +269,19 @@ struct TouchState {
     file: File,
     max_x: f32,
     max_y: f32,
+    max_major: f32,
     cur_slot: usize,
     slot_valid: bool,
     slots: [TouchSlot; MAX_MT_SLOTS],
     session_active: bool,
+    suppressed_by_palm: bool,
+    pinch_committed: bool,
     gesture_moved: bool,
     had_multi: bool,
     single_start: Option<(f32, f32)>,
     single_last: Option<(f32, f32)>,
+    init_pinch_dist: Option<f32>,
     prev_pinch_dist: Option<f32>,
-    prev_mid: Option<(f32, f32)>,
 }
 
 impl TouchState {
@@ -664,9 +686,69 @@ impl PlatformBackend for Rm1Backend {
                     (EV_ABS, ABS_X) => w.raw_x = ev.value,
                     (EV_ABS, ABS_Y) => w.raw_y = ev.value,
                     (EV_ABS, ABS_PRESSURE) => w.raw_pressure = ev.value,
-                    (EV_KEY, BTN_TOUCH) => w.touching = ev.value != 0,
-                    (EV_KEY, BTN_TOOL_RUBBER) => w.rubber_active = ev.value != 0,
-                    (EV_SYN, 0) => {
+                    (EV_KEY, BTN_TOOL_PEN) => {
+                        w.pen_prox = ev.value != 0;
+                        if !w.pen_prox && !w.rubber_active {
+                            w.touching = false;
+                            w.raw_pressure = 0;
+                        }
+                        w.last_active = Some(std::time::Instant::now());
+                    }
+                    (EV_KEY, BTN_TOUCH) => {
+                        w.touching = ev.value != 0;
+                        w.last_active = Some(std::time::Instant::now());
+                    }
+                    (EV_KEY, BTN_TOOL_RUBBER) => {
+                        w.rubber_active = ev.value != 0;
+                        if !w.pen_prox && !w.rubber_active {
+                            w.touching = false;
+                            w.raw_pressure = 0;
+                        }
+                        w.last_active = Some(std::time::Instant::now());
+                    }
+                    (EV_SYN, SYN_DROPPED) => {
+                        // Resync Wacom key & axis state directly from the kernel on evdev buffer overrun
+                        // so `touching` / `pen_prox` can NEVER get stuck true and lock out touch!
+                        let mut key_bits = [0u8; 96];
+                        if unsafe {
+                            libc::ioctl(
+                                w.file.as_raw_fd(),
+                                eviocgkey(key_bits.len()),
+                                key_bits.as_mut_ptr(),
+                            )
+                        } >= 0
+                        {
+                            w.pen_prox = test_key_bit(&key_bits, BTN_TOOL_PEN);
+                            w.rubber_active = test_key_bit(&key_bits, BTN_TOOL_RUBBER);
+                            w.touching = (w.pen_prox || w.rubber_active)
+                                && test_key_bit(&key_bits, BTN_TOUCH);
+                        }
+                        let mut info = InputAbsInfo::default();
+                        if unsafe { libc::ioctl(w.file.as_raw_fd(), eviocgabs(ABS_X), &mut info) }
+                            >= 0
+                        {
+                            w.raw_x = info.value;
+                        }
+                        if unsafe { libc::ioctl(w.file.as_raw_fd(), eviocgabs(ABS_Y), &mut info) }
+                            >= 0
+                        {
+                            w.raw_y = info.value;
+                        }
+                        if unsafe {
+                            libc::ioctl(w.file.as_raw_fd(), eviocgabs(ABS_PRESSURE), &mut info)
+                        } >= 0
+                        {
+                            w.raw_pressure = info.value;
+                        }
+                        if !w.touching && w.was_touching {
+                            out.push(InputEvent::PenUp);
+                            w.was_touching = false;
+                        }
+                    }
+                    (EV_SYN, SYN_REPORT) => {
+                        if w.pen_prox || w.rubber_active || w.touching || w.was_touching {
+                            w.last_active = Some(std::time::Instant::now());
+                        }
                         let dx = (w.raw_y as f32 / w.max_y) * DISPLAY_WIDTH as f32;
                         let dy = ((w.max_x - w.raw_x as f32) / w.max_x) * DISPLAY_HEIGHT as f32;
                         let x = dx.clamp(0.0, (DISPLAY_WIDTH - 1) as f32);
@@ -699,8 +781,19 @@ impl PlatformBackend for Rm1Backend {
             }
         }
 
-        // 2. Capacitive touchscreen (cyttsp5_mt — Linux Type-B multi-touch: tap, pinch-zoom, finger pan)
+        let palm_locked = self.wacom.as_ref().is_some_and(|w| {
+            w.pen_prox
+                || w.rubber_active
+                || w.touching
+                || w.last_active
+                    .is_some_and(|ts| ts.elapsed().as_millis() < PALM_REJECT_COOLDOWN_MS)
+        });
+
+        // 2. Capacitive touchscreen (cyttsp5_mt — strict palm rejection: ONLY button taps & 2-finger pinch-zoom!)
         if let Some(t) = &mut self.touch {
+            if palm_locked {
+                t.suppressed_by_palm = true;
+            }
             self.ev_buf.clear();
             read_input_events(&mut t.file, &mut self.ev_buf);
             for &ev in &self.ev_buf {
@@ -718,7 +811,11 @@ impl PlatformBackend for Rm1Backend {
                         t.slots[t.cur_slot].active = now_active;
                         if !now_active {
                             t.slots[t.cur_slot].initialized = false;
+                            t.slots[t.cur_slot].touch_major = 0;
                         }
+                    }
+                    (EV_ABS, ABS_MT_TOUCH_MAJOR) if t.slot_valid => {
+                        t.slots[t.cur_slot].touch_major = ev.value;
                     }
                     (EV_ABS, ABS_MT_POSITION_X) if t.slot_valid => {
                         t.slots[t.cur_slot].raw_x = ev.value;
@@ -726,13 +823,35 @@ impl PlatformBackend for Rm1Backend {
                     (EV_ABS, ABS_MT_POSITION_Y) if t.slot_valid => {
                         t.slots[t.cur_slot].raw_y = ev.value;
                     }
-                    (EV_SYN, 0) => {
+                    (EV_SYN, SYN_DROPPED) => {
+                        // Reset touch slot tracking on evdev overrun so no ghost finger slot remains active.
+                        t.slots = [TouchSlot::default(); MAX_MT_SLOTS];
+                        t.session_active = false;
+                        t.suppressed_by_palm = false;
+                        t.pinch_committed = false;
+                        t.gesture_moved = false;
+                        t.had_multi = false;
+                        t.single_start = None;
+                        t.single_last = None;
+                        t.init_pinch_dist = None;
+                        t.prev_pinch_dist = None;
+                    }
+                    (EV_SYN, SYN_REPORT) => {
                         let mut active_pts = [(0.0f32, 0.0f32); 2];
                         let mut active_count = 0usize;
+                        let mut palm_blob = false;
                         let max_x = t.max_x;
                         let max_y = t.max_y;
+                        let palm_major_thresh = if t.max_major >= 20.0 {
+                            (t.max_major * 0.36) as i32
+                        } else {
+                            i32::MAX
+                        };
                         for s in &mut t.slots {
                             if s.active {
+                                if s.touch_major >= palm_major_thresh {
+                                    palm_blob = true;
+                                }
                                 let pt = TouchState::update_slot_smooth(max_x, max_y, s);
                                 if active_count < 2 {
                                     active_pts[active_count] = pt;
@@ -741,104 +860,84 @@ impl PlatformBackend for Rm1Backend {
                             }
                         }
 
-                        if active_count >= 2 {
+                        // Reject immediately if Wacom pen is near/recent, >=3 contacts (palm/knuckles), or wide palm blob!
+                        if palm_locked || palm_blob || active_count >= 3 {
+                            t.suppressed_by_palm = true;
+                        }
+
+                        if active_count == 2 {
                             t.session_active = true;
                             t.had_multi = true;
                             t.single_last = None;
 
-                            let (x0, y0) = active_pts[0];
-                            let (x1, y1) = active_pts[1];
-                            let mx = 0.5 * (x0 + x1);
-                            let my = 0.5 * (y0 + y1);
-                            let dist = (x1 - x0).hypot(y1 - y0);
+                            if !t.suppressed_by_palm {
+                                let (x0, y0) = active_pts[0];
+                                let (x1, y1) = active_pts[1];
+                                let mx = 0.5 * (x0 + x1);
+                                let my = 0.5 * (y0 + y1);
+                                let dist = (x1 - x0).hypot(y1 - y0);
 
-                            if let (Some(prev_d), Some((pmx, pmy))) =
-                                (t.prev_pinch_dist, t.prev_mid)
-                            {
-                                let mdx = mx - pmx;
-                                let mdy = my - pmy;
-                                if mdx * mdx + mdy * mdy >= 9.0 {
-                                    out.push(InputEvent::TouchPan { dx: mdx, dy: mdy });
-                                    t.prev_mid = Some((mx, my));
-                                    t.gesture_moved = true;
-                                }
-                                if dist > 24.0 && prev_d > 24.0 {
-                                    let ratio = dist / prev_d;
-                                    if (ratio - 1.0).abs() >= 0.012 {
-                                        out.push(InputEvent::PinchZoom {
-                                            scale_ratio: ratio,
-                                            center_x: mx,
-                                            center_y: my,
-                                        });
-                                        t.prev_pinch_dist = Some(dist);
-                                        t.gesture_moved = true;
+                                if (65.0..=1250.0).contains(&dist) {
+                                    let init_d = *t.init_pinch_dist.get_or_insert(dist);
+                                    let prev_d = *t.prev_pinch_dist.get_or_insert(dist);
+                                    if !t.pinch_committed
+                                        && init_d > 40.0
+                                        && (dist / init_d - 1.0).abs() >= 0.055
+                                    {
+                                        t.pinch_committed = true;
+                                    }
+                                    if t.pinch_committed && prev_d > 40.0 {
+                                        let ratio = dist / prev_d;
+                                        if (ratio - 1.0).abs() >= 0.012 {
+                                            out.push(InputEvent::PinchZoom {
+                                                scale_ratio: ratio,
+                                                center_x: mx,
+                                                center_y: my,
+                                            });
+                                            t.prev_pinch_dist = Some(dist);
+                                            t.gesture_moved = true;
+                                        }
                                     }
                                 }
-                            } else {
-                                t.prev_pinch_dist = Some(dist);
-                                t.prev_mid = Some((mx, my));
                             }
                         } else if active_count == 1 {
                             t.session_active = true;
+                            t.prev_pinch_dist = None;
                             let (x, y) = active_pts[0];
-                            if t.prev_pinch_dist.take().is_some() {
-                                // Smooth transition from 2 fingers down to 1 finger without coordinate jump.
-                                t.prev_mid = None;
-                                t.single_last = Some((x, y));
-                            } else if !t.had_multi {
+                            if !t.had_multi && !t.suppressed_by_palm {
                                 if let Some((sx0, sy0)) = t.single_start {
-                                    let (lx, ly) = t.single_last.unwrap_or((x, y));
-                                    if !t.gesture_moved {
-                                        let dx0 = x - sx0;
-                                        let dy0 = y - sy0;
-                                        if dx0 * dx0 + dy0 * dy0 >= 28.0 * 28.0 {
-                                            t.gesture_moved = true;
-                                            out.push(InputEvent::TouchPan {
-                                                dx: x - lx,
-                                                dy: y - ly,
-                                            });
-                                        }
-                                        t.single_last = Some((x, y));
-                                    } else {
-                                        let dx = x - lx;
-                                        let dy = y - ly;
-                                        if dx * dx + dy * dy >= 9.0 {
-                                            out.push(InputEvent::TouchPan { dx, dy });
-                                            t.single_last = Some((x, y));
-                                        }
+                                    let dx0 = x - sx0;
+                                    let dy0 = y - sy0;
+                                    if dx0 * dx0 + dy0 * dy0 >= 32.0 * 32.0 {
+                                        // Single-finger drag is ignored (cancels tap, emits NO pan!).
+                                        t.gesture_moved = true;
                                     }
+                                    t.single_last = Some((x, y));
                                 } else {
                                     t.single_start = Some((x, y));
                                     t.single_last = Some((x, y));
                                 }
-                            } else if let Some((lx, ly)) = t.single_last {
-                                let dx = x - lx;
-                                let dy = y - ly;
-                                if dx * dx + dy * dy >= 9.0 {
-                                    out.push(InputEvent::TouchPan { dx, dy });
-                                    t.single_last = Some((x, y));
-                                }
-                            } else {
-                                t.single_last = Some((x, y));
                             }
                         } else if t.session_active {
-                            if !t.gesture_moved && !t.had_multi {
+                            if !t.suppressed_by_palm && !t.gesture_moved && !t.had_multi {
                                 if let Some((lx, ly)) = t.single_last {
                                     out.push(InputEvent::TouchTap {
                                         x: lx.round() as u32,
                                         y: ly.round() as u32,
                                     });
                                 }
-                            } else {
+                            } else if !t.suppressed_by_palm && t.pinch_committed {
                                 out.push(InputEvent::TouchGestureEnd);
                             }
                             t.session_active = false;
+                            t.suppressed_by_palm = false;
+                            t.pinch_committed = false;
                             t.gesture_moved = false;
                             t.had_multi = false;
                             t.single_start = None;
                             t.single_last = None;
+                            t.init_pinch_dist = None;
                             t.prev_pinch_dist = None;
-                            t.prev_mid = None;
                         }
                     }
                     _ => {}
@@ -959,31 +1058,37 @@ fn discover_input_devices() -> (Option<WacomState>, Option<TouchState>, Option<F
                 raw_x: 0,
                 raw_y: 0,
                 raw_pressure: 0,
+                pen_prox: false,
                 touching: false,
                 was_touching: false,
                 rubber_active: false,
+                last_active: None,
             });
         } else if (lower.contains("cyttsp") || lower.contains("touch")) && touch.is_none() {
             let max_x = query_abs_max(&file, ABS_MT_POSITION_X, 767.0);
             let max_y = query_abs_max(&file, ABS_MT_POSITION_Y, 1023.0);
+            let max_major = query_abs_max(&file, ABS_MT_TOUCH_MAJOR, 255.0);
             eprintln!(
-                "[rm1] touch={dev_path} ({}) max=({max_x},{max_y})",
+                "[rm1] touch={dev_path} ({}) max=({max_x},{max_y}) major={max_major}",
                 name.trim()
             );
             touch = Some(TouchState {
                 file,
                 max_x,
                 max_y,
+                max_major,
                 cur_slot: 0,
                 slot_valid: true,
                 slots: [TouchSlot::default(); MAX_MT_SLOTS],
                 session_active: false,
+                suppressed_by_palm: false,
+                pinch_committed: false,
                 gesture_moved: false,
                 had_multi: false,
                 single_start: None,
                 single_last: None,
+                init_pinch_dist: None,
                 prev_pinch_dist: None,
-                prev_mid: None,
             });
         } else if (lower.contains("gpio") || lower.contains("keys")) && buttons.is_none() {
             eprintln!("[rm1] buttons={dev_path} ({})", name.trim());
