@@ -509,6 +509,16 @@ pub struct SketchTaskStatus {
     pub error: Option<String>,
 }
 
+/// Lightweight non-exporting ink & stamp autosave payload (preserves existing daemon AI replies!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutosaveRequest {
+    pub doc_id: String,
+    pub strokes: Vec<Stroke>,
+    #[serde(default)]
+    pub stamps: Vec<Stamp>,
+    pub updated_at_ms: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

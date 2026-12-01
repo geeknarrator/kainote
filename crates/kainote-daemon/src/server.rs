@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use kainote_protocol::{
-    AgentReplyRequest, AskInlineRequest, PushDocRequest, ReviewSubmission, SketchAskRequest, Stroke,
+    AgentReplyRequest, AskInlineRequest, AutosaveRequest, PushDocRequest, ReviewSubmission,
+    SketchAskRequest, Stroke,
 };
 
 use crate::config::AppConfig;
@@ -331,6 +332,22 @@ fn handle_connection(
             ),
             Err(e) => write_json(&mut stream, 500, &serde_json::json!({ "error": e.to_string() })),
         },
+        ("POST", ["docs", id, "autosave"]) => {
+            let payload: AutosaveRequest = match serde_json::from_slice(&req.body) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        &serde_json::json!({ "error": format!("invalid autosave json: {e}") }),
+                    );
+                }
+            };
+            match store.autosave_doc(id, payload) {
+                Ok(()) => write_json(&mut stream, 200, &serde_json::json!({ "saved": true })),
+                Err(e) => write_json(&mut stream, 404, &serde_json::json!({ "error": e.to_string() })),
+            }
+        }
         ("POST", ["docs", id, "review"]) => {
             let sub: ReviewSubmission = match serde_json::from_slice(&req.body) {
                 Ok(s) => s,

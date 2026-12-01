@@ -747,9 +747,9 @@ pub fn prepare_sketch_ask(
             ai_strokes: Vec::new(),
             error: None,
         };
-        fs::write(
-            tasks_dir.join(format!("{tid}.json")),
-            serde_json::to_string_pretty(&init_status)?,
+        crate::store::atomic_write(
+            &tasks_dir.join(format!("{tid}.json")),
+            serde_json::to_string_pretty(&init_status)?.as_bytes(),
         )?;
         return Ok(SketchOutcome::Async { task_id: tid, job });
     }
@@ -806,10 +806,9 @@ pub fn execute_async_sketch_job(
         }
     };
 
-    let _ = fs::write(
-        tasks_dir.join(format!("{task_id}.json")),
-        serde_json::to_string_pretty(&status).unwrap_or_default(),
-    );
+    if let Ok(json) = serde_json::to_string_pretty(&status) {
+        let _ = crate::store::atomic_write(&tasks_dir.join(format!("{task_id}.json")), json.as_bytes());
+    }
     status
 }
 

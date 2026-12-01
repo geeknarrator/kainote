@@ -1,12 +1,16 @@
+use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use kainote_protocol::{
-    AgentReplyRequest, AskInlineRequest, AskInlineResponse, DocCategory, DocKind, DocManifest,
-    DocStatus, DocSummary, InlineReply, PendingQuestion, PushDocRequest, PushDocResponse,
-    ReviewExport, ReviewSubmission, SketchAskRequest, SketchAskResponse, SketchTaskStatus, Stroke,
+    AgentReplyRequest, AskInlineRequest, AskInlineResponse, AutosaveRequest, DocCategory, DocKind,
+    DocManifest, DocStatus, DocSummary, InlineReply, PendingQuestion, PushDocRequest,
+    PushDocResponse, ReviewExport, ReviewSubmission, SketchAskRequest, SketchAskResponse,
+    SketchTaskStatus, Stroke,
 };
 use uuid::Uuid;
 
@@ -21,9 +25,48 @@ use crate::sketch_ai::{
     execute_async_sketch_job, make_immediate_response, prepare_sketch_ask, SketchOutcome,
 };
 
+/// Atomically writes `bytes` to `path` via a unique sibling temporary file + `fsync` + `rename`,
+/// ensuring readers never observe truncated or partially written JSON/Markdown state.
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent)?;
+    }
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| "file".into());
+    let nonce = &Uuid::new_v4().to_string()[..8];
+    let tmp_path = parent.join(format!(".tmp.{fname}.{nonce}"));
+
+    let write_res = (|| -> Result<()> {
+        let mut file = fs::File::create(&tmp_path)
+            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync temp file {}", tmp_path.display()))?;
+        drop(file);
+        fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "failed to rename {} -> {}",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
+    doc_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl Store {
@@ -35,7 +78,17 @@ impl Store {
         fs::create_dir_all(root.join("inbox/articles"))?;
         fs::create_dir_all(root.join("questions/pending"))?;
         fs::create_dir_all(root.join("questions/answered"))?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            doc_locks: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    fn doc_mutex(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.doc_locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub fn default_data_dir() -> PathBuf {
@@ -75,6 +128,10 @@ impl Store {
             &req.content,
             req.source_path.as_deref().or(req.source_url.as_deref()),
         )?;
+
+        let doc_lock = self.doc_mutex(&id);
+        let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
+
         let dir = self.doc_dir(&id);
         fs::create_dir_all(&dir)?;
 
@@ -107,11 +164,11 @@ impl Store {
             summary: summary.clone(),
             pages: page_metas,
         };
-        fs::write(
-            dir.join("manifest.json"),
-            serde_json::to_string_pretty(&manifest)?,
+        atomic_write(&dir.join("source.txt"), req.content.as_bytes())?;
+        atomic_write(
+            &dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest)?.as_bytes(),
         )?;
-        fs::write(dir.join("source.txt"), &req.content)?;
 
         Ok(PushDocResponse {
             id,
@@ -134,6 +191,17 @@ impl Store {
             if !dir.is_dir() {
                 continue;
             }
+            let Some(id_os) = dir.file_name() else {
+                continue;
+            };
+            let id = id_os.to_string_lossy().to_string();
+            if id.starts_with('.') {
+                continue;
+            }
+
+            let doc_lock = self.doc_mutex(&id);
+            let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
+
             let manifest_path = dir.join("manifest.json");
             let source_path = dir.join("source.txt");
             let Ok(manifest_raw) = fs::read_to_string(&manifest_path) else {
@@ -182,7 +250,10 @@ impl Store {
             manifest.summary.page_count = page_metas.len();
             manifest.summary.updated_at = Utc::now().to_rfc3339();
             manifest.pages = page_metas;
-            fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+            atomic_write(
+                &manifest_path,
+                serde_json::to_string_pretty(&manifest)?.as_bytes(),
+            )?;
 
             docs_done += 1;
             total_pages += manifest.summary.page_count;
@@ -211,11 +282,15 @@ impl Store {
         Ok(docs)
     }
 
-    pub fn load_manifest(&self, id: &str) -> Result<DocManifest> {
+    fn load_manifest_unlocked(&self, id: &str) -> Result<DocManifest> {
         let path = self.doc_dir(id).join("manifest.json");
         let raw =
             fs::read_to_string(&path).with_context(|| format!("document `{id}` not found"))?;
         Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn load_manifest(&self, id: &str) -> Result<DocManifest> {
+        self.load_manifest_unlocked(id)
     }
 
     pub fn load_page_png(&self, id: &str, page: usize) -> Result<Vec<u8>> {
@@ -233,11 +308,11 @@ impl Store {
         let png_path = self.doc_dir(id).join(format!("page_{page:03}.png"));
         let (_w, _h, gray) = crate::exporter::decode_grayscale_png(&png_path)?;
         let rle = kainote_protocol::rle::encode_rle(&gray);
-        let _ = fs::write(&rle_path, &rle);
+        let _ = atomic_write(&rle_path, &rle);
         Ok(rle)
     }
 
-    pub fn load_submission(&self, id: &str) -> Result<Option<ReviewSubmission>> {
+    fn load_submission_unlocked(&self, id: &str) -> Result<Option<ReviewSubmission>> {
         let path = self.doc_dir(id).join("review_submission.json");
         if !path.exists() {
             return Ok(None);
@@ -246,11 +321,67 @@ impl Store {
         Ok(Some(serde_json::from_str(&raw)?))
     }
 
+    pub fn load_submission(&self, id: &str) -> Result<Option<ReviewSubmission>> {
+        self.load_submission_unlocked(id)
+    }
+
+    fn save_submission_and_manifest_unlocked(
+        &self,
+        id: &str,
+        sub: &ReviewSubmission,
+        manifest: &DocManifest,
+    ) -> Result<()> {
+        let doc_dir = self.doc_dir(id);
+        if !doc_dir.exists() {
+            bail!("document `{id}` not found");
+        }
+        atomic_write(
+            &doc_dir.join("review_submission.json"),
+            serde_json::to_string_pretty(sub)?.as_bytes(),
+        )?;
+        atomic_write(
+            &doc_dir.join("manifest.json"),
+            serde_json::to_string_pretty(manifest)?.as_bytes(),
+        )?;
+        Ok(())
+    }
+
     pub fn list_doc_replies(&self, id: &str) -> Result<Vec<InlineReply>> {
         Ok(self
             .load_submission(id)?
             .map(|s| s.replies)
             .unwrap_or_default())
+    }
+
+    /// Fast, non-exporting ink & stamp autosave endpoint (`POST /docs/:id/autosave`).
+    /// Serializes writes via per-document mutex and preserves all existing inline AI replies.
+    pub fn autosave_doc(&self, id: &str, req: AutosaveRequest) -> Result<()> {
+        let _ = req.updated_at_ms;
+        let doc_lock = self.doc_mutex(id);
+        let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut manifest = self.load_manifest_unlocked(id)?;
+        let existing_replies = self
+            .load_submission_unlocked(id)?
+            .map(|s| s.replies)
+            .unwrap_or_default();
+
+        let sub = ReviewSubmission {
+            doc_id: id.to_string(),
+            strokes: req.strokes,
+            stamps: req.stamps,
+            replies: existing_replies,
+            submitted_at: Utc::now().to_rfc3339(),
+        };
+
+        manifest.summary.annotation_count = sub.strokes.len() + sub.stamps.len();
+        manifest.summary.reply_count = sub.replies.len();
+        if manifest.summary.status == DocStatus::Unread && manifest.summary.annotation_count > 0 {
+            manifest.summary.status = DocStatus::Reading;
+        }
+        manifest.summary.updated_at = Utc::now().to_rfc3339();
+
+        self.save_submission_and_manifest_unlocked(id, &sub, &manifest)
     }
 
     /// Handles fresh handwritten margin strokes:
@@ -274,64 +405,72 @@ impl Store {
         req: AskInlineRequest,
         wait_cli: bool,
     ) -> Result<AskInlineResponse> {
-        let mut manifest = self.load_manifest(id)?;
-        let doc_dir = self.doc_dir(id);
+        // Phase 1: Under per-doc lock, merge `new_strokes`, generate crop PNG, and persist queued/immediate state.
+        // Drop `_guard` BEFORE executing any slow external CLI agent so background autosaves never block!
+        let outcome = {
+            let doc_lock = self.doc_mutex(id);
+            let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        let mut sub = self.load_submission(id)?.unwrap_or(ReviewSubmission {
-            doc_id: id.to_string(),
-            strokes: Vec::new(),
-            stamps: Vec::new(),
-            replies: Vec::new(),
-            submitted_at: Utc::now().to_rfc3339(),
-        });
-        for s in &req.new_strokes {
-            if !sub.strokes.iter().any(|existing| existing.id == s.id) {
-                sub.strokes.push(s.clone());
+            let mut manifest = self.load_manifest_unlocked(id)?;
+            let doc_dir = self.doc_dir(id);
+
+            let mut sub = self.load_submission_unlocked(id)?.unwrap_or(ReviewSubmission {
+                doc_id: id.to_string(),
+                strokes: Vec::new(),
+                stamps: Vec::new(),
+                replies: Vec::new(),
+                submitted_at: Utc::now().to_rfc3339(),
+            });
+            for s in &req.new_strokes {
+                if !sub.strokes.iter().any(|existing| existing.id == s.id) {
+                    sub.strokes.push(s.clone());
+                }
             }
-        }
 
-        let outcome = handle_inline_ask(cfg, &self.root, &manifest, &doc_dir, &req)?;
+            let outcome = handle_inline_ask(cfg, &self.root, &manifest, &doc_dir, &req)?;
+            match &outcome {
+                InlineOutcome::Immediate(reply) => {
+                    sub.replies.push(reply.clone());
+                    sub.submitted_at = Utc::now().to_rfc3339();
+                    manifest.summary.annotation_count = sub.strokes.len() + sub.stamps.len();
+                    manifest.summary.reply_count = sub.replies.len();
+                    manifest.summary.status = DocStatus::Reading;
+                    manifest.summary.updated_at = Utc::now().to_rfc3339();
+                    self.save_submission_and_manifest_unlocked(id, &sub, &manifest)?;
+                }
+                InlineOutcome::Queued { question, .. } => {
+                    sub.submitted_at = Utc::now().to_rfc3339();
+                    manifest.summary.annotation_count = sub.strokes.len() + sub.stamps.len();
+                    manifest.summary.reply_count = sub.replies.len();
+                    if manifest.summary.status == DocStatus::Unread
+                        && manifest.summary.annotation_count > 0
+                    {
+                        manifest.summary.status = DocStatus::Reading;
+                    }
+                    manifest.summary.updated_at = Utc::now().to_rfc3339();
+                    self.save_submission_and_manifest_unlocked(id, &sub, &manifest)?;
+                    let q_path = self
+                        .pending_questions_dir()
+                        .join(format!("{}.json", question.id));
+                    atomic_write(&q_path, serde_json::to_string_pretty(question)?.as_bytes())?;
+                }
+            }
+            outcome
+        };
 
+        // Phase 2: Run CLI agent unlocked, then call `answer_question` (which re-acquires `doc_mutex`
+        // and merges the reply onto the latest autosaved `review_submission.json`).
         match outcome {
-            InlineOutcome::Immediate(reply) => {
-                sub.replies.push(reply.clone());
-                sub.submitted_at = Utc::now().to_rfc3339();
-                fs::write(
-                    doc_dir.join("review_submission.json"),
-                    serde_json::to_string_pretty(&sub)?,
-                )?;
-                manifest.summary.reply_count = sub.replies.len();
-                manifest.summary.status = DocStatus::Reading;
-                manifest.summary.updated_at = Utc::now().to_rfc3339();
-                fs::write(
-                    doc_dir.join("manifest.json"),
-                    serde_json::to_string_pretty(&manifest)?,
-                )?;
-                Ok(AskInlineResponse {
-                    reply: Some(reply),
-                    pending_question_id: None,
-                    pending_rect: None,
-                })
-            }
+            InlineOutcome::Immediate(reply) => Ok(AskInlineResponse {
+                reply: Some(reply),
+                pending_question_id: None,
+                pending_rect: None,
+            }),
             InlineOutcome::Queued {
                 question,
                 pending_rect,
                 async_cli,
             } => {
-                sub.submitted_at = Utc::now().to_rfc3339();
-                fs::write(
-                    doc_dir.join("review_submission.json"),
-                    serde_json::to_string_pretty(&sub)?,
-                )?;
-                let q_path = self
-                    .pending_questions_dir()
-                    .join(format!("{}.json", question.id));
-                fs::write(&q_path, serde_json::to_string_pretty(&question)?)?;
-
-                // If a local CLI agent (`claude`, etc.) is active:
-                // - When `wait_cli` (`?wait=1`) is set by `kainote-device`'s background socket thread,
-                //   run immediately and return the finished reply in this single HTTP response (0ms polling lag!).
-                // - Otherwise spawn in background and return `pending_question_id`.
                 if let Some(job) = async_cli {
                     if wait_cli {
                         let qid = question.id.clone();
@@ -454,23 +593,27 @@ impl Store {
         bail!("crop PNG for question `{qid}` not found")
     }
 
-    /// Called by an independent agent (`kainote-daemon reply` or `POST /questions/:qid/reply`)
-    /// to push an inline reply directly onto the reMarkable page below the user's handwriting!
-    pub fn answer_question(&self, qid: &str, req: AgentReplyRequest) -> Result<InlineReply> {
-        let q_json = self.pending_questions_dir().join(format!("{qid}.json"));
-        let raw = fs::read_to_string(&q_json)
-            .with_context(|| format!("pending question `{qid}` not found"))?;
-        let q: PendingQuestion = serde_json::from_str(&raw)?;
+    fn answer_question_unlocked(
+        &self,
+        qid: &str,
+        q: PendingQuestion,
+        q_json: &Path,
+        req: AgentReplyRequest,
+    ) -> Result<InlineReply> {
+        if !q_json.exists() {
+            bail!("pending question `{qid}` not found");
+        }
 
-        let mut manifest = self.load_manifest(&q.doc_id)?;
-        let doc_dir = self.doc_dir(&q.doc_id);
-        let mut sub = self.load_submission(&q.doc_id)?.unwrap_or(ReviewSubmission {
-            doc_id: q.doc_id.clone(),
-            strokes: Vec::new(),
-            stamps: Vec::new(),
-            replies: Vec::new(),
-            submitted_at: Utc::now().to_rfc3339(),
-        });
+        let mut manifest = self.load_manifest_unlocked(&q.doc_id)?;
+        let mut sub = self
+            .load_submission_unlocked(&q.doc_id)?
+            .unwrap_or(ReviewSubmission {
+                doc_id: q.doc_id.clone(),
+                strokes: Vec::new(),
+                stamps: Vec::new(),
+                replies: Vec::new(),
+                submitted_at: Utc::now().to_rfc3339(),
+            });
 
         let clean_text = sanitize_margin_reply(&req.reply_text);
         if clean_text.is_empty() {
@@ -505,41 +648,68 @@ impl Store {
 
         sub.replies.push(reply.clone());
         sub.submitted_at = Utc::now().to_rfc3339();
-        fs::write(
-            doc_dir.join("review_submission.json"),
-            serde_json::to_string_pretty(&sub)?,
-        )?;
 
+        manifest.summary.annotation_count = sub.strokes.len() + sub.stamps.len();
         manifest.summary.reply_count = sub.replies.len();
-        manifest.summary.status = DocStatus::Reading;
+        if manifest.summary.status == DocStatus::Unread {
+            manifest.summary.status = DocStatus::Reading;
+        }
         manifest.summary.updated_at = Utc::now().to_rfc3339();
-        fs::write(
-            doc_dir.join("manifest.json"),
-            serde_json::to_string_pretty(&manifest)?,
-        )?;
+
+        self.save_submission_and_manifest_unlocked(&q.doc_id, &sub, &manifest)?;
 
         // Move question artifacts from pending -> answered.
-        let _ = fs::rename(&q_json, self.answered_questions_dir().join(format!("{qid}.json")));
+        let _ = fs::rename(
+            q_json,
+            self.answered_questions_dir().join(format!("{qid}.json")),
+        );
         let q_png = self.pending_questions_dir().join(format!("{qid}.png"));
         if q_png.exists() {
-            let _ = fs::rename(&q_png, self.answered_questions_dir().join(format!("{qid}.png")));
+            let _ = fs::rename(
+                &q_png,
+                self.answered_questions_dir().join(format!("{qid}.png")),
+            );
         }
 
         Ok(reply)
     }
 
+    /// Called by an independent agent (`kainote-daemon reply` or `POST /questions/:qid/reply`)
+    /// to push an inline reply directly onto the reMarkable page below the user's handwriting!
+    pub fn answer_question(&self, qid: &str, req: AgentReplyRequest) -> Result<InlineReply> {
+        let q_json = self.pending_questions_dir().join(format!("{qid}.json"));
+        let raw = fs::read_to_string(&q_json)
+            .with_context(|| format!("pending question `{qid}` not found"))?;
+        let q: PendingQuestion = serde_json::from_str(&raw)?;
+
+        let doc_lock = self.doc_mutex(&q.doc_id);
+        let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        self.answer_question_unlocked(qid, q, &q_json, req)
+    }
+
     pub fn submit_review(&self, id: &str, mut submission: ReviewSubmission) -> Result<ReviewExport> {
-        let mut manifest = self.load_manifest(id)?;
+        let doc_lock = self.doc_mutex(id);
+        let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut manifest = self.load_manifest_unlocked(id)?;
         submission.doc_id = id.to_string();
         if submission.submitted_at.is_empty() {
             submission.submitted_at = Utc::now().to_rfc3339();
         }
+        if let Ok(Some(existing)) = self.load_submission_unlocked(id) {
+            for r in existing.replies {
+                if !submission.replies.iter().any(|cur| cur.id == r.id) {
+                    submission.replies.push(r);
+                }
+            }
+        }
 
         let doc_dir = self.doc_dir(id);
         let review_dir = self.review_dir(id);
-        fs::write(
-            doc_dir.join("review_submission.json"),
-            serde_json::to_string_pretty(&submission)?,
+        atomic_write(
+            &doc_dir.join("review_submission.json"),
+            serde_json::to_string_pretty(&submission)?.as_bytes(),
         )?;
 
         let export = export_review(&manifest, &doc_dir, &review_dir, &submission)?;
@@ -548,9 +718,9 @@ impl Store {
         manifest.summary.updated_at = Utc::now().to_rfc3339();
         manifest.summary.annotation_count = export.items.len();
         manifest.summary.reply_count = submission.replies.len();
-        fs::write(
-            doc_dir.join("manifest.json"),
-            serde_json::to_string_pretty(&manifest)?,
+        atomic_write(
+            &doc_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest)?.as_bytes(),
         )?;
 
         Ok(export)
@@ -573,12 +743,10 @@ impl Store {
         Ok(fs::read_to_string(&path)?)
     }
 
-    /// Lightweight stroke persistence for Unlimited Sketchpad (supports unbounded world coords!).
-    pub fn save_sketch_strokes(&self, id: &str, strokes: Vec<Stroke>) -> Result<()> {
-        let doc_dir = self.doc_dir(id);
-        let mut manifest = self.load_manifest(id)?;
+    fn save_sketch_strokes_unlocked(&self, id: &str, strokes: Vec<Stroke>) -> Result<()> {
+        let mut manifest = self.load_manifest_unlocked(id)?;
         let existing_replies = self
-            .load_submission(id)?
+            .load_submission_unlocked(id)?
             .map(|s| s.replies)
             .unwrap_or_default();
         let sub = ReviewSubmission {
@@ -588,25 +756,27 @@ impl Store {
             replies: existing_replies,
             submitted_at: Utc::now().to_rfc3339(),
         };
-        fs::write(
-            doc_dir.join("review_submission.json"),
-            serde_json::to_string_pretty(&sub)?,
-        )?;
         manifest.summary.status = if strokes.is_empty() {
             DocStatus::Unread
         } else {
             DocStatus::Annotated
         };
         manifest.summary.annotation_count = strokes.len();
+        manifest.summary.reply_count = sub.replies.len();
         manifest.summary.updated_at = Utc::now().to_rfc3339();
-        fs::write(
-            doc_dir.join("manifest.json"),
-            serde_json::to_string_pretty(&manifest)?,
-        )?;
-        Ok(())
+        self.save_submission_and_manifest_unlocked(id, &sub, &manifest)
+    }
+
+    /// Lightweight stroke persistence for Unlimited Sketchpad (supports unbounded world coords!).
+    pub fn save_sketch_strokes(&self, id: &str, strokes: Vec<Stroke>) -> Result<()> {
+        let doc_lock = self.doc_mutex(id);
+        let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_sketch_strokes_unlocked(id, strokes)
     }
 
     pub fn delete_doc(&self, id: &str) -> Result<()> {
+        let doc_lock = self.doc_mutex(id);
+        let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
         let d = self.doc_dir(id);
         if d.exists() {
             fs::remove_dir_all(&d)?;
@@ -625,13 +795,29 @@ impl Store {
         req: SketchAskRequest,
         wait_cli: bool,
     ) -> Result<SketchAskResponse> {
-        self.save_sketch_strokes(id, req.strokes.clone())?;
+        {
+            let doc_lock = self.doc_mutex(id);
+            let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.save_sketch_strokes_unlocked(id, req.strokes.clone())?;
+        }
+
         match prepare_sketch_ask(cfg, &self.root, &req)? {
             SketchOutcome::Immediate(ai_strokes) => {
                 if !ai_strokes.is_empty() {
-                    let mut all = req.strokes.clone();
-                    all.extend(ai_strokes.clone());
-                    let _ = self.save_sketch_strokes(id, all);
+                    let doc_lock = self.doc_mutex(id);
+                    let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut merged = self
+                        .load_submission_unlocked(id)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.strokes)
+                        .unwrap_or_else(|| req.strokes.clone());
+                    for s in &ai_strokes {
+                        if !merged.iter().any(|ex| ex.id == s.id) {
+                            merged.push(s.clone());
+                        }
+                    }
+                    let _ = self.save_sketch_strokes_unlocked(id, merged);
                 }
                 Ok(make_immediate_response(ai_strokes))
             }
@@ -643,8 +829,10 @@ impl Store {
                         bail!("{err}");
                     }
                     if !status.ai_strokes.is_empty() {
+                        let doc_lock = self.doc_mutex(id);
+                        let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
                         let mut merged = self
-                            .load_submission(id)
+                            .load_submission_unlocked(id)
                             .ok()
                             .flatten()
                             .map(|s| s.strokes)
@@ -654,7 +842,7 @@ impl Store {
                                 merged.push(s.clone());
                             }
                         }
-                        let _ = self.save_sketch_strokes(id, merged);
+                        let _ = self.save_sketch_strokes_unlocked(id, merged);
                     }
                     return Ok(make_immediate_response(status.ai_strokes));
                 }
@@ -667,14 +855,20 @@ impl Store {
                     let tasks_dir = store_bg.root().join("sketch_tasks");
                     let status = execute_async_sketch_job(&tasks_dir, &tid_bg, &job, &req_bg);
                     if !status.ai_strokes.is_empty() {
-                        if let Ok(Some(mut sub)) = store_bg.load_submission(&doc_id_bg) {
-                            for s in &status.ai_strokes {
-                                if !sub.strokes.iter().any(|ex| ex.id == s.id) {
-                                    sub.strokes.push(s.clone());
-                                }
+                        let doc_lock = store_bg.doc_mutex(&doc_id_bg);
+                        let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut merged = store_bg
+                            .load_submission_unlocked(&doc_id_bg)
+                            .ok()
+                            .flatten()
+                            .map(|s| s.strokes)
+                            .unwrap_or_else(|| req_bg.strokes.clone());
+                        for s in &status.ai_strokes {
+                            if !merged.iter().any(|ex| ex.id == s.id) {
+                                merged.push(s.clone());
                             }
-                            let _ = store_bg.save_sketch_strokes(&doc_id_bg, sub.strokes);
                         }
+                        let _ = store_bg.save_sketch_strokes_unlocked(&doc_id_bg, merged);
                     }
                 });
                 Ok(SketchAskResponse {
@@ -806,3 +1000,212 @@ Learned index models replace internal B-Tree fence pointers with piecewise-linea
 
 > Margin exercise: Write a question to the right of this section (e.g. "How do learned indexes handle skewed string keys?") and pause 2 seconds.
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::thread;
+    use kainote_protocol::{Stamp, StampKind, StrokePoint, ToolKind};
+
+    fn make_margin_stroke(id: &str, y: f32, ts: u64) -> Stroke {
+        Stroke {
+            id: id.to_string(),
+            page: 0,
+            tool: ToolKind::Pen,
+            width: 3.6,
+            points: vec![
+                StrokePoint {
+                    x: 1000.0,
+                    y,
+                    pressure: 0.8,
+                },
+                StrokePoint {
+                    x: 1180.0,
+                    y: y + 18.0,
+                    pressure: 0.8,
+                },
+            ],
+            timestamp_ms: ts,
+            author_is_ai: false,
+        }
+    }
+
+    #[test]
+    fn concurrent_autosave_and_reply_never_lose_writes() {
+        let tmp = std::env::temp_dir().join(format!("kainote_store_conc_{}", Uuid::new_v4()));
+        let store = Store::open(tmp.clone()).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.reply.provider = "agent".into();
+
+        let pushed = store
+            .push_doc(PushDocRequest {
+                title: "Concurrency Stress Doc".into(),
+                category: DocCategory::Plan,
+                kind: DocKind::Markdown,
+                content: "# Concurrency Test\n\nVerify per-doc mutex and atomic writes.\n".into(),
+                source_path: None,
+                source_url: None,
+                author: None,
+            })
+            .unwrap();
+        let doc_id = pushed.id.clone();
+
+        let reply_threads = 10usize;
+        let mut qids = Vec::with_capacity(reply_threads);
+        let mut initial_strokes = Vec::with_capacity(reply_threads);
+
+        for i in 0..reply_threads {
+            let s = make_margin_stroke(
+                &format!("q_stroke_{i}"),
+                200.0 + (i as f32) * 45.0,
+                i as u64,
+            );
+            initial_strokes.push(s.clone());
+            let resp = store
+                .ask_inline(
+                    &doc_id,
+                    &cfg,
+                    AskInlineRequest {
+                        doc_id: doc_id.clone(),
+                        page: 0,
+                        new_strokes: vec![s],
+                        all_page_strokes: initial_strokes.clone(),
+                        existing_replies: Vec::new(),
+                    },
+                )
+                .unwrap();
+            qids.push(resp.pending_question_id.expect("should queue pending question"));
+        }
+
+        // Synchronize 1 autosave thread + `reply_threads` concurrent reply writers + 1 reader thread.
+        let barrier = Arc::new(Barrier::new(reply_threads + 2));
+        let mut handles = Vec::new();
+
+        // Thread 0: rapid cumulative autosaves (simulating live ink & stamps from tablet while AI replies arrive)
+        {
+            let store_auto = store.clone();
+            let id_auto = doc_id.clone();
+            let bar = Arc::clone(&barrier);
+            let base_strokes = initial_strokes.clone();
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                let mut cumulative = base_strokes;
+                let stamps = vec![
+                    Stamp {
+                        id: "stamp_1".into(),
+                        page: 0,
+                        kind: StampKind::Important,
+                        x: 980,
+                        y: 220,
+                        timestamp_ms: 500,
+                    },
+                    Stamp {
+                        id: "stamp_2".into(),
+                        page: 0,
+                        kind: StampKind::Question,
+                        x: 980,
+                        y: 340,
+                        timestamp_ms: 501,
+                    },
+                ];
+                for step in 0..25usize {
+                    cumulative.push(make_margin_stroke(
+                        &format!("auto_stroke_{step}"),
+                        700.0 + (step as f32) * 12.0,
+                        1000 + step as u64,
+                    ));
+                    store_auto
+                        .autosave_doc(
+                            &id_auto,
+                            AutosaveRequest {
+                                doc_id: id_auto.clone(),
+                                strokes: cumulative.clone(),
+                                stamps: stamps.clone(),
+                                updated_at_ms: 2000 + step as u64,
+                            },
+                        )
+                        .unwrap();
+                }
+            }));
+        }
+
+        // Threads 1..=reply_threads: concurrent `answer_question` calls on the same document
+        for (i, qid) in qids.iter().cloned().enumerate() {
+            let store_rep = store.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                store_rep
+                    .answer_question(
+                        &qid,
+                        AgentReplyRequest {
+                            reply_text: format!("Concurrent agent reply #{i} verified."),
+                            agent: Some("CLAUDE".into()),
+                            handwriting_summary: Some(format!("Question {i}")),
+                        },
+                    )
+                    .unwrap();
+            }));
+        }
+
+        // Reader thread: continuously reads & parses JSON files during heavy concurrent writes
+        {
+            let store_read = store.clone();
+            let id_read = doc_id.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                for _ in 0..40 {
+                    let m = store_read.load_manifest(&id_read).unwrap();
+                    assert_eq!(m.summary.id, id_read);
+                    let sub = store_read.load_submission(&id_read).unwrap();
+                    assert!(sub.is_some());
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let final_sub = store
+            .load_submission(&doc_id)
+            .unwrap()
+            .expect("submission must exist");
+        let final_manifest = store.load_manifest(&doc_id).unwrap();
+
+        // 10 initial question strokes + 25 autosaved strokes = 35 strokes; 2 stamps; 10 replies.
+        assert_eq!(final_sub.strokes.len(), reply_threads + 25);
+        assert_eq!(final_sub.stamps.len(), 2);
+        assert_eq!(final_sub.replies.len(), reply_threads);
+        for qid in &qids {
+            assert!(
+                final_sub.replies.iter().any(|r| &r.id == qid),
+                "missing reply for qid {qid}"
+            );
+        }
+        assert_eq!(final_manifest.summary.reply_count, reply_threads);
+        assert_eq!(
+            final_manifest.summary.annotation_count,
+            reply_threads + 25 + 2
+        );
+        assert_eq!(final_manifest.summary.status, DocStatus::Reading);
+
+        // Verify raw JSON files on disk are valid and no temporary `.tmp.*` files remain.
+        let doc_dir = store.doc_dir(&doc_id);
+        let raw_manifest = fs::read_to_string(doc_dir.join("manifest.json")).unwrap();
+        let _: DocManifest = serde_json::from_str(&raw_manifest).unwrap();
+        let raw_sub = fs::read_to_string(doc_dir.join("review_submission.json")).unwrap();
+        let _: ReviewSubmission = serde_json::from_str(&raw_sub).unwrap();
+        for entry in fs::read_dir(&doc_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(
+                !name.starts_with(".tmp."),
+                "leftover temp file found: {name}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
