@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use kainote_protocol::{
-    AskInlineRequest, AskInlineResponse, DocCategory, DocKind, DocManifest, DocSummary,
-    FeedRefreshResult, InlineReply, PushDocRequest, PushDocResponse, ReviewExport,
+    AskInlineRequest, AskInlineResponse, AutosaveRequest, DocCategory, DocKind, DocManifest,
+    DocSummary, FeedRefreshResult, InlineReply, PushDocRequest, PushDocResponse, ReviewExport,
     ReviewSubmission, SketchAskRequest, SketchAskResponse, SketchTaskStatus, Stroke,
     DISPLAY_HEIGHT, DISPLAY_WIDTH,
 };
@@ -200,6 +200,23 @@ impl DaemonClient {
         Ok(serde_json::from_slice(&body)?)
     }
 
+    pub fn autosave_doc(&self, doc_id: &str, req: &AutosaveRequest) -> Result<()> {
+        let payload = serde_json::to_vec(req)?;
+        let (status, body) = self.request(
+            "POST",
+            &format!("/docs/{doc_id}/autosave"),
+            Some(&payload),
+            5,
+        )?;
+        if status != 200 {
+            bail!(
+                "POST /docs/{doc_id}/autosave returned HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        Ok(())
+    }
+
     pub fn submit_review(&self, doc_id: &str, sub: &ReviewSubmission) -> Result<ReviewExport> {
         let payload = serde_json::to_vec(sub)?;
         let (status, body) =
@@ -234,6 +251,7 @@ impl DaemonClient {
         Ok(serde_json::from_slice(&body)?)
     }
 
+    #[allow(dead_code)]
     pub fn save_sketch_strokes(&self, doc_id: &str, strokes: &[Stroke]) -> Result<()> {
         let payload = serde_json::to_vec(strokes)?;
         let (status, body) = self.request(

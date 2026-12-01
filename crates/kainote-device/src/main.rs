@@ -1,6 +1,7 @@
 mod app;
 mod client;
 mod hotkey;
+mod journal;
 mod launcher;
 
 use anyhow::Result;
@@ -82,6 +83,8 @@ fn main() -> Result<()> {
         };
         std::process::exit(choice.exit_code());
     }
+    journal::install_signal_handlers();
+
     let default_server = if cfg!(target_os = "linux") {
         // Default host IP over reMarkable 1 USB Ethernet (rM1 is 10.11.99.1, host Mac is 10.11.99.2)
         format!("http://10.11.99.2:{DEFAULT_PORT}")

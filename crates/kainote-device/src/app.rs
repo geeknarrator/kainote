@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::{Local, Utc};
@@ -10,13 +10,15 @@ use kainote_hal::{
     Canvas, FontStyle, InputEvent, PhysicalButton, PlatformBackend, RefreshMode, TextRenderer,
 };
 use kainote_protocol::{
-    AskInlineRequest, AskInlineResponse, DocCategory, DocManifest, DocSummary, FeedRefreshResult,
-    InlineReply, Rect, ReviewSubmission, SketchAskRequest, SketchAskResponse, SketchTaskStatus,
-    Stamp, StampKind, Stroke, StrokePoint, ToolKind, DISPLAY_HEIGHT, DISPLAY_WIDTH,
+    AskInlineRequest, AskInlineResponse, AutosaveRequest, DocCategory, DocManifest, DocSummary,
+    FeedRefreshResult, InlineReply, Rect, ReviewSubmission, SketchAskRequest, SketchAskResponse,
+    SketchTaskStatus, Stamp, StampKind, Stroke, StrokePoint, ToolKind, DISPLAY_HEIGHT,
+    DISPLAY_WIDTH,
 };
 use uuid::Uuid;
 
 use crate::client::DaemonClient;
+use crate::journal::{JournalEntry, LocalJournal};
 
 // Swiss Hardware geometry (226 DPI 1404x1872 Carta portrait):
 // - Ultra-slim 64px top header strip (no bottom bar in Reader -> full vertical paper height!)
@@ -44,6 +46,9 @@ const INBOX_AUTO_SYNC_SECS: u64 = 8;
 const PEN_QUIET_BEFORE_POLL_MS: u64 = 750;
 /// Optimal EPDC pen-ink interval (~35 Hz) keeps active i.MX6 LUT slots (~4/16) completely collision-free.
 const INK_FLUSH_INTERVAL_MS: u64 = 28;
+const AUTOSAVE_DEBOUNCE_MS: u64 = 1200;
+const AUTOSAVE_ERR_BACKOFF_SECS: u64 = 8;
+const OFFLINE_REPLAY_INTERVAL_SECS: u64 = 12;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +142,13 @@ struct SketchpadState {
     doc_id: String,
     title: String,
     newly_created: bool,
-    dirty_unsaved: bool,
+    dirty_rev: u64,
+    synced_rev: u64,
+    autosave_inflight_rev: u64,
+    last_dirty_ms: u64,
+    last_mutation: Option<Instant>,
+    autosave_rx: Option<Receiver<(u64, u64, Option<String>, Result<()>)>>,
+    last_autosave_err: Option<Instant>,
     strokes: Vec<Stroke>,
     active_stroke: Option<Stroke>,
     eraser_active: bool,
@@ -250,6 +261,14 @@ struct ReaderState {
     queued_notes: Vec<QueuedMarginNote>,
     last_reply_poll: Instant,
     reply_poll_rx: Option<Receiver<Result<Vec<InlineReply>>>>,
+    dirty_rev: u64,
+    synced_rev: u64,
+    autosave_inflight_rev: u64,
+    last_dirty_ms: u64,
+    last_mutation: Option<Instant>,
+    flush_immediately: bool,
+    autosave_rx: Option<Receiver<(u64, u64, Result<()>)>>,
+    last_autosave_err: Option<Instant>,
 }
 
 impl ReaderState {
@@ -374,6 +393,7 @@ enum UiAction {
 
 pub struct App {
     client: DaemonClient,
+    journal: LocalJournal,
     canvas: Canvas,
     text: TextRenderer,
     screen: Screen,
@@ -387,12 +407,16 @@ pub struct App {
     pending_feed_refresh: Option<Receiver<Result<FeedRefreshResult>>>,
     last_inbox_poll: Instant,
     inbox_poll_rx: Option<Receiver<Result<Vec<DocSummary>>>>,
+    offline_sync_rx: Option<Receiver<Vec<(String, String, u64)>>>,
+    last_offline_retry: Instant,
 }
 
 impl App {
     pub fn new(client: DaemonClient) -> Self {
+        let now = Instant::now();
         Self {
             client,
+            journal: LocalJournal::open(),
             canvas: Canvas::default(),
             text: TextRenderer::load_system(),
             screen: Screen::Inbox,
@@ -404,8 +428,12 @@ impl App {
             online: false,
             pending_refresh: Some(RefreshScope::Full(RefreshMode::FullClear)),
             pending_feed_refresh: None,
-            last_inbox_poll: Instant::now(),
+            last_inbox_poll: now,
             inbox_poll_rx: None,
+            offline_sync_rx: None,
+            last_offline_retry: now
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or(now),
         }
     }
 
@@ -445,7 +473,7 @@ impl App {
                     pending_ink_dirty = pending_ink_dirty.union(&d);
                 }
             }
-            if should_quit {
+            if should_quit || crate::journal::shutdown_requested() {
                 break;
             }
 
@@ -531,7 +559,18 @@ impl App {
                 45
             };
             backend.wait_for_events(wait_ms);
+            if crate::journal::shutdown_requested() {
+                events.clear();
+                let _ = backend.poll_events(&mut events);
+                for ev in events.drain(..) {
+                    if ev != InputEvent::Quit {
+                        let _ = self.handle_event(ev, backend);
+                    }
+                }
+                break;
+            }
         }
+        self.flush_dirty_on_shutdown();
         Ok(())
     }
 
@@ -646,7 +685,18 @@ impl App {
                         }
                     }
                     s.strokes.extend(new_ai_strokes);
-                    s.dirty_unsaved = false;
+                    let ts = now_ms();
+                    s.last_dirty_ms = ts;
+                    let entry = JournalEntry {
+                        doc_id: s.doc_id.clone(),
+                        title: s.title.clone(),
+                        is_sketch: true,
+                        strokes: s.strokes.clone(),
+                        stamps: Vec::new(),
+                        updated_at_ms: ts,
+                        synced: s.dirty_rev == s.synced_rev,
+                    };
+                    self.journal.save(&entry);
                 }
                 self.status_msg = None;
                 self.canvas.take_dirty();
@@ -848,6 +898,181 @@ impl App {
             }
         }
 
+        // Debounced 1,200ms Reader & Sketchpad ink/stamp autosave
+        match &mut self.screen {
+            Screen::Reader(r) => {
+                if let Some(rx) = &r.autosave_rx {
+                    if let Ok((rev, updated_at_ms, res)) = rx.try_recv() {
+                        r.autosave_rx = None;
+                        match res {
+                            Ok(()) => {
+                                r.synced_rev = r.synced_rev.max(rev);
+                                r.last_autosave_err = None;
+                                self.online = true;
+                                self.journal
+                                    .mark_synced(&r.manifest.summary.id, updated_at_ms);
+                            }
+                            Err(_) => {
+                                r.autosave_inflight_rev = r.synced_rev;
+                                self.online = false;
+                                r.last_autosave_err = Some(Instant::now());
+                            }
+                        }
+                    }
+                }
+                let debounce_ready = r.flush_immediately
+                    || r.last_mutation
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(AUTOSAVE_DEBOUNCE_MS));
+                let backoff_ready = r.flush_immediately
+                    || r.last_autosave_err
+                        .map_or(true, |t| t.elapsed() >= Duration::from_secs(AUTOSAVE_ERR_BACKOFF_SECS));
+                if r.dirty_rev > r.synced_rev
+                    && r.active_stroke.is_none()
+                    && r.autosave_rx.is_none()
+                    && debounce_ready
+                    && backoff_ready
+                {
+                    r.flush_immediately = false;
+                    spawn_reader_autosave(r, &self.client, &self.journal);
+                }
+            }
+            Screen::Sketchpad(s) => {
+                if let Some(rx) = &s.autosave_rx {
+                    if let Ok((rev, updated_at_ms, maybe_new_id, res)) = rx.try_recv() {
+                        s.autosave_rx = None;
+                        if let Some(new_id) = maybe_new_id {
+                            if s.doc_id != new_id {
+                                let old_id = s.doc_id.clone();
+                                self.journal.remap_doc_id(&old_id, &new_id);
+                                s.doc_id = new_id;
+                            }
+                        }
+                        match res {
+                            Ok(()) => {
+                                s.synced_rev = s.synced_rev.max(rev);
+                                s.last_autosave_err = None;
+                                self.online = true;
+                                self.journal.mark_synced(&s.doc_id, updated_at_ms);
+                            }
+                            Err(_) => {
+                                s.autosave_inflight_rev = s.synced_rev;
+                                self.online = false;
+                                s.last_autosave_err = Some(Instant::now());
+                            }
+                        }
+                    }
+                }
+                if s.dirty_rev > s.synced_rev
+                    && s.active_stroke.is_none()
+                    && s.autosave_rx.is_none()
+                    && !s.is_ai_working()
+                    && s.last_mutation
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(AUTOSAVE_DEBOUNCE_MS))
+                    && s.last_autosave_err
+                        .map_or(true, |t| t.elapsed() >= Duration::from_secs(AUTOSAVE_ERR_BACKOFF_SECS))
+                {
+                    spawn_sketch_autosave(s, &self.client, &self.journal);
+                }
+            }
+            Screen::Inbox => {}
+        }
+
+        // Background 12s offline journal replay for closed documents & offline-created sketchpads
+        if let Some(rx) = &self.offline_sync_rx {
+            if let Ok(synced_items) = rx.try_recv() {
+                self.offline_sync_rx = None;
+                if !synced_items.is_empty() {
+                    let was_online = self.online;
+                    self.online = true;
+                    let mut remapped_any = false;
+                    for (old_id, new_id, _ts) in &synced_items {
+                        if old_id != new_id {
+                            remapped_any = true;
+                            for d in &mut self.docs {
+                                if d.id == *old_id {
+                                    d.id = new_id.clone();
+                                }
+                            }
+                        }
+                    }
+                    if matches!(self.screen, Screen::Inbox) && (!was_online || remapped_any) {
+                        self.trigger_async_inbox_sync();
+                    }
+                }
+            }
+        } else if self.last_offline_retry.elapsed()
+            >= Duration::from_secs(OFFLINE_REPLAY_INTERVAL_SECS)
+        {
+            let pen_quiet = match &self.screen {
+                Screen::Reader(r) => r
+                    .last_pen_activity
+                    .map_or(true, |t| t.elapsed() >= Duration::from_millis(PEN_QUIET_BEFORE_POLL_MS)),
+                Screen::Sketchpad(s) => s
+                    .last_pen_activity
+                    .map_or(true, |t| t.elapsed() >= Duration::from_millis(PEN_QUIET_BEFORE_POLL_MS)),
+                Screen::Inbox => true,
+            };
+            if pen_quiet {
+                self.last_offline_retry = Instant::now();
+                let active_doc_id = match &self.screen {
+                    Screen::Reader(r) => Some(r.manifest.summary.id.as_str()),
+                    Screen::Sketchpad(s) => Some(s.doc_id.as_str()),
+                    Screen::Inbox => None,
+                };
+                let unsynced: Vec<JournalEntry> = self
+                    .journal
+                    .list_unsynced()
+                    .into_iter()
+                    .filter(|e| Some(e.doc_id.as_str()) != active_doc_id)
+                    .collect();
+                if !unsynced.is_empty() {
+                    let client = self.client.clone();
+                    let journal = self.journal.clone();
+                    let (tx, rx) = mpsc::channel();
+                    thread::spawn(move || {
+                        let mut synced_out: Vec<(String, String, u64)> = Vec::new();
+                        for entry in unsynced {
+                            let old_id = entry.doc_id.clone();
+                            let mut target_id = old_id.clone();
+                            if entry.is_sketch && target_id.starts_with("local_") {
+                                match client.create_sketchpad(&entry.title) {
+                                    Ok(resp) => {
+                                        journal.remap_doc_id(&old_id, &resp.id);
+                                        target_id = resp.id;
+                                    }
+                                    Err(err) => {
+                                        if !err.to_string().contains("returned HTTP") {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            let req = AutosaveRequest {
+                                doc_id: target_id.clone(),
+                                strokes: entry.strokes,
+                                stamps: entry.stamps,
+                                updated_at_ms: entry.updated_at_ms,
+                            };
+                            match client.autosave_doc(&target_id, &req) {
+                                Ok(()) => {
+                                    journal.mark_synced(&target_id, entry.updated_at_ms);
+                                    synced_out.push((old_id, target_id, entry.updated_at_ms));
+                                }
+                                Err(err) => {
+                                    if !err.to_string().contains("returned HTTP") {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = tx.send(synced_out);
+                    });
+                    self.offline_sync_rx = Some(rx);
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -978,19 +1203,29 @@ impl App {
     }
 
     fn create_and_open_sketchpad(&mut self) {
+        self.flush_active_document_async();
         let title = format!("Sketchpad — {}", Local::now().format("%b %d %H:%M"));
         let doc_id = match self.client.create_sketchpad(&title) {
             Ok(resp) => {
                 self.online = true;
                 resp.id
             }
-            Err(_) => format!("local_{}", &Uuid::new_v4().to_string()[..6]),
+            Err(_) => {
+                self.online = false;
+                format!("local_{}", &Uuid::new_v4().to_string()[..6])
+            }
         };
         self.screen = Screen::Sketchpad(Box::new(SketchpadState {
             doc_id,
             title,
             newly_created: true,
-            dirty_unsaved: false,
+            dirty_rev: 0,
+            synced_rev: 0,
+            autosave_inflight_rev: 0,
+            last_dirty_ms: 0,
+            last_mutation: None,
+            autosave_rx: None,
+            last_autosave_err: None,
             strokes: Vec::new(),
             active_stroke: None,
             eraser_active: false,
@@ -1015,26 +1250,283 @@ impl App {
     }
 
     fn close_sketchpad(&mut self) {
-        if let Screen::Sketchpad(s) = &self.screen {
-            let doc_id = s.doc_id.clone();
-            if !doc_id.starts_with("local_") {
-                let client = self.client.clone();
-                if s.newly_created && s.strokes.is_empty() {
-                    thread::spawn(move || {
-                        let _ = client.delete_doc(&doc_id);
-                    });
-                } else if s.dirty_unsaved {
-                    let strokes = s.strokes.clone();
-                    thread::spawn(move || {
-                        let _ = client.save_sketch_strokes(&doc_id, &strokes);
-                    });
-                }
-            }
-        }
+        self.flush_active_document_async();
         self.screen = Screen::Inbox;
         self.status_msg = None;
         self.trigger_async_inbox_sync();
         self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+    }
+
+    fn trigger_immediate_reader_autosave(&mut self) {
+        if let Screen::Reader(r) = &mut self.screen {
+            if let Some(stroke) = r.active_stroke.take() {
+                if !stroke.points.is_empty() {
+                    r.strokes.push(stroke.clone());
+                    r.undo_stack.push(UndoOp::AddStroke(stroke));
+                    r.redo_stack.clear();
+                    mark_reader_dirty(r, &self.journal);
+                }
+            }
+            if r.dirty_rev > r.synced_rev {
+                if r.last_dirty_ms == 0 {
+                    r.last_dirty_ms = now_ms();
+                }
+                let entry = JournalEntry {
+                    doc_id: r.manifest.summary.id.clone(),
+                    title: r.manifest.summary.title.clone(),
+                    is_sketch: false,
+                    strokes: r.strokes.clone(),
+                    stamps: r.stamps.clone(),
+                    updated_at_ms: r.last_dirty_ms,
+                    synced: false,
+                };
+                self.journal.save(&entry);
+                r.last_autosave_err = None;
+                if r.autosave_rx.is_none() {
+                    spawn_reader_autosave(r, &self.client, &self.journal);
+                } else {
+                    r.flush_immediately = true;
+                }
+            }
+        }
+    }
+
+    fn flush_active_document_async(&mut self) {
+        match &mut self.screen {
+            Screen::Reader(r) => {
+                if let Some(stroke) = r.active_stroke.take() {
+                    if !stroke.points.is_empty() {
+                        r.strokes.push(stroke.clone());
+                        r.undo_stack.push(UndoOp::AddStroke(stroke));
+                        r.redo_stack.clear();
+                        mark_reader_dirty(r, &self.journal);
+                    }
+                }
+                if r.dirty_rev > r.synced_rev {
+                    let ts = if r.last_dirty_ms > 0 {
+                        r.last_dirty_ms
+                    } else {
+                        now_ms()
+                    };
+                    r.last_dirty_ms = ts;
+                    let doc_id = r.manifest.summary.id.clone();
+                    let entry = JournalEntry {
+                        doc_id: doc_id.clone(),
+                        title: r.manifest.summary.title.clone(),
+                        is_sketch: false,
+                        strokes: r.strokes.clone(),
+                        stamps: r.stamps.clone(),
+                        updated_at_ms: ts,
+                        synced: false,
+                    };
+                    self.journal.save(&entry);
+                    if r.dirty_rev > r.autosave_inflight_rev {
+                        r.autosave_inflight_rev = r.dirty_rev;
+                        let req = AutosaveRequest {
+                            doc_id: doc_id.clone(),
+                            strokes: r.strokes.clone(),
+                            stamps: r.stamps.clone(),
+                            updated_at_ms: ts,
+                        };
+                        let client = self.client.clone();
+                        let journal = self.journal.clone();
+                        thread::spawn(move || {
+                            if client.autosave_doc(&doc_id, &req).is_ok() {
+                                journal.mark_synced(&doc_id, ts);
+                            }
+                        });
+                    }
+                }
+            }
+            Screen::Sketchpad(s) => {
+                if let Some(stroke) = s.active_stroke.take() {
+                    if !stroke.points.is_empty() {
+                        s.strokes.push(stroke);
+                        mark_sketch_dirty(s, &self.journal);
+                    }
+                }
+                let doc_id = s.doc_id.clone();
+                if s.newly_created && s.strokes.is_empty() {
+                    self.journal.remove(&doc_id);
+                    if !doc_id.starts_with("local_") {
+                        let client = self.client.clone();
+                        thread::spawn(move || {
+                            let _ = client.delete_doc(&doc_id);
+                        });
+                    }
+                } else {
+                    let has_unsynced_journal = self
+                        .journal
+                        .load(&doc_id)
+                        .is_some_and(|j| !j.synced);
+                    if s.dirty_rev > s.synced_rev
+                        || doc_id.starts_with("local_")
+                        || has_unsynced_journal
+                    {
+                        let ts = if s.last_dirty_ms > 0 {
+                            s.last_dirty_ms
+                        } else {
+                            now_ms()
+                        };
+                        s.last_dirty_ms = ts;
+                        let title = s.title.clone();
+                        let strokes = s.strokes.clone();
+                        let entry = JournalEntry {
+                            doc_id: doc_id.clone(),
+                            title: title.clone(),
+                            is_sketch: true,
+                            strokes: strokes.clone(),
+                            stamps: Vec::new(),
+                            updated_at_ms: ts,
+                            synced: false,
+                        };
+                        self.journal.save(&entry);
+                        if s.dirty_rev > s.autosave_inflight_rev
+                            || doc_id.starts_with("local_")
+                            || has_unsynced_journal
+                        {
+                            s.autosave_inflight_rev = s.dirty_rev;
+                            let client = self.client.clone();
+                            let journal = self.journal.clone();
+                            thread::spawn(move || {
+                                let mut target_id = doc_id.clone();
+                                if target_id.starts_with("local_") {
+                                    match client.create_sketchpad(&title) {
+                                        Ok(resp) => {
+                                            journal.remap_doc_id(&doc_id, &resp.id);
+                                            target_id = resp.id;
+                                        }
+                                        Err(_) => return,
+                                    }
+                                }
+                                let req = AutosaveRequest {
+                                    doc_id: target_id.clone(),
+                                    strokes,
+                                    stamps: Vec::new(),
+                                    updated_at_ms: ts,
+                                };
+                                if client.autosave_doc(&target_id, &req).is_ok() {
+                                    journal.mark_synced(&target_id, ts);
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            Screen::Inbox => {}
+        }
+    }
+
+    fn flush_dirty_on_shutdown(&mut self) {
+        match &mut self.screen {
+            Screen::Reader(r) => {
+                if let Some(stroke) = r.active_stroke.take() {
+                    if !stroke.points.is_empty() {
+                        r.strokes.push(stroke.clone());
+                        r.undo_stack.push(UndoOp::AddStroke(stroke));
+                        r.redo_stack.clear();
+                        mark_reader_dirty(r, &self.journal);
+                    }
+                }
+                let doc_id = r.manifest.summary.id.clone();
+                let has_unsynced_journal = self
+                    .journal
+                    .load(&doc_id)
+                    .is_some_and(|j| !j.synced);
+                if r.dirty_rev > r.synced_rev || has_unsynced_journal {
+                    let ts = now_ms();
+                    r.last_dirty_ms = ts;
+                    let entry = JournalEntry {
+                        doc_id: doc_id.clone(),
+                        title: r.manifest.summary.title.clone(),
+                        is_sketch: false,
+                        strokes: r.strokes.clone(),
+                        stamps: r.stamps.clone(),
+                        updated_at_ms: ts,
+                        synced: false,
+                    };
+                    self.journal.save(&entry);
+                    let req = AutosaveRequest {
+                        doc_id: doc_id.clone(),
+                        strokes: r.strokes.clone(),
+                        stamps: r.stamps.clone(),
+                        updated_at_ms: ts,
+                    };
+                    if self.client.autosave_doc(&doc_id, &req).is_ok() {
+                        self.journal.mark_synced(&doc_id, ts);
+                        r.synced_rev = r.dirty_rev;
+                        r.autosave_inflight_rev = r.dirty_rev;
+                        self.online = true;
+                    }
+                }
+            }
+            Screen::Sketchpad(s) => {
+                if let Some(stroke) = s.active_stroke.take() {
+                    if !stroke.points.is_empty() {
+                        s.strokes.push(stroke);
+                        mark_sketch_dirty(s, &self.journal);
+                    }
+                }
+                let doc_id = s.doc_id.clone();
+                if s.newly_created && s.strokes.is_empty() {
+                    self.journal.remove(&doc_id);
+                    if !doc_id.starts_with("local_") {
+                        let _ = self.client.delete_doc(&doc_id);
+                    }
+                } else {
+                    let has_unsynced_journal = self
+                        .journal
+                        .load(&doc_id)
+                        .is_some_and(|j| !j.synced);
+                    if s.dirty_rev > s.synced_rev
+                        || doc_id.starts_with("local_")
+                        || has_unsynced_journal
+                    {
+                        let ts = now_ms();
+                        s.last_dirty_ms = ts;
+                        let entry = JournalEntry {
+                            doc_id: doc_id.clone(),
+                            title: s.title.clone(),
+                            is_sketch: true,
+                            strokes: s.strokes.clone(),
+                            stamps: Vec::new(),
+                            updated_at_ms: ts,
+                            synced: false,
+                        };
+                        self.journal.save(&entry);
+                        let mut target_id = doc_id.clone();
+                        let mut can_autosave = true;
+                        if target_id.starts_with("local_") {
+                            match self.client.create_sketchpad(&s.title) {
+                                Ok(resp) => {
+                                    self.journal.remap_doc_id(&doc_id, &resp.id);
+                                    target_id = resp.id;
+                                    s.doc_id = target_id.clone();
+                                }
+                                Err(_) => {
+                                    can_autosave = false;
+                                }
+                            }
+                        }
+                        if can_autosave {
+                            let req = AutosaveRequest {
+                                doc_id: target_id.clone(),
+                                strokes: s.strokes.clone(),
+                                stamps: Vec::new(),
+                                updated_at_ms: ts,
+                            };
+                            if self.client.autosave_doc(&target_id, &req).is_ok() {
+                                self.journal.mark_synced(&target_id, ts);
+                                s.synced_rev = s.dirty_rev;
+                                s.autosave_inflight_rev = s.dirty_rev;
+                                self.online = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Screen::Inbox => {}
+        }
     }
 
     fn trigger_sketchpad_ask(&mut self) {
@@ -1052,6 +1544,7 @@ impl App {
         // If created offline earlier, materialize on daemon right before asking AI!
         if s.doc_id.starts_with("local_") {
             if let Ok(resp) = self.client.create_sketchpad(&s.title) {
+                self.journal.remap_doc_id(&s.doc_id, &resp.id);
                 s.doc_id = resp.id;
             }
         }
@@ -1075,22 +1568,45 @@ impl App {
     }
 
     fn open_document(&mut self, idx: usize) {
+        self.flush_active_document_async();
         let Some(summary) = self.docs.get(idx).cloned() else {
             return;
         };
         if summary.category == DocCategory::Sketch {
-            let strokes = self
-                .client
-                .get_review(&summary.id)
-                .ok()
-                .flatten()
-                .map(|sub| sub.strokes)
-                .unwrap_or_default();
+            let review_res = self.client.get_review(&summary.id);
+            let local_journal = self.journal.load(&summary.id);
+            let (strokes, dirty_rev, synced_rev, last_dirty_ms, last_mutation) = match local_journal {
+                Some(j) if !j.synced => (
+                    j.strokes,
+                    1,
+                    0,
+                    j.updated_at_ms,
+                    Some(Instant::now()),
+                ),
+                Some(j) if review_res.is_err() => (j.strokes, 0, 0, j.updated_at_ms, None),
+                _ => (
+                    review_res
+                        .ok()
+                        .flatten()
+                        .map(|sub| sub.strokes)
+                        .unwrap_or_default(),
+                    0,
+                    0,
+                    0,
+                    None,
+                ),
+            };
             self.screen = Screen::Sketchpad(Box::new(SketchpadState {
                 doc_id: summary.id,
                 title: summary.title,
                 newly_created: false,
-                dirty_unsaved: false,
+                dirty_rev,
+                synced_rev,
+                autosave_inflight_rev: 0,
+                last_dirty_ms,
+                last_mutation,
+                autosave_rx: None,
+                last_autosave_err: None,
                 strokes,
                 active_stroke: None,
                 eraser_active: false,
@@ -1137,11 +1653,28 @@ impl App {
                 if let Ok(bg) = page0_res {
                     cache.insert(0, bg);
                 }
+                let review_failed = review_res.is_err();
                 let existing = review_res.ok().flatten();
-                let (strokes, stamps, replies) = match existing {
+                let (daemon_strokes, daemon_stamps, replies) = match existing {
                     Some(sub) => (sub.strokes, sub.stamps, sub.replies),
                     None => (Vec::new(), Vec::new(), Vec::new()),
                 };
+                let local_journal = self.journal.load(doc_id);
+                let (strokes, stamps, dirty_rev, synced_rev, last_dirty_ms, last_mutation) =
+                    match local_journal {
+                        Some(j) if !j.synced => (
+                            j.strokes,
+                            j.stamps,
+                            1,
+                            0,
+                            j.updated_at_ms,
+                            Some(Instant::now()),
+                        ),
+                        Some(j) if review_failed => {
+                            (j.strokes, j.stamps, 0, 0, j.updated_at_ms, None)
+                        }
+                        _ => (daemon_strokes, daemon_stamps, 0, 0, 0, None),
+                    };
                 let answered_stroke_ids: HashSet<String> =
                     strokes.iter().map(|s| s.id.clone()).collect();
                 let (prefetch_tx, prefetch_rx) = mpsc::channel();
@@ -1182,6 +1715,14 @@ impl App {
                     queued_notes: Vec::new(),
                     last_reply_poll: Instant::now(),
                     reply_poll_rx: None,
+                    dirty_rev,
+                    synced_rev,
+                    autosave_inflight_rev: 0,
+                    last_dirty_ms,
+                    last_mutation,
+                    flush_immediately: false,
+                    autosave_rx: None,
+                    last_autosave_err: None,
                 }));
                 self.prefetch_nearby_pages();
                 self.status_msg = None;
@@ -1409,6 +1950,7 @@ impl App {
                                 r.stamps.push(st.clone());
                                 r.undo_stack.push(UndoOp::AddStamp(st));
                                 r.redo_stack.clear();
+                                mark_reader_dirty(r, &self.journal);
                                 self.pending_refresh =
                                     Some(RefreshScope::Full(RefreshMode::Crisp));
                             }
@@ -1417,6 +1959,7 @@ impl App {
                                 r.erased_batch.clear();
                                 let (doc_x, doc_y) = r.screen_to_doc(x, y);
                                 if let Some(doc_patch) = erase_near(r, doc_x, doc_y) {
+                                    mark_reader_dirty(r, &self.journal);
                                     let pidx = r.page_idx;
                                     let screen_patch = r.doc_rect_to_screen(doc_patch);
                                     let clamped = clamp_rect_to(screen_patch, vp);
@@ -1496,6 +2039,7 @@ impl App {
                                 s.eraser_active = true;
                                 let (wx, wy) = s.screen_to_world(x, y);
                                 if let Some(screen_patch) = erase_sketch_near(s, wx, wy) {
+                                    mark_sketch_dirty(s, &self.journal);
                                     let clamped = clamp_rect_to(screen_patch, vp);
                                     if !clamped.is_empty() {
                                         draw_infinite_dot_grid(
@@ -1620,6 +2164,7 @@ impl App {
                     if r.eraser_active {
                         let (doc_x, doc_y) = r.screen_to_doc(x, y);
                         if let Some(doc_patch) = erase_near(r, doc_x, doc_y) {
+                            mark_reader_dirty(r, &self.journal);
                             let pidx = r.page_idx;
                             let screen_patch = r.doc_rect_to_screen(doc_patch);
                             let clamped = clamp_rect_to(screen_patch, vp);
@@ -1696,6 +2241,7 @@ impl App {
                     if s.eraser_active {
                         let (wx, wy) = s.screen_to_world(x, y);
                         if let Some(screen_patch) = erase_sketch_near(s, wx, wy) {
+                            mark_sketch_dirty(s, &self.journal);
                             let clamped = clamp_rect_to(screen_patch, vp);
                             if !clamped.is_empty() {
                                 draw_infinite_dot_grid(
@@ -1760,22 +2306,34 @@ impl App {
             InputEvent::PenUp => {
                 if let Screen::Reader(r) = &mut self.screen {
                     r.last_pen_activity = Some(Instant::now());
-                    if let Some(sel) = &mut r.selection {
+                    let drag_commit = if let Some(sel) = &mut r.selection {
                         if sel.dragging {
                             sel.dragging = false;
                             let total_dx = sel.drag_last.0 - sel.drag_start.0;
                             let total_dy = sel.drag_last.1 - sel.drag_start.1;
                             if total_dx.abs() > 1.0 || total_dy.abs() > 1.0 {
-                                r.undo_stack.push(UndoOp::MoveStrokes {
+                                Some(UndoOp::MoveStrokes {
                                     ids: sel.stroke_ids.clone(),
                                     dx: total_dx,
                                     dy: total_dy,
-                                });
-                                r.redo_stack.clear();
+                                })
+                            } else {
+                                Some(UndoOp::RemoveStrokes(Vec::new()))
                             }
-                            self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
-                            return Ok(ink_dirty);
+                        } else {
+                            None
                         }
+                    } else {
+                        None
+                    };
+                    if let Some(op) = drag_commit {
+                        if matches!(op, UndoOp::MoveStrokes { .. }) {
+                            r.undo_stack.push(op);
+                            r.redo_stack.clear();
+                            mark_reader_dirty(r, &self.journal);
+                        }
+                        self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                        return Ok(ink_dirty);
                     }
 
                     if !r.lasso_points.is_empty() {
@@ -1819,6 +2377,7 @@ impl App {
                             r.strokes.push(stroke.clone());
                             r.undo_stack.push(UndoOp::AddStroke(stroke));
                             r.redo_stack.clear();
+                            mark_reader_dirty(r, &self.journal);
                         }
                     }
                 } else if let Screen::Sketchpad(s) = &mut self.screen {
@@ -1827,7 +2386,7 @@ impl App {
                     if let Some(stroke) = s.active_stroke.take() {
                         if !stroke.points.is_empty() {
                             s.strokes.push(stroke);
-                            s.dirty_unsaved = true;
+                            mark_sketch_dirty(s, &self.journal);
                         }
                     }
                 }
@@ -1837,6 +2396,7 @@ impl App {
                     let vp = s.viewport();
                     let (wx, wy) = s.screen_to_world(x, y);
                     if let Some(screen_patch) = erase_sketch_near(s, wx, wy) {
+                        mark_sketch_dirty(s, &self.journal);
                         let clamped = clamp_rect_to(screen_patch, vp);
                         if !clamped.is_empty() {
                             draw_infinite_dot_grid(
@@ -1864,6 +2424,7 @@ impl App {
                     let vp = r.viewport();
                     let (doc_x, doc_y) = r.screen_to_doc(x, y);
                     if let Some(doc_patch) = erase_near(r, doc_x, doc_y) {
+                        mark_reader_dirty(r, &self.journal);
                         let pidx = r.page_idx;
                         let screen_patch = r.doc_rect_to_screen(doc_patch);
                         let clamped = clamp_rect_to(screen_patch, vp);
@@ -2005,27 +2566,63 @@ impl App {
             }
             UiAction::ClearSketchpad => {
                 if let Screen::Sketchpad(s) = &mut self.screen {
-                    s.strokes.clear();
-                    s.dirty_unsaved = true;
+                    if !s.strokes.is_empty() {
+                        s.strokes.clear();
+                        mark_sketch_dirty(s, &self.journal);
+                    }
                     self.status_msg = None;
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                 }
             }
             UiAction::SaveSketchpad => {
                 if let Screen::Sketchpad(s) = &mut self.screen {
+                    if let Some(stroke) = s.active_stroke.take() {
+                        if !stroke.points.is_empty() {
+                            s.strokes.push(stroke);
+                        }
+                    }
+                    let ts = now_ms();
+                    s.last_dirty_ms = ts;
+                    let entry = JournalEntry {
+                        doc_id: s.doc_id.clone(),
+                        title: s.title.clone(),
+                        is_sketch: true,
+                        strokes: s.strokes.clone(),
+                        stamps: Vec::new(),
+                        updated_at_ms: ts,
+                        synced: false,
+                    };
+                    self.journal.save(&entry);
                     if s.doc_id.starts_with("local_") {
                         if let Ok(resp) = self.client.create_sketchpad(&s.title) {
+                            self.journal.remap_doc_id(&s.doc_id, &resp.id);
                             s.doc_id = resp.id;
                         }
                     }
-                    match self.client.save_sketch_strokes(&s.doc_id, &s.strokes) {
-                        Ok(()) => {
-                            s.dirty_unsaved = false;
-                            self.status_msg = Some("SKETCHPAD SAVED".into());
+                    if !s.doc_id.starts_with("local_") {
+                        let req = AutosaveRequest {
+                            doc_id: s.doc_id.clone(),
+                            strokes: s.strokes.clone(),
+                            stamps: Vec::new(),
+                            updated_at_ms: ts,
+                        };
+                        match self.client.autosave_doc(&s.doc_id, &req) {
+                            Ok(()) => {
+                                self.online = true;
+                                s.synced_rev = s.dirty_rev;
+                                s.autosave_inflight_rev = s.dirty_rev;
+                                s.last_autosave_err = None;
+                                self.journal.mark_synced(&s.doc_id, ts);
+                                self.status_msg = Some("SKETCHPAD SAVED".into());
+                            }
+                            Err(_) => {
+                                self.online = false;
+                                self.status_msg = Some("SAVED OFFLINE (WILL SYNC)".into());
+                            }
                         }
-                        Err(e) => {
-                            self.status_msg = Some(format!("SAVE ERR: {e}"));
-                        }
+                    } else {
+                        self.online = false;
+                        self.status_msg = Some("SAVED OFFLINE (WILL SYNC)".into());
                     }
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
                 }
@@ -2050,6 +2647,7 @@ impl App {
                 }
             }
             UiAction::SwitchToStockOs => {
+                self.flush_dirty_on_shutdown();
                 self.status_msg = Some("SWITCHING TO RM OS... (HOLD LEFT+RIGHT TO RETURN)".into());
                 self.render_screen(backend.battery_percent());
                 let _ = backend.present(
@@ -2162,6 +2760,7 @@ impl App {
                 }
             }
             UiAction::BackToInbox => {
+                self.flush_active_document_async();
                 self.screen = Screen::Inbox;
                 self.status_msg = None;
                 self.trigger_async_inbox_sync();
@@ -2186,6 +2785,22 @@ impl App {
                     };
                     match self.client.submit_review(&doc_id, &sub) {
                         Ok(exp) => {
+                            self.online = true;
+                            let ts = now_ms();
+                            r.synced_rev = r.dirty_rev;
+                            r.autosave_inflight_rev = r.dirty_rev;
+                            r.last_dirty_ms = ts;
+                            r.last_autosave_err = None;
+                            let entry = JournalEntry {
+                                doc_id,
+                                title: r.manifest.summary.title.clone(),
+                                is_sketch: false,
+                                strokes: r.strokes.clone(),
+                                stamps: r.stamps.clone(),
+                                updated_at_ms: ts,
+                                synced: true,
+                            };
+                            self.journal.save(&entry);
                             self.status_msg = Some(format!(
                                 "EXPORTED {} REGION{} TO REVIEW.MD",
                                 exp.items.len(),
@@ -2193,6 +2808,7 @@ impl App {
                             ));
                         }
                         Err(e) => {
+                            self.online = false;
                             self.status_msg = Some(format!("EXPORT ERR: {e}"));
                         }
                     }
@@ -2256,6 +2872,7 @@ impl App {
                         apply_undo(r, &op);
                         r.redo_stack.push(op);
                         r.selection = None;
+                        mark_reader_dirty(r, &self.journal);
                         self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                     }
                 }
@@ -2266,6 +2883,7 @@ impl App {
                         apply_redo(r, &op);
                         r.undo_stack.push(op);
                         r.selection = None;
+                        mark_reader_dirty(r, &self.journal);
                         self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                     }
                 }
@@ -2279,6 +2897,8 @@ impl App {
                         .filter(|s| s.page == pidx)
                         .cloned()
                         .collect();
+                    let had_stamps = r.stamps.iter().any(|s| s.page == pidx);
+                    let had_changes = !removed.is_empty() || had_stamps;
                     if !removed.is_empty() {
                         r.undo_stack.push(UndoOp::RemoveStrokes(removed));
                         r.redo_stack.clear();
@@ -2288,35 +2908,45 @@ impl App {
                     r.replies.retain(|rep| rep.page != pidx);
                     r.queued_notes.retain(|q| q.page != pidx);
                     r.selection = None;
+                    if had_changes {
+                        mark_reader_dirty(r, &self.journal);
+                    }
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                 }
             }
             UiAction::PagePrev => {
-                if let Screen::Reader(r) = &mut self.screen {
-                    if r.page_idx > 0 {
+                let can_turn = matches!(&self.screen, Screen::Reader(r) if r.page_idx > 0);
+                if can_turn {
+                    self.trigger_immediate_reader_autosave();
+                    if let Screen::Reader(r) = &mut self.screen {
                         r.page_idx -= 1;
                         r.reset_zoom();
                         r.comment_view = CommentView::Closed;
                         r.comments_overlay_rect = None;
                         r.selection = None;
-                        self.ensure_current_page_loaded();
-                        self.status_msg = None;
-                        self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
                     }
+                    self.ensure_current_page_loaded();
+                    self.status_msg = None;
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
                 }
             }
             UiAction::PageNext => {
-                if let Screen::Reader(r) = &mut self.screen {
-                    if r.page_idx + 1 < r.manifest.pages.len() {
+                let can_turn = matches!(
+                    &self.screen,
+                    Screen::Reader(r) if r.page_idx + 1 < r.manifest.pages.len()
+                );
+                if can_turn {
+                    self.trigger_immediate_reader_autosave();
+                    if let Screen::Reader(r) = &mut self.screen {
                         r.page_idx += 1;
                         r.reset_zoom();
                         r.comment_view = CommentView::Closed;
                         r.comments_overlay_rect = None;
                         r.selection = None;
-                        self.ensure_current_page_loaded();
-                        self.status_msg = None;
-                        self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
                     }
+                    self.ensure_current_page_loaded();
+                    self.status_msg = None;
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
                 }
             }
             UiAction::SelectionAskAi => {
@@ -2351,6 +2981,7 @@ impl App {
                         if !removed.is_empty() {
                             r.undo_stack.push(UndoOp::RemoveStrokes(removed));
                             r.redo_stack.clear();
+                            mark_reader_dirty(r, &self.journal);
                         }
                         self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                     }
@@ -4641,7 +5272,6 @@ fn erase_sketch_near(s: &mut SketchpadState, wx: f32, wy: f32) -> Option<Rect> {
             dx * dx + dy * dy <= rad_sq
         });
         if hit {
-            s.dirty_unsaved = true;
             if let Some(wb) = st.world_bounds() {
                 let pad = ((st.width * zoom).ceil() as u32).max(10) + 6;
                 if let Some(sr) = map_wb(wb, pad) {
@@ -4723,9 +5353,115 @@ fn replay_sketch_stroke(
     dirty
 }
 
+fn mark_reader_dirty(r: &mut ReaderState, journal: &LocalJournal) {
+    let ts = now_ms();
+    r.dirty_rev = r.dirty_rev.wrapping_add(1);
+    r.last_dirty_ms = ts;
+    r.last_mutation = Some(Instant::now());
+    let entry = JournalEntry {
+        doc_id: r.manifest.summary.id.clone(),
+        title: r.manifest.summary.title.clone(),
+        is_sketch: false,
+        strokes: r.strokes.clone(),
+        stamps: r.stamps.clone(),
+        updated_at_ms: ts,
+        synced: false,
+    };
+    journal.save(&entry);
+}
+
+fn mark_sketch_dirty(s: &mut SketchpadState, journal: &LocalJournal) {
+    let ts = now_ms();
+    s.dirty_rev = s.dirty_rev.wrapping_add(1);
+    s.last_dirty_ms = ts;
+    s.last_mutation = Some(Instant::now());
+    let entry = JournalEntry {
+        doc_id: s.doc_id.clone(),
+        title: s.title.clone(),
+        is_sketch: true,
+        strokes: s.strokes.clone(),
+        stamps: Vec::new(),
+        updated_at_ms: ts,
+        synced: false,
+    };
+    journal.save(&entry);
+}
+
+fn spawn_reader_autosave(r: &mut ReaderState, client: &DaemonClient, journal: &LocalJournal) {
+    let rev = r.dirty_rev;
+    let updated_at_ms = if r.last_dirty_ms > 0 {
+        r.last_dirty_ms
+    } else {
+        now_ms()
+    };
+    r.last_dirty_ms = updated_at_ms;
+    r.autosave_inflight_rev = rev;
+    let doc_id = r.manifest.summary.id.clone();
+    let req = AutosaveRequest {
+        doc_id: doc_id.clone(),
+        strokes: r.strokes.clone(),
+        stamps: r.stamps.clone(),
+        updated_at_ms,
+    };
+    let client = client.clone();
+    let journal = journal.clone();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = client.autosave_doc(&doc_id, &req);
+        if res.is_ok() {
+            journal.mark_synced(&doc_id, updated_at_ms);
+        }
+        let _ = tx.send((rev, updated_at_ms, res));
+    });
+    r.autosave_rx = Some(rx);
+}
+
+fn spawn_sketch_autosave(s: &mut SketchpadState, client: &DaemonClient, journal: &LocalJournal) {
+    let rev = s.dirty_rev;
+    let updated_at_ms = if s.last_dirty_ms > 0 {
+        s.last_dirty_ms
+    } else {
+        now_ms()
+    };
+    s.last_dirty_ms = updated_at_ms;
+    s.autosave_inflight_rev = rev;
+    let doc_id = s.doc_id.clone();
+    let title = s.title.clone();
+    let strokes = s.strokes.clone();
+    let client = client.clone();
+    let journal = journal.clone();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut target_id = doc_id.clone();
+        let mut created_new_id: Option<String> = None;
+        if target_id.starts_with("local_") {
+            match client.create_sketchpad(&title) {
+                Ok(resp) => {
+                    journal.remap_doc_id(&doc_id, &resp.id);
+                    target_id = resp.id.clone();
+                    created_new_id = Some(resp.id);
+                }
+                Err(e) => {
+                    let _ = tx.send((rev, updated_at_ms, None, Err(e)));
+                    return;
+                }
+            }
+        }
+        let req = AutosaveRequest {
+            doc_id: target_id.clone(),
+            strokes,
+            stamps: Vec::new(),
+            updated_at_ms,
+        };
+        let res = client.autosave_doc(&target_id, &req);
+        if res.is_ok() {
+            journal.mark_synced(&target_id, updated_at_ms);
+        }
+        let _ = tx.send((rev, updated_at_ms, created_new_id, res));
+    });
+    s.autosave_rx = Some(rx);
+}
+
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    crate::journal::monotonic_now_ms()
 }
