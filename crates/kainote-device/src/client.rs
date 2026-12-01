@@ -1,41 +1,194 @@
-use std::io::{Cursor, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
+use kainote_protocol::auth::{sign_request, HEADER_SIGNATURE, HEADER_TIMESTAMP};
 use kainote_protocol::{
-    AskInlineRequest, AskInlineResponse, AutosaveRequest, DocCategory, DocKind, DocManifest,
-    DocSummary, FeedRefreshResult, InlineReply, PushDocRequest, PushDocResponse, ReviewExport,
-    ReviewSubmission, SketchAskRequest, SketchAskResponse, SketchTaskStatus, Stroke,
-    DISPLAY_HEIGHT, DISPLAY_WIDTH,
+    ArchiveDocRequest, AskInlineRequest, AskInlineResponse, AutosaveRequest, DocCategory, DocKind,
+    DocManifest, DocSummary, FeedRefreshResult, HealthResponse, InlineReply, PushDocRequest,
+    PushDocResponse, ReviewExport, ReviewSubmission, SketchAskRequest, SketchAskResponse,
+    SketchTaskStatus, Stroke, DISPLAY_HEIGHT, DISPLAY_WIDTH,
 };
 
-/// Zero-dependency pure-Rust HTTP/1.1 client for communicating with `kainote-daemon`.
-/// Keeps the ARMv7 musl reMarkable 1 binary tiny and completely free of TLS/C cross-compile deps.
+const CACHE_DIR_PATH: &str = "/tmp/kainote_pages";
+const CACHE_MAX_BYTES: u64 = 24 * 1024 * 1024;
+const CACHE_TARGET_BYTES: u64 = 18 * 1024 * 1024;
+const MAX_RESPONSE_BODY_BYTES: u64 = 32 * 1024 * 1024;
+
+struct ClientInner {
+    endpoints: Vec<String>,
+    token: Option<String>,
+    agent: ureq::Agent,
+    probe_agent: ureq::Agent,
+    active_idx: AtomicUsize,
+    clock_offset_secs: AtomicI64,
+    clock_synced: AtomicBool,
+}
+
+/// Pure-Rust HTTP/1.1 + rustls HTTPS Keep-Alive client for `kainote-daemon` with:
+/// - Multi-endpoint USB -> Wi-Fi -> Cloud automatic failover
+/// - HMAC-SHA256 request signing + automatic `/health` server clock-skew resync
+/// - Bounded 24 MB `/tmp/kainote_pages` LRU page & manifest cache
 #[derive(Clone)]
 pub struct DaemonClient {
-    host_port: String,
-    token: Option<String>,
+    inner: Arc<ClientInner>,
 }
 
 impl DaemonClient {
-    pub fn new(base_url: &str, token: Option<String>) -> Self {
-        let stripped = base_url
-            .trim()
-            .trim_start_matches("http://")
-            .trim_start_matches("https://")
-            .trim_end_matches('/');
-        let host_port = if stripped.contains(':') {
-            stripped.to_string()
-        } else {
-            format!("{stripped}:8787")
-        };
-        Self { host_port, token }
+    pub fn new(servers_csv: &str, token: Option<String>) -> Self {
+        let endpoints = normalize_endpoints(servers_csv);
+        let connect_ms = if endpoints.len() > 1 { 1500 } else { 2500 };
+
+        let agent_cfg = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_millis(connect_ms)))
+            .max_idle_connections(8)
+            .max_idle_connections_per_host(4)
+            .max_idle_age(Duration::from_secs(60))
+            .user_agent("kainote-device/0.2")
+            .build();
+        let agent = ureq::Agent::new_with_config(agent_cfg);
+
+        let probe_cfg = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_millis(1200)))
+            .timeout_global(Some(Duration::from_millis(2000)))
+            .user_agent("kainote-device/0.2")
+            .build();
+        let probe_agent = ureq::Agent::new_with_config(probe_cfg);
+
+        let token = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+
+        Self {
+            inner: Arc::new(ClientInner {
+                endpoints,
+                token,
+                agent,
+                probe_agent,
+                active_idx: AtomicUsize::new(0),
+                clock_offset_secs: AtomicI64::new(0),
+                clock_synced: AtomicBool::new(false),
+            }),
+        }
     }
 
     #[allow(dead_code)]
     pub fn display_url(&self) -> String {
-        format!("http://{}", self.host_port)
+        let idx = self.inner.active_idx.load(Ordering::Relaxed);
+        self.inner
+            .endpoints
+            .get(idx)
+            .or_else(|| self.inner.endpoints.first())
+            .cloned()
+            .unwrap_or_else(|| "http://127.0.0.1:8787".to_string())
+    }
+
+    fn sync_clock_from_health(&self, endpoint: &str) -> Result<()> {
+        let url = format!("{endpoint}/health");
+        let resp = self
+            .inner
+            .probe_agent
+            .get(&url)
+            .call()
+            .with_context(|| format!("GET {url} failed"))?;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            bail!("GET {url} returned HTTP {status}");
+        }
+        let body = resp
+            .into_body()
+            .into_with_config()
+            .limit(64 * 1024)
+            .read_to_vec()
+            .with_context(|| format!("failed reading /health body from {endpoint}"))?;
+        let health: HealthResponse = serde_json::from_slice(&body)
+            .with_context(|| format!("invalid /health JSON from {endpoint}"))?;
+        let offset = if health.server_time != 0 {
+            health.server_time - local_unix_secs()
+        } else {
+            0
+        };
+        self.inner.clock_offset_secs.store(offset, Ordering::Relaxed);
+        self.inner.clock_synced.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn probe_and_failover(&self, skip_idx: Option<usize>) -> Option<usize> {
+        for (idx, endpoint) in self.inner.endpoints.iter().enumerate() {
+            if Some(idx) == skip_idx {
+                continue;
+            }
+            if self.sync_clock_from_health(endpoint).is_ok() {
+                self.inner.active_idx.store(idx, Ordering::Relaxed);
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn send_once(
+        &self,
+        endpoint: &str,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        timeout_secs: u64,
+    ) -> std::result::Result<(u16, Vec<u8>), ureq::Error> {
+        let url = format!("{endpoint}{path}");
+        let body_bytes = body.unwrap_or(&[]);
+        let auth_headers = self.inner.token.as_ref().map(|secret| {
+            let ts = local_unix_secs() + self.inner.clock_offset_secs.load(Ordering::Relaxed);
+            let sig = sign_request(secret, ts, method, path, body_bytes);
+            (ts.to_string(), sig)
+        });
+
+        let resp = if method == "POST" {
+            let mut req = self
+                .inner
+                .agent
+                .post(&url)
+                .config()
+                .timeout_global(Some(Duration::from_secs(timeout_secs)))
+                .build();
+            if let Some((ts_str, sig)) = &auth_headers {
+                req = req
+                    .header(HEADER_TIMESTAMP, ts_str)
+                    .header(HEADER_SIGNATURE, sig);
+            }
+            if body.is_some() {
+                req = req.header("Content-Type", "application/json");
+            }
+            req.send(body_bytes)?
+        } else {
+            let base = if method == "DELETE" {
+                self.inner.agent.delete(&url)
+            } else {
+                self.inner.agent.get(&url)
+            };
+            let mut req = base
+                .config()
+                .timeout_global(Some(Duration::from_secs(timeout_secs)))
+                .build();
+            if let Some((ts_str, sig)) = &auth_headers {
+                req = req
+                    .header(HEADER_TIMESTAMP, ts_str)
+                    .header(HEADER_SIGNATURE, sig);
+            }
+            req.call()?
+        };
+
+        let status = resp.status().as_u16();
+        let resp_body = resp
+            .into_body()
+            .into_with_config()
+            .limit(MAX_RESPONSE_BODY_BYTES)
+            .read_to_vec()?;
+        Ok((status, resp_body))
     }
 
     fn request(
@@ -45,53 +198,70 @@ impl DaemonClient {
         body: Option<&[u8]>,
         timeout_secs: u64,
     ) -> Result<(u16, Vec<u8>)> {
-        let addr = self
-            .host_port
-            .to_socket_addrs()
-            .with_context(|| format!("invalid daemon address {}", self.host_port))?
-            .next()
-            .with_context(|| format!("could not resolve daemon address {}", self.host_port))?;
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(2000))
-            .with_context(|| format!("failed to connect to daemon at {}", self.host_port))?;
-        let _ = stream.set_nodelay(true);
-        stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let mut cur_idx = self
+            .inner
+            .active_idx
+            .load(Ordering::Relaxed)
+            .min(self.inner.endpoints.len().saturating_sub(1));
 
-        let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
-            self.host_port
-        );
-        if let Some(tok) = &self.token {
-            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        if self.inner.token.is_some() && !self.inner.clock_synced.load(Ordering::Relaxed) {
+            let active_ep = &self.inner.endpoints[cur_idx];
+            if self.sync_clock_from_health(active_ep).is_err() && self.inner.endpoints.len() > 1 {
+                if let Some(new_idx) = self.probe_and_failover(Some(cur_idx)) {
+                    cur_idx = new_idx;
+                }
+            }
         }
-        if let Some(b) = body {
-            req.push_str("Content-Type: application/json\r\n");
-            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+
+        let endpoint = &self.inner.endpoints[cur_idx];
+        match self.send_once(endpoint, method, path, body, timeout_secs) {
+            Ok((401, resp_body)) if self.inner.token.is_some() => {
+                if self.sync_clock_from_health(endpoint).is_ok() {
+                    let (retry_status, retry_body) = self
+                        .send_once(endpoint, method, path, body, timeout_secs)
+                        .with_context(|| format!("{method} {endpoint}{path} failed on 401 retry"))?;
+                    Ok((retry_status, retry_body))
+                } else {
+                    Ok((401, resp_body))
+                }
+            }
+            Ok(ok) => Ok(ok),
+            Err(first_err) => {
+                if self.inner.endpoints.len() > 1 {
+                    if let Some(new_idx) = self.probe_and_failover(Some(cur_idx)) {
+                        let new_ep = &self.inner.endpoints[new_idx];
+                        let (status, resp_body) = self
+                            .send_once(new_ep, method, path, body, timeout_secs)
+                            .with_context(|| {
+                                format!("{method} {new_ep}{path} failed after failover")
+                            })?;
+                        if status == 401
+                            && self.inner.token.is_some()
+                            && self.sync_clock_from_health(new_ep).is_ok()
+                        {
+                            return self
+                                .send_once(new_ep, method, path, body, timeout_secs)
+                                .with_context(|| {
+                                    format!("{method} {new_ep}{path} failed on failover 401 retry")
+                                });
+                        }
+                        return Ok((status, resp_body));
+                    }
+                }
+
+                // Recover cleanly if the server closed an idle Keep-Alive socket between calls.
+                if is_stale_keepalive_io(&first_err) {
+                    if let Ok((status, resp_body)) =
+                        self.send_once(endpoint, method, path, body, timeout_secs)
+                    {
+                        return Ok((status, resp_body));
+                    }
+                }
+
+                Err(anyhow::Error::new(first_err))
+                    .with_context(|| format!("{method} {endpoint}{path} failed"))
+            }
         }
-        req.push_str("\r\n");
-
-        stream.write_all(req.as_bytes())?;
-        if let Some(b) = body {
-            stream.write_all(b)?;
-        }
-        stream.flush()?;
-
-        let mut raw = Vec::new();
-        stream.read_to_end(&mut raw)?;
-
-        let header_end = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .context("malformed HTTP response from daemon")?;
-        let header_str = String::from_utf8_lossy(&raw[..header_end]);
-        let status_code = header_str
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|s| s.parse::<u16>().ok())
-            .context("missing HTTP status code")?;
-        let resp_body = raw[header_end + 4..].to_vec();
-        Ok((status_code, resp_body))
     }
 
     pub fn list_docs(&self) -> Result<Vec<DocSummary>> {
@@ -114,7 +284,7 @@ impl DaemonClient {
     }
 
     pub fn get_manifest(&self, doc_id: &str) -> Result<DocManifest> {
-        let cache_dir = std::path::Path::new("/tmp/kainote_pages");
+        let cache_dir = Path::new(CACHE_DIR_PATH);
         let cache_file = cache_dir.join(format!("{doc_id}_manifest.json"));
         if let Ok(raw) = std::fs::read(&cache_file) {
             if let Ok(manifest) = serde_json::from_slice::<DocManifest>(&raw) {
@@ -128,6 +298,7 @@ impl DaemonClient {
         let manifest: DocManifest = serde_json::from_slice(&body)?;
         let _ = std::fs::create_dir_all(cache_dir);
         let _ = std::fs::write(&cache_file, &body);
+        enforce_cache_budget(cache_dir, CACHE_MAX_BYTES, CACHE_TARGET_BYTES);
         Ok(manifest)
     }
 
@@ -137,7 +308,7 @@ impl DaemonClient {
     /// 3. Falls back to `/docs/:id/pages/:n` PNG if talking to an older daemon.
     pub fn get_page_gray(&self, doc_id: &str, page: usize) -> Result<Vec<u8>> {
         let expected = (DISPLAY_WIDTH * DISPLAY_HEIGHT) as usize;
-        let cache_dir = std::path::Path::new("/tmp/kainote_pages");
+        let cache_dir = Path::new(CACHE_DIR_PATH);
         let cache_file = cache_dir.join(format!("{doc_id}_{page:03}.rle"));
 
         if let Ok(cached_rle) = std::fs::read(&cache_file) {
@@ -152,6 +323,7 @@ impl DaemonClient {
             if !rle_bytes.is_empty() {
                 let _ = std::fs::create_dir_all(cache_dir);
                 let _ = std::fs::write(&cache_file, &rle_bytes);
+                enforce_cache_budget(cache_dir, CACHE_MAX_BYTES, CACHE_TARGET_BYTES);
                 return Ok(kainote_protocol::rle::decode_rle(&rle_bytes, expected));
             }
         }
@@ -269,11 +441,32 @@ impl DaemonClient {
         Ok(())
     }
 
+    #[allow(dead_code)]
+    pub fn archive_doc(&self, doc_id: &str, archived: bool) -> Result<DocSummary> {
+        let payload = serde_json::to_vec(&ArchiveDocRequest { archived })?;
+        let (status, body) = self.request(
+            "POST",
+            &format!("/docs/{doc_id}/archive"),
+            Some(&payload),
+            10,
+        )?;
+        if status != 200 {
+            bail!(
+                "POST /docs/{doc_id}/archive returned HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        let manifest_cache = Path::new(CACHE_DIR_PATH).join(format!("{doc_id}_manifest.json"));
+        let _ = std::fs::remove_file(manifest_cache);
+        Ok(serde_json::from_slice(&body)?)
+    }
+
     pub fn delete_doc(&self, doc_id: &str) -> Result<()> {
         let (status, _) = self.request("DELETE", &format!("/docs/{doc_id}"), None, 8)?;
         if status != 200 && status != 404 {
             bail!("DELETE /docs/{doc_id} returned HTTP {status}");
         }
+        remove_cached_doc_files(Path::new(CACHE_DIR_PATH), doc_id);
         Ok(())
     }
 
@@ -308,6 +501,128 @@ impl DaemonClient {
     }
 }
 
+fn local_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn is_stale_keepalive_io(err: &ureq::Error) -> bool {
+    matches!(
+        err,
+        ureq::Error::Io(io_err)
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionAborted
+            )
+    )
+}
+
+fn authority_has_port(authority: &str) -> bool {
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket.contains("]:")
+    } else {
+        authority.contains(':')
+    }
+}
+
+fn normalize_single_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        if rest.is_empty() {
+            return None;
+        }
+        return Some(format!("https://{rest}"));
+    }
+    let without_http = trimmed.strip_prefix("http://").unwrap_or(trimmed);
+    if without_http.is_empty() {
+        return None;
+    }
+    let (authority, path_rest) = match without_http.find('/') {
+        Some(idx) => (&without_http[..idx], &without_http[idx..]),
+        None => (without_http, ""),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    if authority_has_port(authority) {
+        Some(format!("http://{authority}{path_rest}"))
+    } else {
+        Some(format!("http://{authority}:8787{path_rest}"))
+    }
+}
+
+fn normalize_endpoints(servers_csv: &str) -> Vec<String> {
+    let mut endpoints = Vec::new();
+    for part in servers_csv.split(',') {
+        if let Some(norm) = normalize_single_endpoint(part) {
+            if !endpoints.contains(&norm) {
+                endpoints.push(norm);
+            }
+        }
+    }
+    if endpoints.is_empty() {
+        endpoints.push("http://127.0.0.1:8787".to_string());
+    }
+    endpoints
+}
+
+fn remove_cached_doc_files(cache_dir: &Path, doc_id: &str) {
+    let prefix = format!("{doc_id}_");
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            if name.starts_with(&prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn enforce_cache_budget(cache_dir: &Path, max_bytes: u64, target_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(len);
+        files.push((entry.path(), len, modified));
+    }
+
+    if total_bytes <= max_bytes {
+        return;
+    }
+
+    files.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    for (path, len, _) in files {
+        if total_bytes <= target_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
 fn decode_page_png_to_gray(bytes: &[u8]) -> Result<Vec<u8>> {
     let decoder = png::Decoder::new(Cursor::new(bytes));
     let mut reader = decoder.read_info().context("page png decode failed")?;
@@ -331,4 +646,236 @@ fn decode_page_png_to_gray(bytes: &[u8]) -> Result<Vec<u8>> {
         gray.resize(expected, 255);
     }
     Ok(gray)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kainote_protocol::auth::verify_hmac_request;
+    use kainote_protocol::DocStatus;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn normalizes_multi_endpoint_urls_and_deduplicates() {
+        let parsed = normalize_endpoints(
+            "10.11.99.2, http://Mac.fritz.box:8787, https://cloud.example.com",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "http://10.11.99.2:8787",
+                "http://Mac.fritz.box:8787",
+                "https://cloud.example.com",
+            ]
+        );
+
+        let extras = normalize_endpoints(
+            "http://Mac.fritz.box/, https://host:8443/, 10.11.99.2, http://10.11.99.2:8787/",
+        );
+        assert_eq!(
+            extras,
+            vec![
+                "http://Mac.fritz.box:8787",
+                "https://host:8443",
+                "http://10.11.99.2:8787",
+            ]
+        );
+
+        assert_eq!(normalize_endpoints(" , "), vec!["http://127.0.0.1:8787"]);
+    }
+
+    #[test]
+    fn enforce_cache_budget_evicts_oldest_files_until_under_target() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "kainote_lru_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let files = ["oldest.rle", "second.rle", "third.rle", "newest.rle"];
+        for name in files {
+            let p = temp_dir.join(name);
+            std::fs::write(&p, vec![42u8; 1000]).unwrap();
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Total is 4000 bytes > max_bytes (3500); target is 2000 -> oldest 2 files evicted.
+        enforce_cache_budget(&temp_dir, 3500, 2000);
+
+        assert!(!temp_dir.join("oldest.rle").exists());
+        assert!(!temp_dir.join("second.rle").exists());
+        assert!(temp_dir.join("third.rle").exists());
+        assert!(temp_dir.join("newest.rle").exists());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn failover_hmac_signing_and_401_clock_skew_resync_work() {
+        // Reserve and immediately release an ephemeral port to act as an unreachable primary endpoint.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+
+        let secret = "super_secret_rm1_hmac_key_0123456789";
+        let simulated_skew = Arc::new(AtomicI64::new(1800)); // +30 minutes ahead of local clock
+        let unauthorized_count = Arc::new(AtomicUsize::new(0));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let skew_srv = Arc::clone(&simulated_skew);
+        let unauth_srv = Arc::clone(&unauthorized_count);
+        let stop_srv = Arc::clone(&stop_flag);
+
+        let server_handle = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = live_listener.accept() else {
+                    break;
+                };
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                let skew_conn = Arc::clone(&skew_srv);
+                let unauth_conn = Arc::clone(&unauth_srv);
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+                    loop {
+                        let mut req_line = String::new();
+                        match reader.read_line(&mut req_line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                        let req_line = req_line.trim_end();
+                        if req_line.is_empty() {
+                            continue;
+                        }
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("").to_string();
+                        let path = parts.next().unwrap_or("").to_string();
+
+                        let mut content_len: usize = 0;
+                        let mut ts_hdr = String::new();
+                        let mut sig_hdr = String::new();
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let trimmed = line.trim_end();
+                            if trimmed.is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = trimmed.split_once(':') {
+                                let key = k.trim();
+                                let val = v.trim();
+                                if key.eq_ignore_ascii_case("content-length") {
+                                    content_len = val.parse().unwrap_or(0);
+                                } else if key.eq_ignore_ascii_case(HEADER_TIMESTAMP) {
+                                    ts_hdr = val.to_string();
+                                } else if key.eq_ignore_ascii_case(HEADER_SIGNATURE) {
+                                    sig_hdr = val.to_string();
+                                }
+                            }
+                        }
+
+                        let mut body = vec![0u8; content_len];
+                        if content_len > 0 && reader.read_exact(&mut body).is_err() {
+                            break;
+                        }
+
+                        let server_now = local_unix_secs() + skew_conn.load(Ordering::Relaxed);
+
+                        let (status_line, resp_json) = if method == "GET" && path == "/health" {
+                            (
+                                "200 OK",
+                                serde_json::to_vec(&HealthResponse {
+                                    status: "ok".into(),
+                                    server_time: server_now,
+                                })
+                                .unwrap(),
+                            )
+                        } else if verify_hmac_request(
+                            secret,
+                            server_now,
+                            &ts_hdr,
+                            &sig_hdr,
+                            &method,
+                            &path,
+                            &body,
+                        )
+                        .is_err()
+                        {
+                            unauth_conn.fetch_add(1, Ordering::Relaxed);
+                            ("401 Unauthorized", br#"{"error":"unauthorized"}"#.to_vec())
+                        } else if method == "POST" && path == "/docs/doc_42/archive" {
+                            let req_obj: ArchiveDocRequest = serde_json::from_slice(&body).unwrap();
+                            let summary = DocSummary {
+                                id: "doc_42".into(),
+                                title: "Design Doc".into(),
+                                category: DocCategory::Plan,
+                                kind: DocKind::Markdown,
+                                status: if req_obj.archived {
+                                    DocStatus::Archived
+                                } else {
+                                    DocStatus::Unread
+                                },
+                                page_count: 2,
+                                created_at: "2026-12-01T00:00:00Z".into(),
+                                updated_at: "2026-12-01T00:00:00Z".into(),
+                                source_path: None,
+                                source_url: None,
+                                author: None,
+                                annotation_count: 0,
+                                reply_count: 0,
+                                archived: req_obj.archived,
+                            };
+                            ("200 OK", serde_json::to_vec(&summary).unwrap())
+                        } else if method == "GET" && path == "/docs" {
+                            ("200 OK", b"[]".to_vec())
+                        } else {
+                            ("404 Not Found", b"{}".to_vec())
+                        };
+
+                        let header = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                            resp_json.len()
+                        );
+                        if stream.write_all(header.as_bytes()).is_err()
+                            || stream.write_all(&resp_json).is_err()
+                            || stream.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let csv = format!("{dead_addr}, http://{live_addr}");
+        let client = DaemonClient::new(&csv, Some(secret.to_string()));
+
+        // 1. Fails over from dead primary -> live secondary, syncs +1800s clock via /health, and signs POST.
+        let archived_summary = client.archive_doc("doc_42", true).unwrap();
+        assert!(archived_summary.archived);
+        assert_eq!(archived_summary.status, DocStatus::Archived);
+        assert_eq!(client.display_url(), format!("http://{live_addr}"));
+        assert_eq!(unauthorized_count.load(Ordering::Relaxed), 0);
+
+        // 2. Simulate rM1 RTC drift during suspend-to-RAM (+5400s total skew -> outside ±300s window):
+        //    First attempt returns 401 -> client automatically resyncs /health -> retries GET /docs -> 200 OK!
+        simulated_skew.store(5400, Ordering::Relaxed);
+        let docs = client.list_docs().unwrap();
+        assert!(docs.is_empty());
+        assert_eq!(unauthorized_count.load(Ordering::Relaxed), 1);
+
+        stop_flag.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(live_addr);
+        let _ = server_handle.join();
+    }
 }
