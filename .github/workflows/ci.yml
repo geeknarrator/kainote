@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-clippy:
+    name: Test & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install X11 development headers for simulator backend
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxkbcommon-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Validate deploy shell scripts
+        run: |
+          bash -n deploy/deploy.sh
+          sh -n deploy/reinstall-kainote.sh
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  cross-compile-rm1:
+    name: Cross-Compile reMarkable 1 (ARMv7 musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabihf
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install clang for freestanding ring assembly/C compilation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+
+      - name: Run ARMv7 clippy
+        run: cargo clippy --target armv7-unknown-linux-musleabihf -p kainote-device --no-default-features --features rm1 -- -D warnings
+
+      - name: Build static kainote-device for reMarkable 1
+        run: cargo build --release --target armv7-unknown-linux-musleabihf -p kainote-device --no-default-features --features rm1

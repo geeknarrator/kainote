@@ -6,8 +6,8 @@ Conflicts=xochitl.service
 [Service]
 Type=simple
 User=root
-# Default host IP over USB Ethernet is 10.11.99.2; change to your Mac's LAN IP for Wi-Fi.
-Environment="KAINOTE_SERVER=http://10.11.99.2:8787"
+# KAINOTE_SERVER and KAINOTE_TOKEN are provisioned in /etc/kainote.env (0600).
+EnvironmentFile=-/etc/kainote.env
 ExecStart=/home/root/kainote-device --rm1
 Restart=on-failure
 RestartSec=2
