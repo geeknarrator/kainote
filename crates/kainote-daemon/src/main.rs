@@ -1,4 +1,5 @@
 mod ai;
+mod backup;
 mod config;
 mod exporter;
 mod feeds;
@@ -169,6 +170,8 @@ enum Command {
     },
     /// Re-render all existing documents from source.txt using the latest full-width paginator layout
     Rerender,
+    /// Run artifact pruning, log rotation, human-readable Vault sync, and rolling .tar.gz snapshot
+    Backup,
     /// Push sample documents (Plan, X Feed sample, DB/AI Paper, Sketchpad) for immediate testing
     Demo,
 }
@@ -188,6 +191,9 @@ fn main() -> Result<()> {
             if seed_demo && store.list_docs()?.is_empty() {
                 let seeded = store.seed_demo_docs()?;
                 println!("Seeded {} sample documents into inbox.", seeded.len());
+            }
+            if cfg.backups_enabled {
+                spawn_maintenance_worker(store.clone(), data_dir.clone(), cfg.clone());
             }
             let tok = token.or_else(|| std::env::var("KAINOTE_TOKEN").ok());
             server::run_server(&bind, store, cfg, tok)
@@ -307,8 +313,8 @@ fn main() -> Result<()> {
                 );
             } else {
                 println!(
-                    "{:<10} {:<8} {:<8} {:<5} {:<7} {}",
-                    "ID", "TAB", "STATUS", "PGS", "REPLIES", "TITLE"
+                    "{:<10} {:<8} {:<8} {:<5} {:<7} TITLE",
+                    "ID", "TAB", "STATUS", "PGS", "REPLIES"
                 );
                 for d in docs {
                     println!(
@@ -342,7 +348,7 @@ fn main() -> Result<()> {
             } else if qs.is_empty() {
                 println!("No pending handwritten questions.");
             } else {
-                println!("{:<10} {:<10} {:<4} {:<30} {}", "QID", "DOC_ID", "PG", "TITLE", "CROP_PNG");
+                println!("{:<10} {:<10} {:<4} {:<30} CROP_PNG", "QID", "DOC_ID", "PG", "TITLE");
                 for q in qs {
                     println!(
                         "{:<10} {:<10} {:<4} {:<30} {}",
@@ -469,6 +475,24 @@ fn main() -> Result<()> {
             println!("Re-rendered {docs} documents ({pages} full-width pages).");
             Ok(())
         }
+        Command::Backup => {
+            let pruned = store.prune_transient_artifacts(cfg.backup_retention_days)?;
+            println!(
+                "[backup] pruned {pruned} expired transient artifact(s) (retention: {}d)",
+                cfg.backup_retention_days
+            );
+            let rotated = backup::rotate_logs(&data_dir, backup::DEFAULT_LOG_MAX_BYTES)?;
+            println!("[backup] rotated {rotated} oversized log file(s)");
+            let vault_dir = cfg.resolved_vault_dir();
+            let synced = backup::sync_vault(&store, &vault_dir)?;
+            println!(
+                "[backup] synced {synced} document(s)/sketchpad(s) -> {}",
+                vault_dir.display()
+            );
+            let snapshot = backup::create_rolling_snapshot(&data_dir, cfg.backup_retention_days)?;
+            println!("[backup] created rolling snapshot -> {}", snapshot.display());
+            Ok(())
+        }
         Command::Demo => {
             let seeded = store.seed_demo_docs()?;
             for r in seeded {
@@ -483,4 +507,39 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn spawn_maintenance_worker(store: Store, data_dir: PathBuf, initial_cfg: AppConfig) {
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(15));
+        let six_hours = Duration::from_secs(6 * 3600);
+        let twenty_hours = Duration::from_secs(20 * 3600);
+
+        loop {
+            let cfg =
+                AppConfig::load_or_create(&data_dir).unwrap_or_else(|_| initial_cfg.clone());
+            if cfg.backups_enabled {
+                if let Err(e) = store.prune_transient_artifacts(cfg.backup_retention_days) {
+                    eprintln!("[maintenance] prune error: {e:#}");
+                }
+                if let Err(e) = backup::rotate_logs(&data_dir, backup::DEFAULT_LOG_MAX_BYTES) {
+                    eprintln!("[maintenance] log rotate error: {e:#}");
+                }
+                let vault_dir = cfg.resolved_vault_dir();
+                if let Err(e) = backup::sync_vault(&store, &vault_dir) {
+                    eprintln!("[maintenance] vault sync error: {e:#}");
+                }
+                let needs_snapshot = backup::newest_snapshot_age(&data_dir)
+                    .map(|age| age > twenty_hours)
+                    .unwrap_or(true);
+                if needs_snapshot {
+                    match backup::create_rolling_snapshot(&data_dir, cfg.backup_retention_days) {
+                        Ok(path) => println!("[maintenance] created snapshot {}", path.display()),
+                        Err(e) => eprintln!("[maintenance] snapshot error: {e:#}"),
+                    }
+                }
+            }
+            thread::sleep(six_hours);
+        }
+    });
 }

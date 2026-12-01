@@ -640,7 +640,7 @@ fn detect_tictactoe_board(infos: &[VisionStrokeInfo]) -> Option<TicTacToeBoard> 
                         has_win_slash,
                     };
 
-                    if best_board.as_ref().map_or(true, |(best_idx, _)| newest_idx >= *best_idx) {
+                    if best_board.as_ref().is_none_or(|(best_idx, _)| newest_idx >= *best_idx) {
                         best_board = Some((newest_idx, board));
                     }
                 }

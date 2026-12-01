@@ -172,7 +172,7 @@ pub fn match_rect_to_anchor<'a>(rect: Rect, page: &'a PageMeta) -> Option<&'a Bl
         } else {
             0
         };
-        if overlap > 0 && best_overlap.map_or(true, |(best, _)| overlap > best) {
+        if overlap > 0 && best_overlap.is_none_or(|(best, _)| overlap > best) {
             best_overlap = Some((overlap, b));
         }
     }
@@ -185,7 +185,7 @@ pub fn match_rect_to_anchor<'a>(rect: Rect, page: &'a PageMeta) -> Option<&'a Bl
     for b in &page.blocks {
         let clamped_y = cy.clamp(b.bbox.y as f32, b.bbox.bottom() as f32);
         let dy = (cy - clamped_y).abs();
-        if dy <= 160.0 && nearest.map_or(true, |(best, _)| dy < best) {
+        if dy <= 160.0 && nearest.is_none_or(|(best, _)| dy < best) {
             nearest = Some((dy, b));
         }
     }
@@ -662,6 +662,7 @@ mod tests {
                 author: None,
                 annotation_count: 0,
                 reply_count: 0,
+                archived: false,
             },
             pages: vec![rendered[0].meta.clone()],
         };

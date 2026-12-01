@@ -550,8 +550,8 @@ fn parse_html_tag(s: &str) -> Option<(usize, &str)> {
     if bytes.len() < 3 || bytes[0] != b'<' {
         return None;
     }
-    if s.starts_with("<!--") {
-        let close_off = s[4..].find("-->")?;
+    if let Some(after_open) = s.strip_prefix("<!--") {
+        let close_off = after_open.find("-->")?;
         let rel_end = 4 + close_off + 2;
         return Some((rel_end, &s[1..rel_end]));
     }

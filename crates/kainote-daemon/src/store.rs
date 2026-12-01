@@ -3,9 +3,11 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
+use kainote_protocol::auth::is_safe_id;
 use kainote_protocol::{
     AgentReplyRequest, AskInlineRequest, AskInlineResponse, AutosaveRequest, DocCategory, DocKind,
     DocManifest, DocStatus, DocSummary, InlineReply, PendingQuestion, PushDocRequest,
@@ -91,6 +93,10 @@ impl Store {
             .clone()
     }
 
+    fn doc_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        self.doc_mutex(id)
+    }
+
     pub fn default_data_dir() -> PathBuf {
         if let Ok(p) = std::env::var("KAINOTE_DATA_DIR") {
             return PathBuf::from(p);
@@ -159,6 +165,7 @@ impl Store {
             author: req.author,
             annotation_count: 0,
             reply_count: 0,
+            archived: false,
         };
         let manifest = DocManifest {
             summary: summary.clone(),
@@ -775,6 +782,9 @@ impl Store {
     }
 
     pub fn delete_doc(&self, id: &str) -> Result<()> {
+        if !is_safe_id(id) {
+            bail!("invalid document id `{id}`");
+        }
         let doc_lock = self.doc_mutex(id);
         let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
         let d = self.doc_dir(id);
@@ -786,6 +796,76 @@ impl Store {
             let _ = fs::remove_dir_all(&r);
         }
         Ok(())
+    }
+
+    pub fn set_archived(&self, doc_id: &str, archived: bool) -> Result<DocSummary> {
+        if !is_safe_id(doc_id) {
+            bail!("invalid document id `{doc_id}`");
+        }
+        let lock = self.doc_lock(doc_id);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut manifest = self.load_manifest_unlocked(doc_id)?;
+        manifest.summary.archived = archived;
+        if archived {
+            manifest.summary.status = DocStatus::Archived;
+        } else if manifest.summary.status == DocStatus::Archived {
+            manifest.summary.status =
+                if manifest.summary.annotation_count > 0 || manifest.summary.reply_count > 0 {
+                    DocStatus::Annotated
+                } else {
+                    DocStatus::Reading
+                };
+        }
+        manifest.summary.updated_at = Utc::now().to_rfc3339();
+
+        let manifest_path = self.doc_dir(doc_id).join("manifest.json");
+        atomic_write(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest)?.as_bytes(),
+        )?;
+        Ok(manifest.summary)
+    }
+
+    pub fn prune_transient_artifacts(&self, max_age_days: u64) -> Result<usize> {
+        let now = SystemTime::now();
+        let max_age = Duration::from_secs(max_age_days.saturating_mul(86_400));
+        let tmp_max_age = Duration::from_secs(3600);
+        let mut pruned = 0usize;
+
+        // 1. Remove leftover `.tmp.` files older than 1 hour anywhere under `<root>`
+        pruned += prune_stale_tmp_files(&self.root, now, tmp_max_age);
+
+        // 2. Remove transient files older than `max_age_days` in `sketch_tasks/` and `questions/answered/`
+        for dir in [
+            self.root.join("sketch_tasks"),
+            self.answered_questions_dir(),
+        ] {
+            if !dir.exists() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                let is_expired = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .map(|mtime| now.duration_since(mtime).unwrap_or(Duration::ZERO) > max_age)
+                    .unwrap_or(false);
+                if is_expired && fs::remove_file(&path).is_ok() {
+                    pruned += 1;
+                }
+            }
+        }
+
+        Ok(pruned)
     }
 
     pub fn ask_sketchpad(
@@ -926,45 +1006,74 @@ impl Store {
     }
 
     pub fn seed_demo_docs(&self) -> Result<Vec<PushDocResponse>> {
-        let mut created = Vec::new();
-        created.push(self.push_doc(PushDocRequest {
-            title: "Agent Plan: Distributed Query Cache Redesign".into(),
-            category: DocCategory::Plan,
-            kind: DocKind::Markdown,
-            source_path: Some("docs/query_cache_plan.md".into()),
-            source_url: None,
-            author: Some("Coding Agent".into()),
-            content: DEMO_PLAN.into(),
-        })?);
-        created.push(self.push_doc(PushDocRequest {
-            title: "X Briefing (Sample) — DBs, AI Agents & Systems".into(),
-            category: DocCategory::XFeed,
-            kind: DocKind::Markdown,
-            source_path: None,
-            source_url: Some("https://x.com".into()),
-            author: Some("Grok Agent".into()),
-            content: DEMO_X_FEED.into(),
-        })?);
-        created.push(self.push_doc(PushDocRequest {
-            title: "Paper Notes: LSM-Trees vs. Learned Storage Engines".into(),
-            category: DocCategory::Article,
-            kind: DocKind::Markdown,
-            source_path: None,
-            source_url: Some("https://arxiv.org/list/cs.DB/recent".into()),
-            author: Some("arXiv cs.DB".into()),
-            content: DEMO_PAPER.into(),
-        })?);
-        created.push(self.push_doc(PushDocRequest {
-            title: "System Architecture Sketchpad".into(),
-            category: DocCategory::Sketch,
-            kind: DocKind::Sketch,
-            source_path: None,
-            source_url: None,
-            author: None,
-            content: String::new(),
-        })?);
+        let created = vec![
+            self.push_doc(PushDocRequest {
+                title: "Agent Plan: Distributed Query Cache Redesign".into(),
+                category: DocCategory::Plan,
+                kind: DocKind::Markdown,
+                source_path: Some("docs/query_cache_plan.md".into()),
+                source_url: None,
+                author: Some("Coding Agent".into()),
+                content: DEMO_PLAN.into(),
+            })?,
+            self.push_doc(PushDocRequest {
+                title: "X Briefing (Sample) — DBs, AI Agents & Systems".into(),
+                category: DocCategory::XFeed,
+                kind: DocKind::Markdown,
+                source_path: None,
+                source_url: Some("https://x.com".into()),
+                author: Some("Grok Agent".into()),
+                content: DEMO_X_FEED.into(),
+            })?,
+            self.push_doc(PushDocRequest {
+                title: "Paper Notes: LSM-Trees vs. Learned Storage Engines".into(),
+                category: DocCategory::Article,
+                kind: DocKind::Markdown,
+                source_path: None,
+                source_url: Some("https://arxiv.org/list/cs.DB/recent".into()),
+                author: Some("arXiv cs.DB".into()),
+                content: DEMO_PAPER.into(),
+            })?,
+            self.push_doc(PushDocRequest {
+                title: "System Architecture Sketchpad".into(),
+                category: DocCategory::Sketch,
+                kind: DocKind::Sketch,
+                source_path: None,
+                source_url: None,
+                author: None,
+                content: String::new(),
+            })?,
+        ];
         Ok(created)
     }
+}
+
+fn prune_stale_tmp_files(dir: &Path, now: SystemTime, max_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            removed += prune_stale_tmp_files(&path, now, max_age);
+        } else if ft.is_file() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(".tmp.") {
+                let is_expired = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .map(|mtime| now.duration_since(mtime).unwrap_or(Duration::ZERO) > max_age)
+                    .unwrap_or(false);
+                if is_expired && fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
 }
 
 const DEMO_PLAN: &str = r#"# Agent Plan: Distributed Query Cache Redesign
@@ -1241,6 +1350,107 @@ mod tests {
                 "leftover temp file found: {name}"
             );
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn set_archived_toggles_and_restores_status() {
+        let tmp = std::env::temp_dir().join(format!("kainote_store_arch_{}", Uuid::new_v4()));
+        let store = Store::open(tmp.clone()).unwrap();
+
+        let clean_doc = store
+            .push_doc(PushDocRequest {
+                title: "Clean Reading Doc".into(),
+                category: DocCategory::Article,
+                kind: DocKind::Markdown,
+                content: "# Clean Doc\n\nBody.\n".into(),
+                source_path: None,
+                source_url: None,
+                author: None,
+            })
+            .unwrap();
+
+        // Reject unsafe IDs
+        assert!(store.set_archived("../etc", true).is_err());
+
+        // Archive unannotated doc -> Archived; unarchive -> Reading
+        let arch1 = store.set_archived(&clean_doc.id, true).unwrap();
+        assert!(arch1.archived);
+        assert_eq!(arch1.status, DocStatus::Archived);
+
+        let unarch1 = store.set_archived(&clean_doc.id, false).unwrap();
+        assert!(!unarch1.archived);
+        assert_eq!(unarch1.status, DocStatus::Reading);
+
+        // Annotate doc -> Archive -> Unarchive -> restores Annotated
+        store
+            .autosave_doc(
+                &clean_doc.id,
+                AutosaveRequest {
+                    doc_id: clean_doc.id.clone(),
+                    strokes: vec![make_margin_stroke("s1", 240.0, 10)],
+                    stamps: Vec::new(),
+                    updated_at_ms: 20,
+                },
+            )
+            .unwrap();
+        let arch2 = store.set_archived(&clean_doc.id, true).unwrap();
+        assert!(arch2.archived);
+        assert_eq!(arch2.status, DocStatus::Archived);
+
+        let unarch2 = store.set_archived(&clean_doc.id, false).unwrap();
+        assert!(!unarch2.archived);
+        assert_eq!(unarch2.status, DocStatus::Annotated);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prune_transient_artifacts_removes_expired_and_keeps_fresh() {
+        let tmp = std::env::temp_dir().join(format!("kainote_store_prune_{}", Uuid::new_v4()));
+        let store = Store::open(tmp.clone()).unwrap();
+
+        let sketch_tasks = tmp.join("sketch_tasks");
+        fs::create_dir_all(&sketch_tasks).unwrap();
+        let answered = tmp.join("questions/answered");
+
+        let old_task = sketch_tasks.join("old_task.json");
+        let fresh_task = sketch_tasks.join("fresh_task.json");
+        let old_q = answered.join("old_q.png");
+        let fresh_q = answered.join("fresh_q.png");
+        let old_tmp = tmp.join("docs/.tmp.manifest.json.1234");
+        let fresh_tmp = tmp.join("docs/.tmp.manifest.json.5678");
+
+        for p in [&old_task, &fresh_task, &old_q, &fresh_q, &old_tmp, &fresh_tmp] {
+            fs::write(p, b"transient").unwrap();
+        }
+
+        let ten_days_ago = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 3600);
+        for p in [&old_task, &old_q] {
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(ten_days_ago))
+                .unwrap();
+        }
+        fs::File::options()
+            .write(true)
+            .open(&old_tmp)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(two_hours_ago))
+            .unwrap();
+
+        let pruned = store.prune_transient_artifacts(7).unwrap();
+        assert_eq!(pruned, 3);
+        assert!(!old_task.exists());
+        assert!(!old_q.exists());
+        assert!(!old_tmp.exists());
+        assert!(fresh_task.exists());
+        assert!(fresh_q.exists());
+        assert!(fresh_tmp.exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

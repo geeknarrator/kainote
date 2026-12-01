@@ -1,12 +1,38 @@
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use kainote_protocol::auth::hex_encode;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+fn default_backups_enabled() -> bool {
+    true
+}
+
+fn default_backup_vault_dir() -> String {
+    "~/Documents/Kainote-Archive".into()
+}
+
+fn default_backup_retention_days() -> u64 {
+    7
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Shared 256-bit (64-char hex) secret for HMAC-SHA256 & Bearer HTTP authentication.
+    pub auth_token: Option<String>,
+    /// Enable automatic dual backups (human-readable Markdown/SVG vault + rolling .tar.gz snapshots).
+    #[serde(default = "default_backups_enabled")]
+    pub backups_enabled: bool,
+    /// Path to human-readable archive vault (expands leading `~/`).
+    #[serde(default = "default_backup_vault_dir")]
+    pub backup_vault_dir: String,
+    /// Days to retain rolling `.tar.gz` snapshots and transient task artifacts.
+    #[serde(default = "default_backup_retention_days")]
+    pub backup_retention_days: u64,
     pub reply: ReplyConfig,
     pub x_feed: XFeedConfig,
     pub papers_and_blogs: PapersAndBlogsConfig,
@@ -169,6 +195,10 @@ impl Default for InboxWatchConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            auth_token: None,
+            backups_enabled: default_backups_enabled(),
+            backup_vault_dir: default_backup_vault_dir(),
+            backup_retention_days: default_backup_retention_days(),
             reply: ReplyConfig::default(),
             x_feed: XFeedConfig::default(),
             papers_and_blogs: PapersAndBlogsConfig::default(),
@@ -177,12 +207,83 @@ impl Default for AppConfig {
     }
 }
 
+pub fn generate_secret_hex() -> String {
+    let mut buf = [0u8; 32];
+    let urandom_ok = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_ok();
+    if !urandom_ok {
+        buf[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+        buf[16..32].copy_from_slice(Uuid::new_v4().as_bytes());
+    }
+    hex_encode(&buf)
+}
+
+#[cfg(unix)]
+fn tighten_permissions_0600(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = fs::metadata(path)
+        .with_context(|| format!("failed to stat {}", path.display()))?;
+    if meta.permissions().mode() & 0o777 != 0o600 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to set 0600 permissions on {}", path.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn tighten_permissions_0600(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn write_config_0600(path: &Path, contents: &str) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent)?;
+    }
+    let nonce = &Uuid::new_v4().to_string()[..8];
+    let tmp_path = parent.join(format!(".tmp.config.toml.{nonce}"));
+
+    let res = (|| -> Result<()> {
+        let mut file = fs::File::create(&tmp_path)
+            .with_context(|| format!("failed to create {}", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("failed to chmod 0600 {}", tmp_path.display()))?;
+        }
+        file.write_all(contents.as_bytes())
+            .with_context(|| format!("failed to write {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to fsync {}", tmp_path.display()))?;
+        drop(file);
+        fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "failed to rename {} -> {}",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
+        tighten_permissions_0600(path)?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
 impl AppConfig {
     pub fn load_or_create(data_dir: &Path) -> Result<Self> {
         let path = data_dir.join("config.toml");
         if !path.exists() {
             fs::create_dir_all(data_dir)?;
-            let default_cfg = Self::default();
+            let default_cfg = Self {
+                auth_token: Some(generate_secret_hex()),
+                ..Self::default()
+            };
             let header = "# Kainote Companion Daemon Configuration\n\
 # Zero API keys required! By default:\n\
 #   - Agents drop Markdown into ~/.kainote/inbox/{plans,x_feed,articles}/ or POST /docs\n\
@@ -190,14 +291,26 @@ impl AppConfig {
 #   - Margin notes queue for your independent agents (`provider = \"agent\"`), OR set `provider = \"command\"`\n\
 #     with your already-logged-in local `claude` / `gemini` CLI.\n\n";
             let body = toml::to_string_pretty(&default_cfg)?;
-            fs::write(&path, format!("{header}{body}"))
-                .with_context(|| format!("failed to write {}", path.display()))?;
+            write_config_0600(&path, &format!("{header}{body}"))?;
             return Ok(default_cfg);
         }
+
+        tighten_permissions_0600(&path)?;
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let cfg: Self = toml::from_str(&raw)
+        let mut cfg: Self = toml::from_str(&raw)
             .with_context(|| format!("failed to parse {}", path.display()))?;
+
+        let missing_secret = cfg
+            .auth_token
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if missing_secret {
+            cfg.auth_token = Some(generate_secret_hex());
+            cfg.save(data_dir)?;
+        }
+
         Ok(cfg)
     }
 
@@ -208,9 +321,19 @@ impl AppConfig {
 # Hot-reloaded on every [ASK AI] — edit [reply] or run `kainote-daemon set-agent <provider>`.\n\
 # Providers: auto | claude-cli | gemini-cli | codex-cli | command | claude | gemini | agent | mock\n\n";
         let body = toml::to_string_pretty(self)?;
-        fs::write(&path, format!("{header}{body}"))
-            .with_context(|| format!("failed to write {}", path.display()))?;
-        Ok(())
+        write_config_0600(&path, &format!("{header}{body}"))
+    }
+
+    pub fn resolved_vault_dir(&self) -> PathBuf {
+        let raw = self.backup_vault_dir.trim();
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+        if raw == "~" {
+            PathBuf::from(home)
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            PathBuf::from(home).join(rest)
+        } else {
+            PathBuf::from(raw)
+        }
     }
 
     pub fn claude_key(&self) -> Option<String> {
@@ -245,5 +368,52 @@ impl AppConfig {
             .dir
             .clone()
             .unwrap_or_else(|| data_dir.join("inbox"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_0600_secret_and_migrates_legacy_config() {
+        let tmp = std::env::temp_dir().join(format!("kainote_cfg_test_{}", Uuid::new_v4()));
+        let cfg = AppConfig::load_or_create(&tmp).unwrap();
+        let tok = cfg.auth_token.as_deref().expect("auth_token must be generated");
+        assert_eq!(tok.len(), 64);
+        assert!(tok.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(cfg.backups_enabled);
+        assert_eq!(cfg.backup_vault_dir, "~/Documents/Kainote-Archive");
+        assert_eq!(cfg.backup_retention_days, 7);
+
+        let cfg_path = tmp.join("config.toml");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            // Simulate legacy config with loose 0644 permissions and blank auth_token
+            fs::write(
+                &cfg_path,
+                "auth_token = \"   \"\n[reply]\nprovider = \"mock\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+            let migrated = AppConfig::load_or_create(&tmp).unwrap();
+            let new_tok = migrated.auth_token.as_deref().unwrap();
+            assert_eq!(new_tok.len(), 64);
+            assert_eq!(migrated.reply.provider, "mock");
+            assert!(migrated.backups_enabled);
+            assert_eq!(migrated.backup_retention_days, 7);
+            let mode_after = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode_after, 0o600);
+        }
+
+        let resolved = cfg.resolved_vault_dir();
+        assert!(resolved.ends_with("Documents/Kainote-Archive"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
