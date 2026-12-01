@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -50,7 +50,10 @@ fn warm_pool() -> &'static Mutex<Option<WarmClaudeWorker>> {
 }
 
 fn spawn_warm_claude(bin: &str, model: &str) -> Result<WarmClaudeWorker> {
+    let empty_dir = std::env::temp_dir().join("kainote_cli_empty");
+    let _ = fs::create_dir_all(&empty_dir);
     let child = Command::new(bin)
+        .current_dir(&empty_dir)
         .args([
             "-p",
             "--verbose",
@@ -62,6 +65,8 @@ fn spawn_warm_claude(bin: &str, model: &str) -> Result<WarmClaudeWorker> {
             "--no-session-persistence",
             "--tools",
             "",
+            "--disallowedTools",
+            "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch",
             "--effort",
             "low",
             "--model",
@@ -330,7 +335,7 @@ fn build_claude_cli_cmd(bin: &str, model: Option<&str>) -> String {
         .map(|m| format!(" --model {m}"))
         .unwrap_or_default();
     format!(
-        "{bin}{model_flag} -p \"Use the Read tool on $KAINOTE_CROP_PATH to inspect the user's red-ink handwriting and markup. $KAINOTE_PROMPT\" --allowedTools Read --max-turns 5"
+        "{bin}{model_flag} -p \"Use the Read tool on $KAINOTE_CROP_PATH to inspect the user's red-ink handwriting and markup. $KAINOTE_PROMPT\" --safe-mode --no-session-persistence --tools Read --disallowedTools \"Bash,Edit,Write,Glob,Grep,WebFetch,WebSearch\" --max-turns 2"
     )
 }
 
@@ -349,7 +354,9 @@ fn build_codex_cli_cmd(bin: &str, model: Option<&str>) -> String {
         .filter(|m| !m.is_empty())
         .map(|m| format!(" -m {m}"))
         .unwrap_or_default();
-    format!("{bin} exec{model_flag} -i \"$KAINOTE_CROP_PATH\" \"$KAINOTE_PROMPT\"")
+    format!(
+        "{bin} exec{model_flag} --sandbox read-only --skip-git-repo-check -i \"$KAINOTE_CROP_PATH\" \"$KAINOTE_PROMPT\""
+    )
 }
 
 pub(crate) fn resolve_cli_job(
@@ -493,14 +500,37 @@ pub fn parse_qa_reply(raw: &str, fallback_anchor: Option<&str>) -> (Option<Strin
 
 pub fn run_cli_job(job: &AsyncCliJob) -> Result<String> {
     if let Some((bin, model)) = &job.fast_claude {
-        match run_fast_claude_stream_vision(bin, model, &job.png_bytes, &job.prompt) {
-            Ok(txt) => return Ok(txt),
-            Err(e) => {
-                eprintln!("[cli-agent] fast stream-json fallback ({e:#}), retrying standard CLI");
+        let bytes_buf;
+        let png_bytes: &[u8] = if !job.png_bytes.is_empty() {
+            &job.png_bytes
+        } else {
+            bytes_buf = fs::read(&job.crop_path)
+                .with_context(|| format!("failed reading crop image {}", job.crop_path.display()))?;
+            &bytes_buf
+        };
+        return match run_fast_claude_stream_vision(bin, model, png_bytes, &job.prompt) {
+            Ok(txt) => Ok(txt),
+            Err(first_err) => {
+                eprintln!(
+                    "[cli-agent] fast stream-json attempt failed ({first_err:#}), retrying with fresh isolated worker"
+                );
+                if let Some(mut stale) =
+                    warm_pool().lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    let _ = stale.child.kill();
+                    let _ = stale.child.wait();
+                }
+                run_fast_claude_stream_vision(bin, model, png_bytes, &job.prompt)
             }
-        }
+        };
     }
-    run_cli_reply_command(&job.command, &job.crop_path, &job.prompt, &job.context)
+    run_cli_reply_command_isolated(
+        &job.command,
+        &job.png_bytes,
+        &job.crop_path,
+        &job.prompt,
+        &job.context,
+    )
 }
 
 fn run_fast_claude_stream_vision(
@@ -648,16 +678,50 @@ fn run_fast_claude_stream_vision(
     Ok(out)
 }
 
-pub fn run_cli_reply_command(
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_cli_reply_command_isolated(
     cmd: &str,
+    png_bytes: &[u8],
     crop_path: &Path,
     prompt: &str,
     context: &str,
 ) -> Result<String> {
+    let raw_jail_dir = std::env::temp_dir().join(format!("kainote_crop_jail_{}", Uuid::new_v4()));
+    fs::create_dir_all(&raw_jail_dir).with_context(|| {
+        format!(
+            "failed to create isolated temp dir {}",
+            raw_jail_dir.display()
+        )
+    })?;
+    let jail_dir = fs::canonicalize(&raw_jail_dir).unwrap_or(raw_jail_dir);
+    let _jail_guard = TempDirGuard(jail_dir.clone());
+
+    let isolated_crop = jail_dir.join("crop.png");
+    if !png_bytes.is_empty() {
+        fs::write(&isolated_crop, png_bytes)
+            .with_context(|| format!("failed writing isolated crop {}", isolated_crop.display()))?;
+    } else {
+        fs::copy(crop_path, &isolated_crop).with_context(|| {
+            format!(
+                "failed copying crop {} to isolated dir {}",
+                crop_path.display(),
+                isolated_crop.display()
+            )
+        })?;
+    }
+
     let out = Command::new("sh")
         .arg("-c")
         .arg(cmd)
-        .env("KAINOTE_CROP_PATH", crop_path)
+        .current_dir(&jail_dir)
+        .env("KAINOTE_CROP_PATH", &isolated_crop)
         .env("KAINOTE_PROMPT", prompt)
         .env("KAINOTE_CONTEXT", context)
         .output()
@@ -671,6 +735,17 @@ pub fn run_cli_reply_command(
         bail!("command produced empty stdout");
     }
     Ok(stdout)
+}
+
+#[cfg(test)]
+pub fn run_cli_reply_command(
+    cmd: &str,
+    crop_path: &Path,
+    prompt: &str,
+    context: &str,
+) -> Result<String> {
+    let png_bytes = fs::read(crop_path).unwrap_or_default();
+    run_cli_reply_command_isolated(cmd, &png_bytes, crop_path, prompt, context)
 }
 
 fn build_inline_prompt(
@@ -1132,5 +1207,45 @@ mod tests {
         assert!(reply2.placement.y >= reply1.placement.bottom());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_reply_command_runs_in_isolated_temp_jail_and_cleans_up() {
+        let src_dir = std::env::temp_dir().join(format!("kainote_src_{}", Uuid::new_v4()));
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("secret.txt"), "TOP_SECRET").unwrap();
+        let orig_crop = src_dir.join("orig_crop.png");
+        fs::write(&orig_crop, b"PNG_CROP_BYTES").unwrap();
+
+        let out = run_cli_reply_command(
+            "pwd; ls -1; cat \"$KAINOTE_CROP_PATH\"",
+            &orig_crop,
+            "test prompt",
+            "test context",
+        )
+        .unwrap();
+
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "unexpected output: {out}");
+        let jail_pwd = lines[0];
+        assert!(jail_pwd.contains("kainote_crop_jail_"));
+        assert_eq!(lines[1], "crop.png");
+        assert_eq!(lines[2], "PNG_CROP_BYTES");
+        assert!(!out.contains("secret.txt"));
+        assert!(!Path::new(jail_pwd).exists(), "jail dir must be removed on return");
+
+        let err = run_cli_reply_command("pwd >&2; exit 1", &orig_crop, "p", "c").unwrap_err();
+        let msg = err.to_string();
+        let err_jail = msg
+            .rsplit(": ")
+            .next()
+            .expect("stderr should contain jail path");
+        assert!(err_jail.contains("kainote_crop_jail_"));
+        assert!(
+            !Path::new(err_jail).exists(),
+            "jail dir must be removed even on error"
+        );
+
+        let _ = fs::remove_dir_all(&src_dir);
     }
 }
