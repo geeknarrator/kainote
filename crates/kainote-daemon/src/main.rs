@@ -5,6 +5,7 @@ mod feeds;
 mod paginator;
 mod server;
 mod service;
+mod sketch_ai;
 mod store;
 
 use std::io::Read;

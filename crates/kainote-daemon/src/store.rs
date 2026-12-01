@@ -6,7 +6,7 @@ use chrono::Utc;
 use kainote_protocol::{
     AgentReplyRequest, AskInlineRequest, AskInlineResponse, DocCategory, DocKind, DocManifest,
     DocStatus, DocSummary, InlineReply, PendingQuestion, PushDocRequest, PushDocResponse,
-    ReviewExport, ReviewSubmission,
+    ReviewExport, ReviewSubmission, SketchAskRequest, SketchAskResponse, SketchTaskStatus, Stroke,
 };
 use uuid::Uuid;
 
@@ -17,6 +17,9 @@ use crate::ai::{
 use crate::config::AppConfig;
 use crate::exporter::export_review;
 use crate::paginator::render_document;
+use crate::sketch_ai::{
+    execute_async_sketch_job, make_immediate_response, prepare_sketch_ask, SketchOutcome,
+};
 
 #[derive(Clone)]
 pub struct Store {
@@ -520,6 +523,118 @@ impl Store {
             bail!("no exported notes yet for document `{id}`");
         }
         Ok(fs::read_to_string(&path)?)
+    }
+
+    /// Lightweight stroke persistence for Unlimited Sketchpad (supports unbounded world coords!).
+    pub fn save_sketch_strokes(&self, id: &str, strokes: Vec<Stroke>) -> Result<()> {
+        let doc_dir = self.doc_dir(id);
+        let mut manifest = self.load_manifest(id)?;
+        let existing_replies = self
+            .load_submission(id)?
+            .map(|s| s.replies)
+            .unwrap_or_default();
+        let sub = ReviewSubmission {
+            doc_id: id.to_string(),
+            strokes: strokes.clone(),
+            stamps: Vec::new(),
+            replies: existing_replies,
+            submitted_at: Utc::now().to_rfc3339(),
+        };
+        fs::write(
+            doc_dir.join("review_submission.json"),
+            serde_json::to_string_pretty(&sub)?,
+        )?;
+        manifest.summary.status = if strokes.is_empty() {
+            DocStatus::Unread
+        } else {
+            DocStatus::Annotated
+        };
+        manifest.summary.annotation_count = strokes.len();
+        manifest.summary.updated_at = Utc::now().to_rfc3339();
+        fs::write(
+            doc_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest)?,
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_doc(&self, id: &str) -> Result<()> {
+        let d = self.doc_dir(id);
+        if d.exists() {
+            fs::remove_dir_all(&d)?;
+        }
+        let r = self.review_dir(id);
+        if r.exists() {
+            let _ = fs::remove_dir_all(&r);
+        }
+        Ok(())
+    }
+
+    pub fn ask_sketchpad(
+        &self,
+        id: &str,
+        cfg: &AppConfig,
+        req: SketchAskRequest,
+    ) -> Result<SketchAskResponse> {
+        self.save_sketch_strokes(id, req.strokes.clone())?;
+        match prepare_sketch_ask(cfg, &self.root, &req)? {
+            SketchOutcome::Immediate(ai_strokes) => {
+                if !ai_strokes.is_empty() {
+                    let mut all = req.strokes.clone();
+                    all.extend(ai_strokes.clone());
+                    let _ = self.save_sketch_strokes(id, all);
+                }
+                Ok(make_immediate_response(ai_strokes))
+            }
+            SketchOutcome::Async {
+                task_id,
+                command,
+                badge,
+                png_path,
+                prompt,
+            } => {
+                let store_bg = self.clone();
+                let doc_id_bg = id.to_string();
+                let tid_bg = task_id.clone();
+                let req_bg = req;
+                std::thread::spawn(move || {
+                    let tasks_dir = store_bg.root().join("sketch_tasks");
+                    let status = execute_async_sketch_job(
+                        &tasks_dir,
+                        &tid_bg,
+                        &command,
+                        &badge,
+                        &png_path,
+                        &prompt,
+                        &req_bg,
+                    );
+                    if !status.ai_strokes.is_empty() {
+                        if let Ok(Some(mut sub)) = store_bg.load_submission(&doc_id_bg) {
+                            for s in &status.ai_strokes {
+                                if !sub.strokes.iter().any(|ex| ex.id == s.id) {
+                                    sub.strokes.push(s.clone());
+                                }
+                            }
+                            let _ = store_bg.save_sketch_strokes(&doc_id_bg, sub.strokes);
+                        }
+                    }
+                });
+                Ok(SketchAskResponse {
+                    ai_strokes: Vec::new(),
+                    task_id: Some(task_id),
+                })
+            }
+        }
+    }
+
+    pub fn load_sketch_task(&self, task_id: &str) -> Result<SketchTaskStatus> {
+        let path = self
+            .root
+            .join("sketch_tasks")
+            .join(format!("{task_id}.json"));
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("sketch task `{task_id}` not found"))?;
+        Ok(serde_json::from_str(&raw)?)
     }
 
     pub fn seed_demo_docs(&self) -> Result<Vec<PushDocResponse>> {

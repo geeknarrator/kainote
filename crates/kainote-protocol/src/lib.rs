@@ -274,9 +274,31 @@ pub struct Stroke {
     pub width: f32,
     pub points: Vec<StrokePoint>,
     pub timestamp_ms: u64,
+    /// True when this stroke was drawn directly onto the Sketchpad canvas by AI!
+    #[serde(default)]
+    pub author_is_ai: bool,
 }
 
 impl Stroke {
+    /// Unclamped `(min_x, min_y, max_x, max_y)` in infinite world coordinates (for Sketchpad).
+    pub fn world_bounds(&self) -> Option<(f32, f32, f32, f32)> {
+        if self.points.is_empty() {
+            return None;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let pad = (self.width * 0.6).max(2.0);
+        for p in &self.points {
+            min_x = min_x.min(p.x - pad);
+            min_y = min_y.min(p.y - pad);
+            max_x = max_x.max(p.x + pad);
+            max_y = max_y.max(p.y + pad);
+        }
+        Some((min_x, min_y, max_x, max_y))
+    }
+
     pub fn bounds(&self) -> Option<Rect> {
         if self.points.is_empty() {
             return None;
@@ -458,6 +480,35 @@ pub struct FeedRefreshResult {
     pub messages: Vec<String>,
 }
 
+/// Request from an unlimited Sketchpad asking AI to respond by drawing strokes directly on the canvas!
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SketchAskRequest {
+    pub doc_id: String,
+    /// Current camera top-left and dimensions in unbounded world coordinates.
+    pub view_x: f32,
+    pub view_y: f32,
+    pub view_w: f32,
+    pub view_h: f32,
+    /// All strokes currently on the Sketchpad (both user strokes and prior AI strokes).
+    pub strokes: Vec<Stroke>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SketchAskResponse {
+    /// Immediately returned AI strokes (when answered synchronously), if any.
+    pub ai_strokes: Vec<Stroke>,
+    /// Background task ID to poll when answered asynchronously via local CLI (`claude`, `gemini`, `codex`).
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SketchTaskStatus {
+    pub task_id: String,
+    pub done: bool,
+    pub ai_strokes: Vec<Stroke>,
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,6 +542,7 @@ mod tests {
                 },
             ],
             timestamp_ms: 1,
+            author_is_ai: false,
         };
         let b = s.bounds().unwrap();
         assert!(b.x <= 98 && b.y <= 198);

@@ -60,6 +60,9 @@ pub enum Icon {
     Feeds,
     ChevronLeft,
     ChevronRight,
+    ChevronUp,
+    ChevronDown,
+    CloseX,
 }
 
 /// Draws a crisp vector icon centered inside `rect` in `fg` grayscale color.
@@ -206,6 +209,18 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, rect: Rect, fg: u8) {
         Icon::ChevronRight => {
             draw_line(canvas, cx - 4, cy - 9, cx + 5, cy, 3.0, fg);
             draw_line(canvas, cx + 5, cy, cx - 4, cy + 9, 3.0, fg);
+        }
+        Icon::ChevronUp => {
+            draw_line(canvas, cx - 9, cy + 4, cx, cy - 5, 3.0, fg);
+            draw_line(canvas, cx, cy - 5, cx + 9, cy + 4, 3.0, fg);
+        }
+        Icon::ChevronDown => {
+            draw_line(canvas, cx - 9, cy - 4, cx, cy + 5, 3.0, fg);
+            draw_line(canvas, cx, cy + 5, cx + 9, cy - 4, 3.0, fg);
+        }
+        Icon::CloseX => {
+            draw_line(canvas, cx - 7, cy - 7, cx + 7, cy + 7, 2.8, fg);
+            draw_line(canvas, cx + 7, cy - 7, cx - 7, cy + 7, 2.8, fg);
         }
     }
 }

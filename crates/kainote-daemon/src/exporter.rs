@@ -579,6 +579,7 @@ mod tests {
                     },
                 ],
                 timestamp_ms: 100,
+                author_is_ai: false,
             }],
             stamps: vec![Stamp {
                 id: "st1".into(),

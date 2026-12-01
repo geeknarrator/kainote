@@ -4,8 +4,10 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use kainote_protocol::{
-    AskInlineRequest, AskInlineResponse, DocManifest, DocSummary, FeedRefreshResult, InlineReply,
-    ReviewExport, ReviewSubmission, DISPLAY_HEIGHT, DISPLAY_WIDTH,
+    AskInlineRequest, AskInlineResponse, DocCategory, DocKind, DocManifest, DocSummary,
+    FeedRefreshResult, InlineReply, PushDocRequest, PushDocResponse, ReviewExport,
+    ReviewSubmission, SketchAskRequest, SketchAskResponse, SketchTaskStatus, Stroke,
+    DISPLAY_HEIGHT, DISPLAY_WIDTH,
 };
 
 /// Zero-dependency pure-Rust HTTP/1.1 client for communicating with `kainote-daemon`.
@@ -203,6 +205,82 @@ impl DaemonClient {
                 "POST /docs/{doc_id}/review returned HTTP {status}: {}",
                 String::from_utf8_lossy(&body)
             );
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    pub fn create_sketchpad(&self, title: &str) -> Result<PushDocResponse> {
+        let req = PushDocRequest {
+            title: title.to_string(),
+            category: DocCategory::Sketch,
+            kind: DocKind::Sketch,
+            content: String::new(),
+            source_path: None,
+            source_url: None,
+            author: None,
+        };
+        let payload = serde_json::to_vec(&req)?;
+        let (status, body) = self.request("POST", "/docs", Some(&payload), 10)?;
+        if status != 201 && status != 200 {
+            bail!(
+                "POST /docs returned HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    pub fn save_sketch_strokes(&self, doc_id: &str, strokes: &[Stroke]) -> Result<()> {
+        let payload = serde_json::to_vec(strokes)?;
+        let (status, body) = self.request(
+            "POST",
+            &format!("/docs/{doc_id}/sketch-strokes"),
+            Some(&payload),
+            12,
+        )?;
+        if status != 200 {
+            bail!(
+                "POST /docs/{doc_id}/sketch-strokes returned HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        Ok(())
+    }
+
+    pub fn delete_doc(&self, doc_id: &str) -> Result<()> {
+        let (status, _) = self.request("DELETE", &format!("/docs/{doc_id}"), None, 8)?;
+        if status != 200 && status != 404 {
+            bail!("DELETE /docs/{doc_id} returned HTTP {status}");
+        }
+        Ok(())
+    }
+
+    pub fn ask_sketchpad(
+        &self,
+        doc_id: &str,
+        req: &SketchAskRequest,
+    ) -> Result<SketchAskResponse> {
+        let payload = serde_json::to_vec(req)?;
+        let (status, body) = self.request(
+            "POST",
+            &format!("/docs/{doc_id}/sketch-ask"),
+            Some(&payload),
+            20,
+        )?;
+        if status != 200 {
+            bail!(
+                "POST /docs/{doc_id}/sketch-ask returned HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    pub fn get_sketch_task(&self, task_id: &str) -> Result<SketchTaskStatus> {
+        let (status, body) =
+            self.request("GET", &format!("/sketch-tasks/{task_id}"), None, 8)?;
+        if status != 200 {
+            bail!("GET /sketch-tasks/{task_id} returned HTTP {status}");
         }
         Ok(serde_json::from_slice(&body)?)
     }

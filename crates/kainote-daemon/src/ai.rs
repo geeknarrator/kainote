@@ -203,7 +203,7 @@ fn build_claude_cli_cmd(bin: &str, model: Option<&str>) -> String {
         .map(|m| format!(" --model {m}"))
         .unwrap_or_default();
     format!(
-        "{bin}{model_flag} -p \"Use the Read tool on $KAINOTE_CROP_PATH to inspect the user's red-ink handwriting and markup. $KAINOTE_PROMPT\" --allowedTools Read --max-turns 3"
+        "{bin}{model_flag} -p \"Use the Read tool on $KAINOTE_CROP_PATH to inspect the user's red-ink handwriting and markup. $KAINOTE_PROMPT\" --allowedTools Read --max-turns 5"
     )
 }
 
@@ -225,7 +225,7 @@ fn build_codex_cli_cmd(bin: &str, model: Option<&str>) -> String {
     format!("{bin} exec{model_flag} -i \"$KAINOTE_CROP_PATH\" \"$KAINOTE_PROMPT\"")
 }
 
-fn resolve_cli_job(
+pub(crate) fn resolve_cli_job(
     cfg: &AppConfig,
     pref: &str,
     crop_path: &Path,
@@ -731,6 +731,7 @@ mod tests {
                 },
             ],
             timestamp_ms: 1000,
+            author_is_ai: false,
         };
 
         // 1. Device sends margin strokes -> daemon queues a PendingQuestion immediately.
@@ -795,6 +796,7 @@ mod tests {
                 },
             ],
             timestamp_ms: 2000,
+            author_is_ai: false,
         };
         let ask2 = store
             .ask_inline(

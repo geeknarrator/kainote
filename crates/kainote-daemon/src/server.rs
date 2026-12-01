@@ -6,7 +6,9 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use kainote_protocol::{AgentReplyRequest, AskInlineRequest, PushDocRequest, ReviewSubmission};
+use kainote_protocol::{
+    AgentReplyRequest, AskInlineRequest, PushDocRequest, ReviewSubmission, SketchAskRequest, Stroke,
+};
 
 use crate::config::AppConfig;
 use crate::feeds::{refresh_all_feeds, spawn_feed_scheduler, spawn_inbox_watcher};
@@ -356,6 +358,47 @@ fn handle_connection(
                 &serde_json::json!({ "error": "no review exported yet" }),
             ),
             Err(e) => write_json(&mut stream, 500, &serde_json::json!({ "error": e.to_string() })),
+        },
+        ("DELETE", ["docs", id]) => match store.delete_doc(id) {
+            Ok(()) => write_json(&mut stream, 200, &serde_json::json!({ "deleted": id })),
+            Err(e) => write_json(&mut stream, 404, &serde_json::json!({ "error": e.to_string() })),
+        },
+        ("POST", ["docs", id, "sketch-strokes"]) => {
+            let strokes: Vec<Stroke> = match serde_json::from_slice(&req.body) {
+                Ok(s) => s,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        &serde_json::json!({ "error": format!("invalid strokes json: {e}") }),
+                    );
+                }
+            };
+            match store.save_sketch_strokes(id, strokes) {
+                Ok(()) => write_json(&mut stream, 200, &serde_json::json!({ "saved": true })),
+                Err(e) => write_json(&mut stream, 404, &serde_json::json!({ "error": e.to_string() })),
+            }
+        }
+        ("POST", ["docs", id, "sketch-ask"]) => {
+            let ask_req: SketchAskRequest = match serde_json::from_slice(&req.body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        &serde_json::json!({ "error": format!("invalid sketch-ask json: {e}") }),
+                    );
+                }
+            };
+            let fresh_cfg = AppConfig::load_or_create(store.root()).unwrap_or_else(|_| cfg.clone());
+            match store.ask_sketchpad(id, &fresh_cfg, ask_req) {
+                Ok(resp) => write_json(&mut stream, 200, &resp),
+                Err(e) => write_json(&mut stream, 400, &serde_json::json!({ "error": e.to_string() })),
+            }
+        }
+        ("GET", ["sketch-tasks", tid]) => match store.load_sketch_task(tid) {
+            Ok(status) => write_json(&mut stream, 200, &status),
+            Err(e) => write_json(&mut stream, 404, &serde_json::json!({ "error": e.to_string() })),
         },
         _ => write_json(
             &mut stream,
