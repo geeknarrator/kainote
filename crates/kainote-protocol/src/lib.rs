@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod rle;
 
 use serde::{Deserialize, Serialize};
@@ -13,10 +14,11 @@ pub const DEFAULT_PORT: u16 = 8787;
 pub const MARGIN_DIVIDER_X: u32 = 956;
 
 /// High-level Inbox tabs for organizing reading & agentic review content.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DocCategory {
     /// Plans, design docs, and notes pushed by coding/research agents.
+    #[default]
     Plan,
     /// Curated X / Twitter briefings fetched via Grok.
     XFeed,
@@ -24,12 +26,6 @@ pub enum DocCategory {
     Article,
     /// Freeform dot-grid sketchpads.
     Sketch,
-}
-
-impl Default for DocCategory {
-    fn default() -> Self {
-        DocCategory::Plan
-    }
 }
 
 impl DocCategory {
@@ -242,6 +238,8 @@ pub struct DocSummary {
     pub annotation_count: usize,
     #[serde(default)]
     pub reply_count: usize,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -522,6 +520,18 @@ pub struct AutosaveRequest {
     #[serde(default)]
     pub stamps: Vec<Stamp>,
     pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveDocRequest {
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    #[serde(default)]
+    pub server_time: i64,
 }
 
 #[cfg(test)]

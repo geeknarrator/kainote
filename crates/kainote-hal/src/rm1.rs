@@ -312,6 +312,8 @@ pub struct Rm1Backend {
     line_length: usize,
     bpp: u32,
     marker: u32,
+    /// Tracks the most recently submitted EPDC marker (any size) so `suspend()` waits for full settle.
+    last_sent_marker: Option<u32>,
     /// Tracks the most recent large-region EPDC marker so we never overwrite `/dev/fb0` mid-DMA!
     last_large_marker: Option<u32>,
     /// True if any pixels were driven with `EPDC_FLAG_FORCE_MONOCHROME` since the last full grayscale pass.
@@ -394,6 +396,7 @@ impl Rm1Backend {
             line_length: fix.line_length as usize,
             bpp: var.bits_per_pixel,
             marker: 1,
+            last_sent_marker: None,
             last_large_marker: None,
             monochrome_tainted: false,
             use_v1_ioctl: false,
@@ -486,6 +489,7 @@ impl Rm1Backend {
             }
         };
         self.marker = self.marker.wrapping_add(1).max(1);
+        self.last_sent_marker = Some(self.marker);
         if is_large {
             self.last_large_marker = Some(self.marker);
         }
@@ -978,6 +982,91 @@ impl PlatformBackend for Rm1Backend {
             }
         }
         None
+    }
+
+    fn suspend(&mut self) -> Result<bool> {
+        // 1. Wait for the last EPDC e-ink display update marker + 50ms settle so the
+        //    sleep screen waveform completes cleanly before the SoC suspends to RAM.
+        if let Some(m) = self.last_large_marker.take() {
+            self.wait_for_marker(m);
+        }
+        if let Some(m) = self.last_sent_marker.take() {
+            self.wait_for_marker(m);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // 2. Drain any pending input events before entering sleep.
+        if let Some(w) = &self.wacom {
+            drain_evdev_fd(w.file.as_raw_fd());
+        }
+        if let Some(t) = &self.touch {
+            drain_evdev_fd(t.file.as_raw_fd());
+        }
+        if let Some(b) = &self.buttons {
+            drain_evdev_fd(b.as_raw_fd());
+        }
+
+        // 3. Flush all filesystem buffers (including /home/root/.kainote_journal) to NAND/eMMC.
+        unsafe {
+            libc::sync();
+        }
+
+        // 4. Enter Linux suspend-to-RAM; blocks in the kernel until Power is pressed to wake.
+        std::fs::write("/sys/power/state", b"mem\n")
+            .context("failed to write mem to /sys/power/state")?;
+
+        // 5. Upon wake: let the Power key-up settle, drain evdev fds, and reset all input state
+        //    so the wake Power press cannot re-trigger sleep and no phantom touch/pen state remains.
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        if let Some(b) = &self.buttons {
+            drain_evdev_fd(b.as_raw_fd());
+        }
+        if let Some(t) = &mut self.touch {
+            drain_evdev_fd(t.file.as_raw_fd());
+            t.cur_slot = 0;
+            t.slot_valid = true;
+            t.slots = [TouchSlot::default(); MAX_MT_SLOTS];
+            t.session_active = false;
+            t.suppressed_by_palm = false;
+            t.pinch_committed = false;
+            t.gesture_moved = false;
+            t.had_multi = false;
+            t.single_start = None;
+            t.single_last = None;
+            t.init_pinch_dist = None;
+            t.prev_pinch_dist = None;
+        }
+        if let Some(w) = &mut self.wacom {
+            drain_evdev_fd(w.file.as_raw_fd());
+            w.raw_x = 0;
+            w.raw_y = 0;
+            w.raw_pressure = 0;
+            w.pen_prox = false;
+            w.touching = false;
+            w.was_touching = false;
+            w.rubber_active = false;
+            w.last_active = None;
+        }
+        self.ev_buf.clear();
+
+        Ok(true)
+    }
+}
+
+fn drain_evdev_fd(fd: libc::c_int) {
+    let mut buf = [0u8; 64 * 24];
+    loop {
+        let rc = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if rc > 0 {
+            continue;
+        }
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+        }
+        break;
     }
 }
 

@@ -78,12 +78,10 @@ mod tests {
     #[test]
     fn rle_roundtrip_exact() {
         let mut page = vec![255u8; 10_000];
-        for i in 100..250 {
-            page[i] = (i % 17) as u8;
+        for (i, px) in page.iter_mut().enumerate().take(250).skip(100) {
+            *px = (i % 17) as u8;
         }
-        for i in 500..900 {
-            page[i] = 240;
-        }
+        page[500..900].fill(240);
         let encoded = encode_rle(&page);
         assert!(encoded.len() < 400);
         let decoded = decode_rle(&encoded, page.len());

@@ -89,6 +89,13 @@ pub trait PlatformBackend {
         None
     }
 
+    /// Suspend hardware to RAM (`mem` -> `/sys/power/state` on rM1).
+    /// Returns `Ok(true)` if the system actually suspended and just resumed,
+    /// or `Ok(false)` on simulated/desktop backends where sleep is simulated in UI.
+    fn suspend(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Whether the backend wants the main loop to sleep briefly when idle.
     fn is_open(&self) -> bool {
         true

@@ -17,3 +17,6 @@ minifb = { version = "0.28", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+
+[lints]
+workspace = true

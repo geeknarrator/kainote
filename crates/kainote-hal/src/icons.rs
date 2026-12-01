@@ -14,7 +14,7 @@ pub fn fill_dither_light(canvas: &mut Canvas, rect: Rect, bg: u8, dot: u8) {
     canvas.fill_rect(r, bg);
     let mut y = r.y;
     while y < r.bottom() {
-        let x_offset = if (y / 4) % 2 == 0 { 0 } else { 2 };
+        let x_offset = if (y / 4).is_multiple_of(2) { 0 } else { 2 };
         let mut x = r.x + x_offset;
         while x < r.right() {
             canvas.set_pixel_raw(x, y, dot);
@@ -63,6 +63,8 @@ pub enum Icon {
     ChevronUp,
     ChevronDown,
     CloseX,
+    Archive,
+    Trash,
 }
 
 /// Draws a crisp vector icon centered inside `rect` in `fg` grayscale color.
@@ -221,6 +223,30 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, rect: Rect, fg: u8) {
         Icon::CloseX => {
             draw_line(canvas, cx - 7, cy - 7, cx + 7, cy + 7, 2.8, fg);
             draw_line(canvas, cx + 7, cy - 7, cx - 7, cy + 7, 2.8, fg);
+        }
+        Icon::Archive => {
+            // Bankers box lid + body + slot
+            let w = (s - 4) as u32 * 2;
+            canvas.stroke_rect(Rect::new((cx - s + 4) as u32, (cy - s + 6) as u32, w, 6), 2, fg);
+            canvas.stroke_rect(
+                Rect::new((cx - s + 6) as u32, (cy - s + 12) as u32, w.saturating_sub(4), (s + 2) as u32),
+                2,
+                fg,
+            );
+            draw_line(canvas, cx - 4, cy + 2, cx + 4, cy + 2, 2.6, fg);
+        }
+        Icon::Trash => {
+            // Crisp minimal trash bin
+            draw_line(canvas, cx - s + 5, cy - s + 8, cx + s - 5, cy - s + 8, 2.6, fg);
+            draw_line(canvas, cx - 4, cy - s + 5, cx + 4, cy - s + 5, 2.6, fg);
+            let bw = (s - 6) as u32 * 2;
+            canvas.stroke_rect(
+                Rect::new((cx - s + 6) as u32, (cy - s + 8) as u32, bw, (s + 5) as u32),
+                2,
+                fg,
+            );
+            draw_line(canvas, cx - 3, cy - 2, cx - 3, cy + 7, 2.2, fg);
+            draw_line(canvas, cx + 3, cy - 2, cx + 3, cy + 7, 2.2, fg);
         }
     }
 }

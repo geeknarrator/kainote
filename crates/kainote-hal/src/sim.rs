@@ -67,8 +67,8 @@ impl SimBackend {
         let s = self.scale_div;
         let x0 = (region.x as usize / s).min(self.win_w);
         let y0 = (region.y as usize / s).min(self.win_h);
-        let x1 = ((region.right() as usize + s - 1) / s).min(self.win_w);
-        let y1 = ((region.bottom() as usize + s - 1) / s).min(self.win_h);
+        let x1 = (region.right() as usize).div_ceil(s).min(self.win_w);
+        let y1 = (region.bottom() as usize).div_ceil(s).min(self.win_h);
         let cw = canvas.width as usize;
 
         for wy in y0..y1 {

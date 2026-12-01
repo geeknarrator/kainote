@@ -729,6 +729,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "ureq",
  "uuid",
 ]
 

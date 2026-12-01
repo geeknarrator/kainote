@@ -5,3 +5,8 @@ rustflags = [
     "-C", "target-cpu=cortex-a9",
     "-C", "target-feature=+crt-static",
 ]
+
+[env]
+CC_armv7_unknown_linux_musleabihf = "clang"
+CFLAGS_armv7_unknown_linux_musleabihf = "-ffreestanding -U__musl__ -Wno-builtin-macro-redefined"
+AR_armv7_unknown_linux_musleabihf = "ar"
