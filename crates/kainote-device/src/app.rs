@@ -150,6 +150,9 @@ struct SketchpadState {
     autosave_rx: Option<Receiver<(u64, u64, Option<String>, Result<()>)>>,
     last_autosave_err: Option<Instant>,
     strokes: Vec<Stroke>,
+    replies: Vec<InlineReply>,
+    comment_view: CommentView,
+    comments_overlay_rect: Option<Rect>,
     active_stroke: Option<Stroke>,
     eraser_active: bool,
     mode: ActiveMode,
@@ -593,8 +596,8 @@ impl App {
             }
         }
 
-        // Sketchpad background zoom settle + non-blocking AI canvas-stroke arrival!
-        let arrived_ai_strokes: Option<(Vec<Stroke>, Option<String>)> =
+        // Sketchpad background zoom settle + non-blocking AI hybrid sketch/overlay-reply arrival!
+        let arrived_ai: Option<(Vec<Stroke>, Option<InlineReply>, Option<String>)> =
             if let Screen::Sketchpad(s) = &mut self.screen {
                 if s.gesture_active
                     && s.zoom_dirty
@@ -604,23 +607,23 @@ impl App {
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Regal));
                 }
 
-                let mut got: Option<(Vec<Stroke>, Option<String>)> = None;
+                let mut got: Option<(Vec<Stroke>, Option<InlineReply>, Option<String>)> = None;
                 if let Some(rx) = &s.pending_ask_rx {
                     if let Ok(res) = rx.try_recv() {
                         s.pending_ask_rx = None;
                         match res {
                             Ok(resp) => {
-                                if !resp.ai_strokes.is_empty() {
-                                    got = Some((resp.ai_strokes, None));
+                                if !resp.ai_strokes.is_empty() || resp.reply.is_some() {
+                                    got = Some((resp.ai_strokes, resp.reply, None));
                                 } else if let Some(tid) = resp.task_id {
                                     s.active_task_id = Some(tid);
                                     s.last_task_poll = Instant::now();
                                 } else {
-                                    got = Some((Vec::new(), None));
+                                    got = Some((Vec::new(), None, None));
                                 }
                             }
                             Err(e) => {
-                                got = Some((Vec::new(), Some(format!("ASK ERR: {e}"))));
+                                got = Some((Vec::new(), None, Some(format!("ASK ERR: {e}"))));
                             }
                         }
                     }
@@ -630,12 +633,12 @@ impl App {
                         match res {
                             Ok(status) if status.done => {
                                 s.active_task_id = None;
-                                got = Some((status.ai_strokes, status.error));
+                                got = Some((status.ai_strokes, status.reply, status.error));
                             }
                             Ok(_) => {}
                             Err(e) => {
                                 s.active_task_id = None;
-                                got = Some((Vec::new(), Some(format!("AI POLL ERR: {e}"))));
+                                got = Some((Vec::new(), None, Some(format!("AI POLL ERR: {e}"))));
                             }
                         }
                     }
@@ -659,54 +662,76 @@ impl App {
                 None
             };
 
-        if let Some((new_ai_strokes, err_opt)) = arrived_ai_strokes {
+        if let Some((new_ai_strokes, new_reply, err_opt)) = arrived_ai {
             if let Some(err) = err_opt {
                 self.status_msg = Some(err);
                 self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
-            } else if !new_ai_strokes.is_empty() {
-                // Draw AI's new strokes DIRECTLY onto the canvas without wiping or flashing your sketch!
-                let mut ai_dirty = Rect::new(0, 0, 0, 0);
-                if let Screen::Sketchpad(s) = &mut self.screen {
-                    let vp = s.viewport();
-                    let cam_x = s.cam_x;
-                    let cam_y = s.cam_y;
-                    let zoom = s.zoom;
-                    for st in &new_ai_strokes {
-                        let d = replay_sketch_stroke(
-                            &mut self.canvas,
-                            st,
-                            cam_x,
-                            cam_y,
-                            zoom,
-                            Some(vp),
-                        );
-                        if !d.is_empty() {
-                            ai_dirty = ai_dirty.union(&d);
-                        }
-                    }
-                    s.strokes.extend(new_ai_strokes);
-                    let ts = now_ms();
-                    s.last_dirty_ms = ts;
-                    let entry = JournalEntry {
-                        doc_id: s.doc_id.clone(),
-                        title: s.title.clone(),
-                        is_sketch: true,
-                        strokes: s.strokes.clone(),
-                        stamps: Vec::new(),
-                        updated_at_ms: ts,
-                        synced: s.dirty_rev == s.synced_rev,
-                    };
-                    self.journal.save(&entry);
-                }
-                self.status_msg = None;
-                self.canvas.take_dirty();
-                if !ai_dirty.is_empty() {
-                    let padded = ai_dirty.expand(8, DISPLAY_WIDTH, DISPLAY_HEIGHT);
-                    backend.present(&self.canvas, padded, RefreshMode::FastUi)?;
-                }
-                self.render_sketch_top_bar_only(backend)?;
             } else {
-                self.pending_refresh = Some(RefreshScope::SketchTopBarOnly);
+                let mut ai_dirty = Rect::new(0, 0, 0, 0);
+                let mut opened_overlay = false;
+
+                if let Screen::Sketchpad(s) = &mut self.screen {
+                    if !new_ai_strokes.is_empty() {
+                        let vp = s.viewport();
+                        let cam_x = s.cam_x;
+                        let cam_y = s.cam_y;
+                        let zoom = s.zoom;
+                        for st in &new_ai_strokes {
+                            let d = replay_sketch_stroke(
+                                &mut self.canvas,
+                                st,
+                                cam_x,
+                                cam_y,
+                                zoom,
+                                Some(vp),
+                            );
+                            if !d.is_empty() {
+                                ai_dirty = ai_dirty.union(&d);
+                            }
+                        }
+                        s.strokes.extend(new_ai_strokes.clone());
+                        let ts = now_ms();
+                        s.last_dirty_ms = ts;
+                        let entry = JournalEntry {
+                            doc_id: s.doc_id.clone(),
+                            title: s.title.clone(),
+                            is_sketch: true,
+                            strokes: s.strokes.clone(),
+                            stamps: Vec::new(),
+                            updated_at_ms: ts,
+                            synced: s.dirty_rev == s.synced_rev,
+                        };
+                        self.journal.save(&entry);
+                    }
+
+                    if let Some(rep) = new_reply {
+                        let rid = rep.id.clone();
+                        if !s.replies.iter().any(|ex| ex.id == rid) {
+                            s.replies.push(rep);
+                        }
+                        let pen_busy = s
+                            .last_pen_activity
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+                        if !pen_busy {
+                            s.comment_view = CommentView::Single(rid);
+                        }
+                        opened_overlay = true;
+                    }
+                }
+
+                self.status_msg = None;
+                if opened_overlay {
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                } else if !new_ai_strokes.is_empty() {
+                    self.canvas.take_dirty();
+                    if !ai_dirty.is_empty() {
+                        let padded = ai_dirty.expand(8, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+                        backend.present(&self.canvas, padded, RefreshMode::FastUi)?;
+                    }
+                    self.render_sketch_top_bar_only(backend)?;
+                } else {
+                    self.pending_refresh = Some(RefreshScope::SketchTopBarOnly);
+                }
             }
         }
 
@@ -1227,6 +1252,9 @@ impl App {
             autosave_rx: None,
             last_autosave_err: None,
             strokes: Vec::new(),
+            replies: Vec::new(),
+            comment_view: CommentView::Closed,
+            comments_overlay_rect: None,
             active_stroke: None,
             eraser_active: false,
             mode: ActiveMode::Tool(ToolKind::Pen),
@@ -1574,6 +1602,11 @@ impl App {
         };
         if summary.category == DocCategory::Sketch {
             let review_res = self.client.get_review(&summary.id);
+            let existing_sub = review_res.as_ref().ok().and_then(|opt| opt.clone());
+            let replies = existing_sub
+                .as_ref()
+                .map(|sub| sub.replies.clone())
+                .unwrap_or_default();
             let local_journal = self.journal.load(&summary.id);
             let (strokes, dirty_rev, synced_rev, last_dirty_ms, last_mutation) = match local_journal {
                 Some(j) if !j.synced => (
@@ -1585,11 +1618,7 @@ impl App {
                 ),
                 Some(j) if review_res.is_err() => (j.strokes, 0, 0, j.updated_at_ms, None),
                 _ => (
-                    review_res
-                        .ok()
-                        .flatten()
-                        .map(|sub| sub.strokes)
-                        .unwrap_or_default(),
+                    existing_sub.map(|sub| sub.strokes).unwrap_or_default(),
                     0,
                     0,
                     0,
@@ -1608,6 +1637,9 @@ impl App {
                 autosave_rx: None,
                 last_autosave_err: None,
                 strokes,
+                replies,
+                comment_view: CommentView::Closed,
+                comments_overlay_rect: None,
                 active_stroke: None,
                 eraser_active: false,
                 mode: ActiveMode::Tool(ToolKind::Pen),
@@ -1848,20 +1880,22 @@ impl App {
                     }
                 }
                 Screen::Sketchpad(s) => {
-                    let (wcx, wcy) = s.screen_to_world(center_x, center_y);
-                    let new_zoom = (s.zoom * scale_ratio).clamp(0.35, 3.2);
-                    if (new_zoom - s.zoom).abs() >= 0.008 {
-                        s.zoom = new_zoom;
-                        s.cam_x = wcx - center_x / s.zoom;
-                        s.cam_y = wcy - center_y / s.zoom;
-                        s.gesture_active = true;
-                        s.zoom_dirty = true;
-                        s.last_gesture_event = Instant::now();
-                        if self.pending_refresh.is_none()
-                            && s.last_hud_flush.elapsed() >= Duration::from_millis(120)
-                        {
-                            s.last_hud_flush = Instant::now();
-                            self.pending_refresh = Some(RefreshScope::SketchTopBarOnly);
+                    if s.comment_view == CommentView::Closed {
+                        let (wcx, wcy) = s.screen_to_world(center_x, center_y);
+                        let new_zoom = (s.zoom * scale_ratio).clamp(0.35, 3.2);
+                        if (new_zoom - s.zoom).abs() >= 0.008 {
+                            s.zoom = new_zoom;
+                            s.cam_x = wcx - center_x / s.zoom;
+                            s.cam_y = wcy - center_y / s.zoom;
+                            s.gesture_active = true;
+                            s.zoom_dirty = true;
+                            s.last_gesture_event = Instant::now();
+                            if self.pending_refresh.is_none()
+                                && s.last_hud_flush.elapsed() >= Duration::from_millis(120)
+                            {
+                                s.last_hud_flush = Instant::now();
+                                self.pending_refresh = Some(RefreshScope::SketchTopBarOnly);
+                            }
                         }
                     }
                 }
@@ -2031,6 +2065,15 @@ impl App {
                         }
                     }
                 } else if let Screen::Sketchpad(s) = &mut self.screen {
+                    if s.comment_view != CommentView::Closed {
+                        let overlay = s.comments_overlay_rect.unwrap_or(COMMENTS_OVERLAY_RECT);
+                        if !overlay.contains(ux, uy) {
+                            s.comment_view = CommentView::Closed;
+                            s.comments_overlay_rect = None;
+                            self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                        }
+                        return Ok(ink_dirty);
+                    }
                     s.last_pen_activity = Some(Instant::now());
                     let vp = s.viewport();
                     if vp.contains(ux, uy) {
@@ -2236,6 +2279,9 @@ impl App {
                         }
                     }
                 } else if let Screen::Sketchpad(s) = &mut self.screen {
+                    if s.comment_view != CommentView::Closed {
+                        return Ok(ink_dirty);
+                    }
                     s.last_pen_activity = Some(Instant::now());
                     let vp = s.viewport();
                     if s.eraser_active {
@@ -2381,6 +2427,9 @@ impl App {
                         }
                     }
                 } else if let Screen::Sketchpad(s) = &mut self.screen {
+                    if s.comment_view != CommentView::Closed {
+                        return Ok(ink_dirty);
+                    }
                     s.last_pen_activity = Some(Instant::now());
                     s.eraser_active = false;
                     if let Some(stroke) = s.active_stroke.take() {
@@ -2570,6 +2619,8 @@ impl App {
                         s.strokes.clear();
                         mark_sketch_dirty(s, &self.journal);
                     }
+                    s.comment_view = CommentView::Closed;
+                    s.comments_overlay_rect = None;
                     self.status_msg = None;
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                 }
@@ -2716,8 +2767,8 @@ impl App {
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Regal));
                 }
             }
-            UiAction::ToggleCommentsAll => {
-                if let Screen::Reader(r) = &mut self.screen {
+            UiAction::ToggleCommentsAll => match &mut self.screen {
+                Screen::Reader(r) => {
                     if r.comment_view == CommentView::All {
                         r.comment_view = CommentView::Closed;
                         r.comments_overlay_rect = None;
@@ -2727,9 +2778,20 @@ impl App {
                     self.status_msg = None;
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                 }
-            }
-            UiAction::OpenComment(idx) => {
-                if let Screen::Reader(r) = &mut self.screen {
+                Screen::Sketchpad(s) => {
+                    if s.comment_view == CommentView::All {
+                        s.comment_view = CommentView::Closed;
+                        s.comments_overlay_rect = None;
+                    } else {
+                        s.comment_view = CommentView::All;
+                    }
+                    self.status_msg = None;
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                }
+                Screen::Inbox => {}
+            },
+            UiAction::OpenComment(idx) => match &mut self.screen {
+                Screen::Reader(r) => {
                     let p = r.page_idx;
                     let target_id = r
                         .replies
@@ -2750,15 +2812,37 @@ impl App {
                     self.status_msg = None;
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                 }
-            }
-            UiAction::CloseComments => {
-                if let Screen::Reader(r) = &mut self.screen {
+                Screen::Sketchpad(s) => {
+                    if let Some(rid) = s.replies.get(idx).map(|rep| rep.id.clone()) {
+                        if s.comment_view == CommentView::Single(rid.clone()) {
+                            s.comment_view = CommentView::Closed;
+                            s.comments_overlay_rect = None;
+                        } else {
+                            s.comment_view = CommentView::Single(rid);
+                        }
+                    } else {
+                        s.comment_view = CommentView::All;
+                    }
+                    self.status_msg = None;
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                }
+                Screen::Inbox => {}
+            },
+            UiAction::CloseComments => match &mut self.screen {
+                Screen::Reader(r) => {
                     r.comment_view = CommentView::Closed;
                     r.comments_overlay_rect = None;
                     self.status_msg = None;
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                 }
-            }
+                Screen::Sketchpad(s) => {
+                    s.comment_view = CommentView::Closed;
+                    s.comments_overlay_rect = None;
+                    self.status_msg = None;
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                }
+                Screen::Inbox => {}
+            },
             UiAction::BackToInbox => {
                 self.flush_active_document_async();
                 self.screen = Screen::Inbox;
@@ -3866,9 +3950,9 @@ impl App {
         }
     }
 
-    /// Unlimited 2D Dot-Grid AI Sketchpad renderer (zero comment cards — AI draws directly onto canvas!).
+    /// Unlimited 2D Dot-Grid AI Sketchpad renderer (supports both direct AI canvas drawing AND collapsible overlay replies!).
     fn render_sketchpad_swiss(&mut self, _battery: Option<u8>) {
-        let (title, mode, rail_open, cam_x, cam_y, zoom, is_loading, strokes, vp) = {
+        let (title, mode, rail_open, cam_x, cam_y, zoom, is_loading, comment_view, strokes, replies, vp) = {
             let Screen::Sketchpad(s) = &self.screen else {
                 return;
             };
@@ -3880,10 +3964,13 @@ impl App {
                 s.cam_y,
                 s.zoom,
                 s.is_ai_working(),
+                s.comment_view.clone(),
                 s.strokes.clone(),
+                s.replies.clone(),
                 s.viewport(),
             )
         };
+        let comments_open = comment_view != CommentView::Closed;
 
         draw_infinite_dot_grid(
             &mut self.canvas,
@@ -3904,7 +3991,16 @@ impl App {
         }
 
         if rail_open {
-            self.draw_sketchpad_top_bar(&title, cam_x, cam_y, zoom, is_loading, true);
+            self.draw_sketchpad_top_bar(
+                &title,
+                cam_x,
+                cam_y,
+                zoom,
+                replies.len(),
+                comments_open,
+                is_loading,
+                true,
+            );
             self.draw_sketchpad_left_rail(mode, true);
 
             if let Some(msg) = &self.status_msg {
@@ -3934,6 +4030,24 @@ impl App {
                 rect: Rect::new(0, 0, 62, 62),
                 action: UiAction::ToggleRail,
             });
+            if !replies.is_empty() || comments_open {
+                let c_lbl = if comments_open {
+                    "C x".to_string()
+                } else {
+                    format!("C {}", replies.len())
+                };
+                self.draw_swiss_pill_opt(
+                    Rect::new(DISPLAY_WIDTH - 430, 10, 96, 42),
+                    &c_lbl,
+                    comments_open,
+                    if comments_open {
+                        UiAction::CloseComments
+                    } else {
+                        UiAction::ToggleCommentsAll
+                    },
+                    true,
+                );
+            }
             self.draw_swiss_icon_label_btn_opt(
                 Rect::new(DISPLAY_WIDTH - 320, 10, 156, 42),
                 Icon::SparkAi,
@@ -3951,10 +4065,57 @@ impl App {
                 true,
             );
         }
+
+        // Render right-gutter `C1`/`C2` pins + collapsible Comments overlay when AI sent an overlay reply!
+        if !replies.is_empty() || comments_open {
+            let pin_buttons = draw_gutter_comment_pins(
+                &mut self.canvas,
+                &self.text,
+                &strokes,
+                &replies,
+                &[],
+                None,
+                zoom,
+                cam_y,
+                if rail_open { READER_TOP_H + 14 } else { 66 },
+            );
+            if !comments_open {
+                for (pin, action) in pin_buttons {
+                    self.buttons.push(UiButton { rect: pin, action });
+                }
+                if let Screen::Sketchpad(s) = &mut self.screen {
+                    s.comments_overlay_rect = None;
+                }
+            } else {
+                let (overlay_rect, close_btn, all_btn) = draw_comments_overlay(
+                    &mut self.canvas,
+                    &self.text,
+                    0,
+                    &comment_view,
+                    &strokes,
+                    &replies,
+                    &[],
+                    is_loading,
+                );
+                if let Screen::Sketchpad(s) = &mut self.screen {
+                    s.comments_overlay_rect = Some(overlay_rect);
+                }
+                self.buttons.push(UiButton {
+                    rect: close_btn,
+                    action: UiAction::CloseComments,
+                });
+                if let Some(ab) = all_btn {
+                    self.buttons.push(UiButton {
+                        rect: ab,
+                        action: UiAction::ToggleCommentsAll,
+                    });
+                }
+            }
+        }
     }
 
     fn render_sketch_top_bar_only(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
-        let (title, rail_open, cam_x, cam_y, zoom, is_loading) = {
+        let (title, rail_open, cam_x, cam_y, zoom, reply_count, comments_open, is_loading) = {
             let Screen::Sketchpad(s) = &self.screen else {
                 return Ok(());
             };
@@ -3964,11 +4125,22 @@ impl App {
                 s.cam_x,
                 s.cam_y,
                 s.zoom,
+                s.replies.len(),
+                s.comment_view != CommentView::Closed,
                 s.is_ai_working(),
             )
         };
         if rail_open {
-            self.draw_sketchpad_top_bar(&title, cam_x, cam_y, zoom, is_loading, false);
+            self.draw_sketchpad_top_bar(
+                &title,
+                cam_x,
+                cam_y,
+                zoom,
+                reply_count,
+                comments_open,
+                is_loading,
+                false,
+            );
             self.canvas.take_dirty();
             backend.present(
                 &self.canvas,
@@ -3985,6 +4157,8 @@ impl App {
         cam_x: f32,
         cam_y: f32,
         zoom: f32,
+        reply_count: usize,
+        comments_open: bool,
         is_loading: bool,
         register: bool,
     ) {
@@ -4059,6 +4233,26 @@ impl App {
             UiAction::SaveSketchpad,
             register,
         );
+
+        // Optional [C N] overlay replies toggle (shown whenever AI sent an overlay reply!)
+        if reply_count > 0 || comments_open {
+            let c_lbl = if comments_open {
+                "C x".to_string()
+            } else {
+                format!("C {reply_count}")
+            };
+            self.draw_swiss_pill_opt(
+                Rect::new(1122, 12, 104, 40),
+                &c_lbl,
+                comments_open,
+                if comments_open {
+                    UiAction::CloseComments
+                } else {
+                    UiAction::ToggleCommentsAll
+                },
+                register,
+            );
+        }
 
         // Closeable [X CLOSE] button
         self.draw_swiss_icon_label_btn_opt(

@@ -819,7 +819,7 @@ impl Store {
                     }
                     let _ = self.save_sketch_strokes_unlocked(id, merged);
                 }
-                Ok(make_immediate_response(ai_strokes))
+                Ok(make_immediate_response(ai_strokes, None))
             }
             SketchOutcome::Async { task_id, job } => {
                 if wait_cli {
@@ -828,23 +828,37 @@ impl Store {
                     if let Some(err) = status.error {
                         bail!("{err}");
                     }
-                    if !status.ai_strokes.is_empty() {
+                    if !status.ai_strokes.is_empty() || status.reply.is_some() {
                         let doc_lock = self.doc_mutex(id);
                         let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut merged = self
-                            .load_submission_unlocked(id)
-                            .ok()
-                            .flatten()
-                            .map(|s| s.strokes)
-                            .unwrap_or_else(|| req.strokes.clone());
+                        let mut manifest = self.load_manifest_unlocked(id)?;
+                        let mut sub = self.load_submission_unlocked(id)?.unwrap_or(ReviewSubmission {
+                            doc_id: id.to_string(),
+                            strokes: req.strokes.clone(),
+                            stamps: Vec::new(),
+                            replies: Vec::new(),
+                            submitted_at: Utc::now().to_rfc3339(),
+                        });
                         for s in &status.ai_strokes {
-                            if !merged.iter().any(|ex| ex.id == s.id) {
-                                merged.push(s.clone());
+                            if !sub.strokes.iter().any(|ex| ex.id == s.id) {
+                                sub.strokes.push(s.clone());
                             }
                         }
-                        let _ = self.save_sketch_strokes_unlocked(id, merged);
+                        if let Some(ref rep) = status.reply {
+                            if !sub.replies.iter().any(|ex| ex.id == rep.id) {
+                                sub.replies.push(rep.clone());
+                            }
+                        }
+                        sub.submitted_at = Utc::now().to_rfc3339();
+                        manifest.summary.annotation_count = sub.strokes.len();
+                        manifest.summary.reply_count = sub.replies.len();
+                        if !sub.strokes.is_empty() || !sub.replies.is_empty() {
+                            manifest.summary.status = DocStatus::Annotated;
+                        }
+                        manifest.summary.updated_at = Utc::now().to_rfc3339();
+                        let _ = self.save_submission_and_manifest_unlocked(id, &sub, &manifest);
                     }
-                    return Ok(make_immediate_response(status.ai_strokes));
+                    return Ok(make_immediate_response(status.ai_strokes, status.reply));
                 }
 
                 let store_bg = self.clone();
@@ -854,25 +868,47 @@ impl Store {
                 std::thread::spawn(move || {
                     let tasks_dir = store_bg.root().join("sketch_tasks");
                     let status = execute_async_sketch_job(&tasks_dir, &tid_bg, &job, &req_bg);
-                    if !status.ai_strokes.is_empty() {
+                    if !status.ai_strokes.is_empty() || status.reply.is_some() {
                         let doc_lock = store_bg.doc_mutex(&doc_id_bg);
                         let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut merged = store_bg
-                            .load_submission_unlocked(&doc_id_bg)
-                            .ok()
-                            .flatten()
-                            .map(|s| s.strokes)
-                            .unwrap_or_else(|| req_bg.strokes.clone());
-                        for s in &status.ai_strokes {
-                            if !merged.iter().any(|ex| ex.id == s.id) {
-                                merged.push(s.clone());
+                        if let Ok(mut manifest) = store_bg.load_manifest_unlocked(&doc_id_bg) {
+                            let mut sub = store_bg
+                                .load_submission_unlocked(&doc_id_bg)
+                                .ok()
+                                .flatten()
+                                .unwrap_or(ReviewSubmission {
+                                    doc_id: doc_id_bg.clone(),
+                                    strokes: req_bg.strokes.clone(),
+                                    stamps: Vec::new(),
+                                    replies: Vec::new(),
+                                    submitted_at: Utc::now().to_rfc3339(),
+                                });
+                            for s in &status.ai_strokes {
+                                if !sub.strokes.iter().any(|ex| ex.id == s.id) {
+                                    sub.strokes.push(s.clone());
+                                }
                             }
+                            if let Some(ref rep) = status.reply {
+                                if !sub.replies.iter().any(|ex| ex.id == rep.id) {
+                                    sub.replies.push(rep.clone());
+                                }
+                            }
+                            sub.submitted_at = Utc::now().to_rfc3339();
+                            manifest.summary.annotation_count = sub.strokes.len();
+                            manifest.summary.reply_count = sub.replies.len();
+                            if !sub.strokes.is_empty() || !sub.replies.is_empty() {
+                                manifest.summary.status = DocStatus::Annotated;
+                            }
+                            manifest.summary.updated_at = Utc::now().to_rfc3339();
+                            let _ = store_bg.save_submission_and_manifest_unlocked(
+                                &doc_id_bg, &sub, &manifest,
+                            );
                         }
-                        let _ = store_bg.save_sketch_strokes_unlocked(&doc_id_bg, merged);
                     }
                 });
                 Ok(SketchAskResponse {
                     ai_strokes: Vec::new(),
+                    reply: None,
                     task_id: Some(task_id),
                 })
             }

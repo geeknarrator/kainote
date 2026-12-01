@@ -495,8 +495,11 @@ pub struct SketchAskRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SketchAskResponse {
-    /// Immediately returned AI strokes (when answered synchronously), if any.
+    /// Immediately returned AI strokes (when AI chose to sketch on canvas), if any.
     pub ai_strokes: Vec<Stroke>,
+    /// Immediately returned AI overlay reply card (when AI judged a text overlay is better than sketching), if any.
+    #[serde(default)]
+    pub reply: Option<InlineReply>,
     /// Background task ID to poll when answered asynchronously via local CLI (`claude`, `gemini`, `codex`).
     pub task_id: Option<String>,
 }
@@ -506,6 +509,8 @@ pub struct SketchTaskStatus {
     pub task_id: String,
     pub done: bool,
     pub ai_strokes: Vec<Stroke>,
+    #[serde(default)]
+    pub reply: Option<InlineReply>,
     pub error: Option<String>,
 }
 

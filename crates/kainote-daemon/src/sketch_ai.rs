@@ -4,13 +4,18 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
+use chrono::Utc;
 use kainote_protocol::{
-    SketchAskRequest, SketchAskResponse, SketchTaskStatus, Stroke, StrokePoint, ToolKind,
+    InlineReply, Rect, SketchAskRequest, SketchAskResponse, SketchTaskStatus, Stroke, StrokePoint,
+    ToolKind, DISPLAY_HEIGHT, DISPLAY_WIDTH,
 };
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::ai::{resolve_cli_job, run_cli_job, AsyncCliJob};
+use crate::ai::{
+    compute_reply_placement, parse_qa_reply, resolve_cli_job, run_cli_job, sanitize_margin_reply,
+    AsyncCliJob,
+};
 use crate::config::AppConfig;
 
 /// Logical coordinate grid exposed to the AI (`0..1000` x `0..1300`).
@@ -700,10 +705,14 @@ pub fn build_sketch_prompt(req: &SketchAskRequest) -> String {
         }
         let ai_op = if board.ai_prefers_circle { "circle" } else { "cross" };
         if board.winner().is_some() || board.has_win_slash || board.empty_cells().is_empty() {
-            let label_y = (board.y3 + 55.0).min(1240.0);
+            let outcome_desc = match board.winner() {
+                Some(CellOwner::User) => "the user won",
+                Some(CellOwner::Ai) => "you (AI) won",
+                _ => "the board is a draw / finished",
+            };
             board_section.push_str(&format!(
-                "  GAME OVER: Do NOT draw inside any board cell! Draw a short text label (e.g. \"GG!\" or \"NICE WIN!\") in open space at x={:.0}, y={label_y:.0}.\n",
-                board.centers[2][0].0
+                "  GAME OVER ({outcome_desc}): Do NOT draw inside any board cell! Prefer returning a meaningful, natural `\"reply\"` overlay card (commenting on the game, key turning point, or offering a rematch), OR a thoughtful short message in open canvas space below y={:.0}.\n",
+                (board.y3 + 52.0).min(1220.0)
             ));
         } else if let Some((br, bc)) = board.best_ai_move() {
             let (bx, by) = board.centers[br][bc];
@@ -715,29 +724,35 @@ pub fn build_sketch_prompt(req: &SketchAskRequest) -> String {
     }
 
     format!(
-        "You are collaborating directly on an e-ink Sketchpad (`1000` wide x `1300` tall coordinate grid shown in the image).\n\
+        "You are collaborating on an unlimited e-ink Sketchpad (`1000` wide x `1300` tall coordinate grid shown in the image).\n\
          - RED ink = the user's strokes.\n\
          - BLUE ink = your own previous AI strokes.\n\
          - Light blue lines mark every 100 units (`x` in `0..1000` left-to-right, `y` in `0..1300` top-to-bottom).\n\
          \n\
          Recent strokes in `0..1000 x 0..1300` grid coordinates:\n\
          {stroke_summary}{board_section}\n\
-         INSTRUCTIONS:\n\
-         1. Understand what the user is doing on the canvas:\n\
-            - If playing a game (like Tic-Tac-Toe, Hangman, Dots & Boxes, Pictionary, Connect-4): make ONLY your single next legal/smart move inside an EMPTY cell/spot using the grid coordinates! Play whichever symbol (`O` via `circle` or `X` via `cross`) opposes the user's symbol (and if the user just drew an empty board/grid with no moves yet, make the opening move inside a cell!). If your move completes 3-in-a-row, you may also draw the winning strike-through line!\n\
-            - If the user wrote a math expression (e.g. `3x + 5 = 20` or `2 + 2 =`), question, diagram, or incomplete sketch: draw the solution, missing architecture boxes/arrows, or requested drawing directly in clean open canvas space next to or below their ink!\n\
-         2. NEVER override or draw symbols (`circle`, `cross`, `text`, `rect`) on top of existing RED user strokes or occupied cells!\n\
-         3. NEVER return an empty `\"draw\": []` array—always draw at least one clear, visible response on the canvas.\n\
-         4. DO NOT output prose explanations or markdown commentary—respond ONLY with a single JSON object containing `\"draw\"` commands that draw directly onto the canvas:\n\
-         {{\"draw\": [\n\
-           {{\"op\": \"circle\", \"cx\": 500, \"cy\": 450, \"r\": 42, \"width\": 4.2}},\n\
-           {{\"op\": \"cross\", \"cx\": 320, \"cy\": 450, \"r\": 38, \"width\": 4.2}},\n\
-           {{\"op\": \"line\", \"x1\": 100, \"y1\": 200, \"x2\": 300, \"y2\": 200, \"width\": 4.0}},\n\
-           {{\"op\": \"arrow\", \"x1\": 300, \"y1\": 500, \"x2\": 460, \"y2\": 500, \"width\": 3.8}},\n\
-           {{\"op\": \"rect\", \"x\": 470, \"y\": 460, \"w\": 180, \"h\": 80, \"width\": 3.8}},\n\
-           {{\"op\": \"polyline\", \"points\": [[200,300],[240,260],[280,300]], \"smooth\": true, \"closed\": false, \"width\": 3.8}},\n\
-           {{\"op\": \"text\", \"x\": 480, \"y\": 488, \"text\": \"CACHE\", \"size\": 26}}\n\
-         ]}}\n\
+         INSTRUCTIONS — JUDGE WHETHER TO SKETCH ON THE CANVAS OR SEND AN OVERLAY REPLY:\n\
+         1. Inspect what the user drew or wrote, and choose the single best response mode:\n\
+            - **SKETCH ON CANVAS (`\"mode\": \"sketch\"`, with `\"draw\": [...]`)** when:\n\
+              * Playing an active visual/board game (Tic-Tac-Toe move, Hangman, Dots & Boxes, Pictionary, Connect-4): make ONLY your single next legal/smart move inside an EMPTY cell/spot! Play whichever symbol (`O` via `circle` or `X` via `cross`) opposes the user's symbol (or make the opening move if the board is blank). If your move completes 3-in-a-row, also draw the winning strike-through `line`.\n\
+              * The user explicitly asked you to draw/sketch something, drew an incomplete diagram/flowchart/shape to complete, or wrote a short equation (`3x + 5 = 20`, `2 + 2 =`) expecting an inline drawn solution.\n\
+            - **OVERLAY REPLY CARD (`\"mode\": \"reply\"`, with `\"question\"` + `\"reply\"`)** when:\n\
+              * The user wrote a handwritten question, brainstorm note, or asked for an explanation, design critique, architecture review, debugging advice, or multi-sentence answer where clean typeset text in a collapsible overlay card is much clearer than scribbling blocky letters on the canvas.\n\
+              * A board game is already finished (`GAME OVER`) and a meaningful, conversational comment (max 50 words) is better than generic canvas text.\n\
+         2. NEVER override or draw symbols (`circle`, `cross`, `text`, `rect`) on top of existing RED user strokes or occupied game cells!\n\
+         3. Respond ONLY with a single valid JSON object in ONE of these two schemas (no markdown prose outside JSON):\n\
+            Schema A (Sketch directly onto canvas):\n\
+            {{\"mode\": \"sketch\", \"draw\": [\n\
+              {{\"op\": \"circle\", \"cx\": 500, \"cy\": 450, \"r\": 42, \"width\": 4.2}},\n\
+              {{\"op\": \"cross\", \"cx\": 320, \"cy\": 450, \"r\": 38, \"width\": 4.2}},\n\
+              {{\"op\": \"line\", \"x1\": 100, \"y1\": 200, \"x2\": 300, \"y2\": 200, \"width\": 4.0}},\n\
+              {{\"op\": \"arrow\", \"x1\": 300, \"y1\": 500, \"x2\": 460, \"y2\": 500, \"width\": 3.8}},\n\
+              {{\"op\": \"rect\", \"x\": 470, \"y\": 460, \"w\": 180, \"h\": 80, \"width\": 3.8}},\n\
+              {{\"op\": \"polyline\", \"points\": [[200,300],[240,260],[280,300]], \"smooth\": true, \"closed\": false, \"width\": 3.8}},\n\
+              {{\"op\": \"text\", \"x\": 480, \"y\": 488, \"text\": \"CACHE\", \"size\": 26}}\n\
+            ]}}\n\
+            Schema B (Collapsible typeset overlay reply card):\n\
+            {{\"mode\": \"reply\", \"question\": \"<concise 3-12 word summary of user's handwritten prompt/board>\", \"reply\": \"<direct, insightful, meaningful plain-text response, max 60 words>\"}}\n\
          Output ONLY valid JSON."
     )
 }
@@ -1010,24 +1025,152 @@ pub fn parse_sketch_ai_strokes(raw: &str, req: &SketchAskRequest) -> Result<Vec<
         }
     }
 
-    // If the game was already over and all in-board ops were filtered out, place a clean label below the board!
-    if out.is_empty() {
-        if let Some(board) = &ttt_board {
-            if board_game_over {
-                let msg = match board.winner() {
-                    Some(CellOwner::User) => "NICE WIN!",
-                    Some(CellOwner::Ai) => "GG!",
-                    _ => "DRAW!",
-                };
-                let lx = board.centers[2][0].0.clamp(60.0, 720.0);
-                let ly = (board.y3 + 52.0).clamp(60.0, 1220.0);
-                let text_w = (28.0 * 0.11 * scale_w).clamp(2.2, 6.5);
-                out.extend(text_to_strokes(lx, ly, msg, 28.0, text_w, req));
+    Ok(out)
+}
+
+pub struct ParsedSketchOutput {
+    pub strokes: Vec<Stroke>,
+    pub reply: Option<InlineReply>,
+}
+
+fn build_sketch_inline_reply(
+    question: Option<String>,
+    reply_raw: &str,
+    req: &SketchAskRequest,
+    badge: &str,
+) -> Option<InlineReply> {
+    let clean = sanitize_margin_reply(reply_raw);
+    if clean.is_empty() {
+        return None;
+    }
+    let user_strokes: Vec<&Stroke> = req
+        .strokes
+        .iter()
+        .filter(|s| !s.author_is_ai && s.tool != ToolKind::Eraser && !s.points.is_empty())
+        .collect();
+    let tail_start = user_strokes.len().saturating_sub(6);
+    let anchor_strokes = &user_strokes[tail_start..];
+    let stroke_ids: Vec<String> = anchor_strokes.iter().map(|s| s.id.clone()).collect();
+
+    let mut min_wy = f32::INFINITY;
+    let mut max_wy = f32::NEG_INFINITY;
+    for s in anchor_strokes {
+        if let Some((_, y0, _, y1)) = s.world_bounds() {
+            min_wy = min_wy.min(y0);
+            max_wy = max_wy.max(y1);
+        }
+    }
+    let anchor_y = if min_wy.is_finite() {
+        min_wy.max(96.0) as u32
+    } else {
+        (req.view_y.max(0.0) + 180.0) as u32
+    };
+    let anchor_h = if max_wy.is_finite() && min_wy.is_finite() {
+        (max_wy - min_wy).clamp(24.0, 400.0) as u32
+    } else {
+        48
+    };
+    let anchor_rect = Rect::new(
+        DISPLAY_WIDTH.saturating_sub(420),
+        anchor_y.min(DISPLAY_HEIGHT.saturating_sub(140)),
+        320,
+        anchor_h,
+    );
+    let placement = compute_reply_placement(anchor_rect, &clean, &[]);
+    let q_clean = question
+        .map(|q| sanitize_margin_reply(&q))
+        .filter(|q| !q.is_empty());
+
+    Some(InlineReply {
+        id: Uuid::new_v4().to_string()[..8].to_string(),
+        page: 0,
+        anchor_id: None,
+        stroke_ids,
+        placement,
+        handwriting_summary: q_clean,
+        reply_text: clean,
+        provider: badge.to_string(),
+        created_at: Utc::now().to_rfc3339(),
+    })
+}
+
+/// Parses hybrid Sketchpad AI output: either `"draw"` canvas strokes, a `"reply"` overlay card, or both.
+pub fn parse_sketch_ai_output(
+    raw: &str,
+    req: &SketchAskRequest,
+    badge: &str,
+) -> Result<ParsedSketchOutput> {
+    let trimmed = raw.trim();
+    if let Some(start) = trimmed.find('{').or_else(|| trimmed.find('[')) {
+        let end_opt = if trimmed.as_bytes()[start] == b'{' {
+            trimmed.rfind('}')
+        } else {
+            trimmed.rfind(']')
+        };
+        if let Some(end) = end_opt {
+            if end > start {
+                if let Ok(val) = serde_json::from_str::<Value>(&trimmed[start..=end]) {
+                    let mut reply: Option<InlineReply> = None;
+                    let q_field = val
+                        .get("question")
+                        .or_else(|| val.get("summary"))
+                        .or_else(|| val.get("title"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+
+                    if let Some(rep_val) = val
+                        .get("reply")
+                        .or_else(|| val.get("answer"))
+                        .or_else(|| val.get("comment"))
+                        .or_else(|| val.get("message"))
+                    {
+                        if let Some(rep_str) = rep_val.as_str() {
+                            reply = build_sketch_inline_reply(q_field, rep_str, req, badge);
+                        } else if let Some(rep_obj) = rep_val.as_object() {
+                            let nested_q = rep_obj
+                                .get("question")
+                                .or_else(|| rep_obj.get("summary"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                                .or(q_field);
+                            if let Some(txt) = rep_obj
+                                .get("text")
+                                .or_else(|| rep_obj.get("answer"))
+                                .or_else(|| rep_obj.get("reply"))
+                                .and_then(|v| v.as_str())
+                            {
+                                reply = build_sketch_inline_reply(nested_q, txt, req, badge);
+                            }
+                        }
+                    }
+
+                    let has_draw = val.get("draw").is_some()
+                        || val.get("strokes").is_some()
+                        || val.is_array();
+                    let strokes = if has_draw {
+                        parse_sketch_ai_strokes(trimmed, req).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+
+                    if !strokes.is_empty() || reply.is_some() {
+                        return Ok(ParsedSketchOutput { strokes, reply });
+                    }
+                }
             }
         }
     }
 
-    Ok(out)
+    // Graceful fallback if the model answered in plain prose / `Q: ... A: ...` instead of JSON:
+    let (q_opt, ans) = parse_qa_reply(trimmed, None);
+    if let Some(rep) = build_sketch_inline_reply(q_opt, &ans, req, badge) {
+        return Ok(ParsedSketchOutput {
+            strokes: Vec::new(),
+            reply: Some(rep),
+        });
+    }
+
+    bail!("AI output contained neither valid drawing ops nor a reply message")
 }
 
 /// Nudges a symbol (`circle` / `cross`) away from existing compact user marks so AI never
@@ -1382,6 +1525,7 @@ pub fn prepare_sketch_ask(
             task_id: tid.clone(),
             done: false,
             ai_strokes: Vec::new(),
+            reply: None,
             error: None,
         };
         crate::store::atomic_write(
@@ -1401,34 +1545,38 @@ pub fn execute_async_sketch_job(
     req: &SketchAskRequest,
 ) -> SketchTaskStatus {
     let badge = &job.badge;
-    println!("[sketch-ai] drawing task={task_id} via {badge}...");
+    println!("[sketch-ai] evaluating task={task_id} via {badge}...");
     let status = match run_cli_job(job) {
-        Ok(raw) => match parse_sketch_ai_strokes(&raw, req) {
-            Ok(strokes) => {
-                if strokes.is_empty() {
+        Ok(raw) => match parse_sketch_ai_output(&raw, req, badge) {
+            Ok(parsed) => {
+                if let Some(ref rep) = parsed.reply {
                     println!(
-                        "[sketch-ai] task={task_id} [{badge}] generated 0 canvas strokes (raw={raw})"
+                        "[sketch-ai] task={task_id} [{badge}] chose OVERLAY REPLY -> {} (+{} strokes)",
+                        rep.reply_text,
+                        parsed.strokes.len()
                     );
                 } else {
                     println!(
-                        "[sketch-ai] task={task_id} [{badge}] generated {} canvas strokes",
-                        strokes.len()
+                        "[sketch-ai] task={task_id} [{badge}] chose SKETCH -> {} canvas strokes",
+                        parsed.strokes.len()
                     );
                 }
                 SketchTaskStatus {
                     task_id: task_id.to_string(),
                     done: true,
-                    ai_strokes: strokes,
+                    ai_strokes: parsed.strokes,
+                    reply: parsed.reply,
                     error: None,
                 }
             }
             Err(e) => {
-                eprintln!("[sketch-ai] JSON parse error task={task_id}: {e:#} (raw={raw})");
+                eprintln!("[sketch-ai] parse error task={task_id}: {e:#} (raw={raw})");
                 SketchTaskStatus {
                     task_id: task_id.to_string(),
                     done: true,
                     ai_strokes: Vec::new(),
-                    error: Some(format!("AI draw parse error: {e}")),
+                    reply: None,
+                    error: Some(format!("AI parse error: {e}")),
                 }
             }
         },
@@ -1438,6 +1586,7 @@ pub fn execute_async_sketch_job(
                 task_id: task_id.to_string(),
                 done: true,
                 ai_strokes: Vec::new(),
+                reply: None,
                 error: Some(format!("AI CLI error: {e}")),
             }
         }
@@ -1449,9 +1598,10 @@ pub fn execute_async_sketch_job(
     status
 }
 
-pub fn make_immediate_response(strokes: Vec<Stroke>) -> SketchAskResponse {
+pub fn make_immediate_response(strokes: Vec<Stroke>, reply: Option<InlineReply>) -> SketchAskResponse {
     SketchAskResponse {
         ai_strokes: strokes,
+        reply,
         task_id: None,
     }
 }
@@ -1618,5 +1768,50 @@ mod tests {
         let in_12 = mean_x > 460.0 && (405.0..505.0).contains(&mean_y);
         let in_20 = mean_x < 258.0 && mean_y > 505.0;
         assert!(in_12 || in_20, "expected empty threat-blocking cell (1,2) or (2,0), got ({mean_x}, {mean_y})");
+    }
+
+    #[test]
+    fn parses_hybrid_sketch_vs_overlay_reply_modes() {
+        let req = SketchAskRequest {
+            doc_id: "sk2".into(),
+            view_x: 0.0,
+            view_y: 0.0,
+            view_w: 1404.0,
+            view_h: 1872.0,
+            strokes: vec![Stroke {
+                id: "q1".into(),
+                page: 0,
+                tool: ToolKind::Pen,
+                width: 3.8,
+                points: vec![
+                    StrokePoint {
+                        x: 220.0,
+                        y: 420.0,
+                        pressure: 0.8,
+                    },
+                    StrokePoint {
+                        x: 680.0,
+                        y: 460.0,
+                        pressure: 0.8,
+                    },
+                ],
+                timestamp_ms: 10,
+                author_is_ai: false,
+            }],
+        };
+
+        let reply_json = r#"{"mode":"reply","question":"Why use Raft quorum?","reply":"Majority quorums guarantee any two leader-election or commit quorums intersect in at least one up-to-date node."}"#;
+        let out_reply = parse_sketch_ai_output(reply_json, &req, "CLAUDE").unwrap();
+        assert!(out_reply.strokes.is_empty());
+        let rep = out_reply.reply.expect("expected InlineReply");
+        assert_eq!(rep.provider, "CLAUDE");
+        assert_eq!(rep.handwriting_summary.as_deref(), Some("Why use Raft quorum?"));
+        assert!(rep.reply_text.contains("Majority quorums"));
+        assert_eq!(rep.stroke_ids, vec!["q1".to_string()]);
+
+        let sketch_json = r#"{"mode":"sketch","draw":[{"op":"circle","cx":500,"cy":600,"r":40}]}"#;
+        let out_sketch = parse_sketch_ai_output(sketch_json, &req, "CLAUDE").unwrap();
+        assert_eq!(out_sketch.strokes.len(), 1);
+        assert!(out_sketch.reply.is_none());
     }
 }
