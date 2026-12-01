@@ -518,8 +518,12 @@ fn load_seen_urls(data_dir: &Path) -> HashSet<String> {
 
 fn save_seen_urls(data_dir: &Path, seen: &HashSet<String>) {
     let path = data_dir.join("seen_urls.json");
+    let tmp_path = data_dir.join(format!(".seen_urls.json.tmp.{}", uuid::Uuid::new_v4()));
     if let Ok(json) = serde_json::to_string_pretty(seen) {
-        let _ = fs::write(path, json);
+        let _ = fs::create_dir_all(data_dir);
+        if fs::write(&tmp_path, json).is_ok() && fs::rename(&tmp_path, &path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
     }
 }
 
@@ -539,6 +543,39 @@ fn extract_html_title(html: &str) -> Option<String> {
     } else {
         Some(clean)
     }
+}
+
+fn parse_html_tag(s: &str) -> Option<(usize, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'<' {
+        return None;
+    }
+    if s.starts_with("<!--") {
+        let close_off = s[4..].find("-->")?;
+        let rel_end = 4 + close_off + 2;
+        return Some((rel_end, &s[1..rel_end]));
+    }
+    let b1 = bytes[1];
+    let valid_start = if b1.is_ascii_alphabetic() {
+        true
+    } else if b1 == b'/' {
+        bytes.get(2).is_some_and(|b2| b2.is_ascii_alphabetic())
+    } else if b1 == b'!' || b1 == b'?' {
+        bytes
+            .get(2)
+            .is_some_and(|b2| b2.is_ascii_alphabetic() || *b2 == b'[')
+    } else {
+        false
+    };
+    if !valid_start {
+        return None;
+    }
+    let rel_end = s[1..].find('>')? + 1;
+    let inner = &s[1..rel_end];
+    if inner.contains('<') {
+        return None;
+    }
+    Some((rel_end, inner))
 }
 
 /// Clean pure-Rust HTML-to-Markdown converter tailored for technical blogs & articles.
@@ -586,8 +623,7 @@ pub fn html_to_markdown(html: &str) -> String {
 
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            if let Some(rel_end) = scope[i..].find('>') {
-                let raw_tag = &scope[i + 1..i + rel_end];
+            if let Some((rel_end, raw_tag)) = parse_html_tag(&scope[i..]) {
                 let tag_trim = raw_tag.trim();
                 let is_close = tag_trim.starts_with('/');
                 let name = tag_trim
@@ -648,8 +684,13 @@ pub fn html_to_markdown(html: &str) -> String {
             }
         }
 
+        let search_from = if bytes[i] == b'<' { i + 1 } else { i };
+        let next_lt = scope[search_from..]
+            .find('<')
+            .map(|p| search_from + p)
+            .unwrap_or(bytes.len());
+
         if skip_depth == 0 {
-            let next_lt = scope[i..].find('<').map(|p| i + p).unwrap_or(bytes.len());
             let chunk = &scope[i..next_lt];
             let decoded = decode_entities(chunk);
             if in_pre {
@@ -667,10 +708,8 @@ pub fn html_to_markdown(html: &str) -> String {
                     out.push_str(&collapsed);
                 }
             }
-            i = next_lt;
-        } else {
-            i += 1;
         }
+        i = next_lt;
     }
 
     // Collapse excessive blank lines.
@@ -735,5 +774,64 @@ mod tests {
         assert!(md.contains("trades & balances"));
         assert!(!md.contains("Home | About"));
         assert!(md.contains("let x = 1;"));
+    }
+
+    #[test]
+    fn handles_bare_less_than_and_malformed_tags_without_hanging() {
+        // 1. Unmatched `<` inside HTML
+        assert_eq!(
+            html_to_markdown("<p>Latency p99 < 5ms</p>"),
+            "Latency p99 < 5ms"
+        );
+
+        // 2. Plain text summary with bare `<` and zero `>`
+        assert_eq!(html_to_markdown("p99 < 5ms"), "p99 < 5ms");
+
+        // 3. `<` followed by space/number and a later `>` (must not swallow intermediate words)
+        assert_eq!(
+            html_to_markdown("<p>p99 < 5ms and qps > 10000</p>"),
+            "p99 < 5ms and qps > 10000"
+        );
+        assert_eq!(
+            html_to_markdown("<p>p99 <5ms and qps >10000</p>"),
+            "p99 <5ms and qps >10000"
+        );
+
+        // 4. Truncated/unclosed tag at EOF
+        assert_eq!(
+            html_to_markdown("<div>Unclosed <span attr=1"),
+            "Unclosed <span attr=1"
+        );
+
+        // 5. HTML comment containing `<` and `>`
+        assert_eq!(
+            html_to_markdown("<p>Hello <!-- secret < > comment --> world</p>"),
+            "Hello world"
+        );
+
+        // 6. Unclosed comment or bare `<` at EOF
+        assert_eq!(html_to_markdown("before <!-- unclosed"), "before <!-- unclosed");
+        assert_eq!(html_to_markdown("<"), "<");
+    }
+
+    #[test]
+    fn save_seen_urls_writes_atomically_via_rename() {
+        let dir = std::env::temp_dir().join(format!("kainote_seen_test_{}", uuid::Uuid::new_v4()));
+        let mut set = HashSet::new();
+        set.insert("https://arxiv.org/abs/2501.00001".to_string());
+        set.insert("https://example.com/post".to_string());
+
+        save_seen_urls(&dir, &set);
+        let loaded = load_seen_urls(&dir);
+        assert_eq!(loaded, set);
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["seen_urls.json".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
