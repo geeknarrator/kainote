@@ -185,8 +185,12 @@ impl DaemonClient {
 
     pub fn ask_inline(&self, doc_id: &str, req: &AskInlineRequest) -> Result<AskInlineResponse> {
         let payload = serde_json::to_vec(req)?;
-        let (status, body) =
-            self.request("POST", &format!("/docs/{doc_id}/ask"), Some(&payload), 55)?;
+        let (status, body) = self.request(
+            "POST",
+            &format!("/docs/{doc_id}/ask?wait=1"),
+            Some(&payload),
+            55,
+        )?;
         if status != 200 {
             bail!(
                 "POST /docs/{doc_id}/ask returned HTTP {status}: {}",
@@ -263,9 +267,9 @@ impl DaemonClient {
         let payload = serde_json::to_vec(req)?;
         let (status, body) = self.request(
             "POST",
-            &format!("/docs/{doc_id}/sketch-ask"),
+            &format!("/docs/{doc_id}/sketch-ask?wait=1"),
             Some(&payload),
-            20,
+            45,
         )?;
         if status != 200 {
             bail!(

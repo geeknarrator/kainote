@@ -11,7 +11,7 @@ use kainote_protocol::{
 use uuid::Uuid;
 
 use crate::ai::{
-    compute_reply_placement, handle_inline_ask, parse_qa_reply, run_cli_reply_command,
+    compute_reply_placement, handle_inline_ask, parse_qa_reply, run_cli_job,
     sanitize_margin_reply, InlineOutcome,
 };
 use crate::config::AppConfig;
@@ -257,11 +257,22 @@ impl Store {
     /// - Persists strokes immediately
     /// - Either queues a `PendingQuestion` for independent agents (default, zero API keys!)
     ///   or answers synchronously if a local CLI command / API key / mock mode is configured.
+    #[cfg(test)]
     pub fn ask_inline(
         &self,
         id: &str,
         cfg: &AppConfig,
         req: AskInlineRequest,
+    ) -> Result<AskInlineResponse> {
+        self.ask_inline_opt(id, cfg, req, false)
+    }
+
+    pub fn ask_inline_opt(
+        &self,
+        id: &str,
+        cfg: &AppConfig,
+        req: AskInlineRequest,
+        wait_cli: bool,
     ) -> Result<AskInlineResponse> {
         let mut manifest = self.load_manifest(id)?;
         let doc_dir = self.doc_dir(id);
@@ -317,19 +328,56 @@ impl Store {
                     .join(format!("{}.json", question.id));
                 fs::write(&q_path, serde_json::to_string_pretty(&question)?)?;
 
-                // If a local CLI agent (`claude`, etc.) is active, answer asynchronously in the background
-                // so the device gets an immediate non-blocking response and receives the reply via polling!
+                // If a local CLI agent (`claude`, etc.) is active:
+                // - When `wait_cli` (`?wait=1`) is set by `kainote-device`'s background socket thread,
+                //   run immediately and return the finished reply in this single HTTP response (0ms polling lag!).
+                // - Otherwise spawn in background and return `pending_question_id`.
                 if let Some(job) = async_cli {
+                    if wait_cli {
+                        let qid = question.id.clone();
+                        println!("[cli-agent] answering qid={qid} via {} (direct)...", job.badge);
+                        match run_cli_job(&job) {
+                            Ok(raw_reply) => {
+                                let (q_summary, answer) =
+                                    parse_qa_reply(&raw_reply, Some(&job.context));
+                                let rep = self.answer_question(
+                                    &qid,
+                                    AgentReplyRequest {
+                                        reply_text: answer,
+                                        agent: Some(job.badge.clone()),
+                                        handwriting_summary: q_summary,
+                                    },
+                                )?;
+                                return Ok(AskInlineResponse {
+                                    reply: Some(rep),
+                                    pending_question_id: None,
+                                    pending_rect: None,
+                                });
+                            }
+                            Err(e) => {
+                                eprintln!("[cli-agent] command failed qid={qid}: {e:#}");
+                                let rep = self.answer_question(
+                                    &qid,
+                                    AgentReplyRequest {
+                                        reply_text: format!("Agent CLI error: {e}"),
+                                        agent: Some("ERR".into()),
+                                        handwriting_summary: None,
+                                    },
+                                )?;
+                                return Ok(AskInlineResponse {
+                                    reply: Some(rep),
+                                    pending_question_id: None,
+                                    pending_rect: None,
+                                });
+                            }
+                        }
+                    }
+
                     let store_bg = self.clone();
                     let qid_bg = question.id.clone();
                     std::thread::spawn(move || {
                         println!("[cli-agent] answering qid={qid_bg} via {}...", job.badge);
-                        match run_cli_reply_command(
-                            &job.command,
-                            &job.crop_path,
-                            &job.prompt,
-                            &job.context,
-                        ) {
+                        match run_cli_job(&job) {
                             Ok(raw_reply) => {
                                 let (q_summary, answer) =
                                     parse_qa_reply(&raw_reply, Some(&job.context));
@@ -575,6 +623,7 @@ impl Store {
         id: &str,
         cfg: &AppConfig,
         req: SketchAskRequest,
+        wait_cli: bool,
     ) -> Result<SketchAskResponse> {
         self.save_sketch_strokes(id, req.strokes.clone())?;
         match prepare_sketch_ask(cfg, &self.root, &req)? {
@@ -586,28 +635,37 @@ impl Store {
                 }
                 Ok(make_immediate_response(ai_strokes))
             }
-            SketchOutcome::Async {
-                task_id,
-                command,
-                badge,
-                png_path,
-                prompt,
-            } => {
+            SketchOutcome::Async { task_id, job } => {
+                if wait_cli {
+                    let tasks_dir = self.root.join("sketch_tasks");
+                    let status = execute_async_sketch_job(&tasks_dir, &task_id, &job, &req);
+                    if let Some(err) = status.error {
+                        bail!("{err}");
+                    }
+                    if !status.ai_strokes.is_empty() {
+                        let mut merged = self
+                            .load_submission(id)
+                            .ok()
+                            .flatten()
+                            .map(|s| s.strokes)
+                            .unwrap_or_else(|| req.strokes.clone());
+                        for s in &status.ai_strokes {
+                            if !merged.iter().any(|ex| ex.id == s.id) {
+                                merged.push(s.clone());
+                            }
+                        }
+                        let _ = self.save_sketch_strokes(id, merged);
+                    }
+                    return Ok(make_immediate_response(status.ai_strokes));
+                }
+
                 let store_bg = self.clone();
                 let doc_id_bg = id.to_string();
                 let tid_bg = task_id.clone();
                 let req_bg = req;
                 std::thread::spawn(move || {
                     let tasks_dir = store_bg.root().join("sketch_tasks");
-                    let status = execute_async_sketch_job(
-                        &tasks_dir,
-                        &tid_bg,
-                        &command,
-                        &badge,
-                        &png_path,
-                        &prompt,
-                        &req_bg,
-                    );
+                    let status = execute_async_sketch_job(&tasks_dir, &tid_bg, &job, &req_bg);
                     if !status.ai_strokes.is_empty() {
                         if let Ok(Some(mut sub)) = store_bg.load_submission(&doc_id_bg) {
                             for s in &status.ai_strokes {

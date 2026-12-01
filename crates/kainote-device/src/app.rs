@@ -36,12 +36,12 @@ const COMMENTS_OVERLAY_RECT: Rect = Rect::new(
     DISPLAY_HEIGHT - READER_TOP_H - 28,
 );
 
-const REPLY_POLL_FAST_MS: u64 = 1500;
+const REPLY_POLL_FAST_MS: u64 = 600;
 const REPLY_POLL_IDLE_MS: u64 = 4000;
 const INBOX_AUTO_SYNC_SECS: u64 = 8;
 /// Pause background network polling briefly after any pen activity so the single-core Cortex-A9
 /// devotes 100% of CPU and EPDC bandwidth to silky handwriting.
-const PEN_QUIET_BEFORE_POLL_MS: u64 = 1200;
+const PEN_QUIET_BEFORE_POLL_MS: u64 = 750;
 /// Optimal EPDC pen-ink interval (~35 Hz) keeps active i.MX6 LUT slots (~4/16) completely collision-free.
 const INK_FLUSH_INTERVAL_MS: u64 = 28;
 
@@ -510,6 +510,11 @@ impl App {
                 Screen::Sketchpad(s) => s.gesture_active && s.zoom_dirty,
                 Screen::Inbox => false,
             };
+            let waiting_ai = match &self.screen {
+                Screen::Reader(r) => r.pending_ask.is_some(),
+                Screen::Sketchpad(s) => s.is_ai_working(),
+                Screen::Inbox => false,
+            };
 
             // Kernel poll() wakeup (<0.2ms latency on pen/touch/button, 0% idle CPU!).
             let wait_ms = if !pending_ink_dirty.is_empty() {
@@ -518,6 +523,8 @@ impl App {
                     .max(1) as i32
             } else if actively_drawing {
                 8
+            } else if waiting_ai {
+                16
             } else if waiting_zoom_settle {
                 25
             } else {
@@ -598,7 +605,7 @@ impl App {
                         && s.last_pen_activity
                             .map(|t| t.elapsed() >= Duration::from_millis(PEN_QUIET_BEFORE_POLL_MS))
                             .unwrap_or(true);
-                    if pen_quiet && s.last_task_poll.elapsed() >= Duration::from_millis(1200) {
+                    if pen_quiet && s.last_task_poll.elapsed() >= Duration::from_millis(350) {
                         s.last_task_poll = Instant::now();
                         let client = self.client.clone();
                         let (tx, rx) = mpsc::channel();

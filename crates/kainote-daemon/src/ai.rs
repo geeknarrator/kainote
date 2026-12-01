@@ -1,7 +1,9 @@
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use base64::Engine;
@@ -9,14 +11,14 @@ use chrono::Utc;
 use kainote_hal::{FontStyle, TextRenderer};
 use kainote_protocol::{
     AskInlineRequest, BlockAnchor, DocManifest, InlineReply, PendingQuestion, Rect, Stroke,
-    ToolKind, DISPLAY_WIDTH, MARGIN_DIVIDER_X,
+    ToolKind, DISPLAY_HEIGHT, DISPLAY_WIDTH, MARGIN_DIVIDER_X,
 };
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::config::AppConfig;
 use crate::exporter::{
-    decode_grayscale_png, match_rect_to_anchor, render_annotated_crop_png_bytes,
+    decode_grayscale_png, match_rect_to_anchor, render_annotated_crop_png_for_ai,
 };
 
 pub const REPLY_MARGIN_X: u32 = MARGIN_DIVIDER_X + 14;
@@ -28,8 +30,116 @@ pub struct AsyncCliJob {
     pub command: String,
     pub badge: String,
     pub crop_path: std::path::PathBuf,
+    pub png_bytes: Vec<u8>,
+    pub fast_claude: Option<(String, String)>,
     pub prompt: String,
     pub context: String,
+}
+
+struct WarmClaudeWorker {
+    bin: String,
+    model: String,
+    spawned_at: Instant,
+    child: Child,
+}
+
+static WARM_CLAUDE: OnceLock<Mutex<Option<WarmClaudeWorker>>> = OnceLock::new();
+
+fn warm_pool() -> &'static Mutex<Option<WarmClaudeWorker>> {
+    WARM_CLAUDE.get_or_init(|| Mutex::new(None))
+}
+
+fn spawn_warm_claude(bin: &str, model: &str) -> Result<WarmClaudeWorker> {
+    let child = Command::new(bin)
+        .args([
+            "-p",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--safe-mode",
+            "--no-session-persistence",
+            "--tools",
+            "",
+            "--effort",
+            "low",
+            "--model",
+            model,
+            "--system-prompt",
+            "You are Kainote, an ultra-fast e-ink reading and sketching assistant. Follow the requested output format strictly and concisely.",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("failed to spawn warm claude worker `{bin}`"))?;
+    Ok(WarmClaudeWorker {
+        bin: bin.to_string(),
+        model: model.to_string(),
+        spawned_at: Instant::now(),
+        child,
+    })
+}
+
+fn replenish_warm_claude_async(bin: String, model: String) {
+    std::thread::spawn(move || {
+        let needs_spawn = {
+            let mut guard = warm_pool().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(w) = guard.as_mut() {
+                let dead = w.child.try_wait().ok().flatten().is_some();
+                let stale = w.spawned_at.elapsed() >= Duration::from_secs(210);
+                if dead || stale || w.bin != bin || w.model != model {
+                    if let Some(mut old) = guard.take() {
+                        let _ = old.child.kill();
+                        let _ = old.child.wait();
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        };
+        if needs_spawn {
+            if let Ok(worker) = spawn_warm_claude(&bin, &model) {
+                let mut guard = warm_pool().lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_none() {
+                    *guard = Some(worker);
+                } else {
+                    let mut extra = worker;
+                    let _ = extra.child.kill();
+                    let _ = extra.child.wait();
+                }
+            }
+        }
+    });
+}
+
+/// Pre-spawns an authenticated single-turn `stream-json` Claude worker at daemon startup
+/// so the very first `[ASK AI]` tap skips ~0.8s of CLI startup & keychain initialization.
+pub fn prewarm_cli_pool(cfg: &AppConfig) {
+    let pref = cfg.reply.provider.to_ascii_lowercase();
+    let uses_claude_cli = pref == "claude-cli"
+        || (pref == "auto"
+            && cfg.reply.command.is_none()
+            && cfg.claude_key().is_none()
+            && cfg.gemini_key().is_none());
+    if !uses_claude_cli {
+        return;
+    }
+    if let Some(bin) = find_binary(&["/opt/homebrew/bin/claude", "/usr/local/bin/claude"]) {
+        let model = cfg
+            .reply
+            .cli_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("sonnet")
+            .to_string();
+        replenish_warm_claude_async(bin, model);
+    }
 }
 
 pub enum InlineOutcome {
@@ -79,9 +189,19 @@ pub fn handle_inline_ask(
 
     let anchor: Option<&BlockAnchor> = match_rect_to_anchor(new_bounds, page_meta);
 
-    // Render high-contrast RGB crop (crimson pen ink + yellow highlighter over grayscale page).
-    let page_png = doc_dir.join(format!("page_{:03}.png", req.page));
-    let (pw, ph, gray) = decode_grayscale_png(&page_png)?;
+    // Render high-contrast RGB crop (fast RLE page load ~1.5ms + compact 880px vision PNG).
+    let page_rle = doc_dir.join(format!("page_{:03}.rle", req.page));
+    let (pw, ph, gray) = if let Ok(rle_bytes) = fs::read(&page_rle) {
+        let expected = (DISPLAY_WIDTH * DISPLAY_HEIGHT) as usize;
+        (
+            DISPLAY_WIDTH,
+            DISPLAY_HEIGHT,
+            kainote_protocol::rle::decode_rle(&rle_bytes, expected),
+        )
+    } else {
+        let page_png = doc_dir.join(format!("page_{:03}.png", req.page));
+        decode_grayscale_png(&page_png)?
+    };
     let combined = match anchor {
         Some(a) => new_bounds.union(&a.bbox),
         None => new_bounds,
@@ -97,7 +217,7 @@ pub fn handle_inline_ask(
             .collect()
     };
     let crop_png_bytes =
-        render_annotated_crop_png_bytes(pw, ph, &gray, crop_rect, &all_refs, &[])?;
+        render_annotated_crop_png_for_ai(pw, ph, &gray, crop_rect, &all_refs, &[])?;
 
     let qid = Uuid::new_v4().to_string()[..8].to_string();
     let pending_dir = data_dir.join("questions/pending");
@@ -178,7 +298,14 @@ pub fn handle_inline_ask(
 
     // Resolve background CLI command based on configurable `reply.provider`!
     let context_str = anchor.map(|a| a.text_excerpt.clone()).unwrap_or_default();
-    let async_cli = resolve_cli_job(cfg, &pref, &crop_path, &prompt, &context_str);
+    let async_cli = resolve_cli_job(
+        cfg,
+        &pref,
+        &crop_path,
+        crop_png_bytes,
+        &prompt,
+        &context_str,
+    );
 
     Ok(InlineOutcome::Queued {
         question,
@@ -229,18 +356,27 @@ pub(crate) fn resolve_cli_job(
     cfg: &AppConfig,
     pref: &str,
     crop_path: &Path,
+    png_bytes: Vec<u8>,
     prompt: &str,
     context: &str,
 ) -> Option<AsyncCliJob> {
     let model = cfg.reply.cli_model.as_deref();
+    let mut fast_claude: Option<(String, String)> = None;
     let (badge, command): (String, String) = match pref {
         "command" => (cfg.reply.command_badge.clone(), cfg.reply.command.clone()?),
         "claude-cli" => {
             let bin = find_binary(&["/opt/homebrew/bin/claude", "/usr/local/bin/claude"])?;
+            let eff_model = model
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .unwrap_or("sonnet")
+                .to_string();
             let badge = model
                 .map(|m| format!("CLAUDE {}", m.to_ascii_uppercase()))
                 .unwrap_or_else(|| "CLAUDE".into());
-            (badge, build_claude_cli_cmd(&bin, model))
+            let cmd = build_claude_cli_cmd(&bin, Some(&eff_model));
+            fast_claude = Some((bin, eff_model));
+            (badge, cmd)
         }
         "gemini-cli" => {
             let bin = find_binary(&["/opt/homebrew/bin/gemini", "/usr/local/bin/gemini"])?;
@@ -262,10 +398,17 @@ pub(crate) fn resolve_cli_job(
             } else if let Some(bin) =
                 find_binary(&["/opt/homebrew/bin/claude", "/usr/local/bin/claude"])
             {
+                let eff_model = model
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or("sonnet")
+                    .to_string();
                 let badge = model
                     .map(|m| format!("CLAUDE {}", m.to_ascii_uppercase()))
                     .unwrap_or_else(|| "CLAUDE".into());
-                (badge, build_claude_cli_cmd(&bin, model))
+                let cmd = build_claude_cli_cmd(&bin, Some(&eff_model));
+                fast_claude = Some((bin, eff_model));
+                (badge, cmd)
             } else if let Some(bin) =
                 find_binary(&["/opt/homebrew/bin/gemini", "/usr/local/bin/gemini"])
             {
@@ -285,6 +428,8 @@ pub(crate) fn resolve_cli_job(
         command,
         badge,
         crop_path: crop_path.to_path_buf(),
+        png_bytes,
+        fast_claude,
         prompt: prompt.to_string(),
         context: context.to_string(),
     })
@@ -344,6 +489,163 @@ pub fn parse_qa_reply(raw: &str, fallback_anchor: Option<&str>) -> (Option<Strin
     });
 
     (final_q, answer)
+}
+
+pub fn run_cli_job(job: &AsyncCliJob) -> Result<String> {
+    if let Some((bin, model)) = &job.fast_claude {
+        match run_fast_claude_stream_vision(bin, model, &job.png_bytes, &job.prompt) {
+            Ok(txt) => return Ok(txt),
+            Err(e) => {
+                eprintln!("[cli-agent] fast stream-json fallback ({e:#}), retrying standard CLI");
+            }
+        }
+    }
+    run_cli_reply_command(&job.command, &job.crop_path, &job.prompt, &job.context)
+}
+
+fn run_fast_claude_stream_vision(
+    bin: &str,
+    model: &str,
+    png_bytes: &[u8],
+    prompt: &str,
+) -> Result<String> {
+    let t0 = Instant::now();
+    let mut worker = {
+        let mut guard = warm_pool().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut w) = guard.take() {
+            let alive = w.bin == bin
+                && w.model == model
+                && w.spawned_at.elapsed() < Duration::from_secs(210)
+                && w.child.try_wait().ok().flatten().is_none();
+            if alive {
+                w
+            } else {
+                let _ = w.child.kill();
+                let _ = w.child.wait();
+                drop(guard);
+                spawn_warm_claude(bin, model)?
+            }
+        } else {
+            drop(guard);
+            spawn_warm_claude(bin, model)?
+        }
+    };
+
+    // Immediately pre-spawn the next hot worker in the background!
+    replenish_warm_claude_async(bin.to_string(), model.to_string());
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+    let payload = serde_json::to_string(&json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": b64,
+                    }
+                },
+                {
+                    "type": "text",
+                    "text": prompt,
+                }
+            ]
+        }
+    }))?;
+
+    {
+        let mut stdin = worker
+            .child
+            .stdin
+            .take()
+            .context("warm claude worker missing stdin")?;
+        stdin.write_all(payload.as_bytes())?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()?;
+    }
+
+    let stdout = worker
+        .child
+        .stdout
+        .take()
+        .context("warm claude worker missing stdout")?;
+    let reader = BufReader::new(stdout);
+
+    let mut answer_text: Option<String> = None;
+    let mut is_err = false;
+    let mut api_ms: Option<u64> = None;
+
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if val.get("type").and_then(|v| v.as_str()) == Some("assistant") {
+            if let Some(arr) = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_array())
+            {
+                let mut chunks = Vec::new();
+                for blk in arr {
+                    if blk.get("type").and_then(|t| t.as_str()) == Some("text") {
+                        if let Some(txt) = blk.get("text").and_then(|t| t.as_str()) {
+                            chunks.push(txt);
+                        }
+                    }
+                }
+                if !chunks.is_empty() {
+                    answer_text = Some(chunks.join("\n"));
+                }
+            }
+        } else if val.get("type").and_then(|v| v.as_str()) == Some("result")
+            || val.get("duration_api_ms").is_some()
+        {
+            is_err = val
+                .get("is_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            api_ms = val.get("duration_api_ms").and_then(|v| v.as_u64());
+            if answer_text.is_none() {
+                if let Some(r) = val.get("result").and_then(|v| v.as_str()) {
+                    answer_text = Some(r.to_string());
+                }
+            }
+            break;
+        }
+    }
+
+    // Reap CLI process teardown asynchronously so we save ~500-800ms of exit telemetry flush!
+    let mut child = worker.child;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+
+    if is_err {
+        bail!(
+            "claude stream-json returned error: {}",
+            answer_text.unwrap_or_else(|| "unknown error".into())
+        );
+    }
+    let out = answer_text
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .context("claude stream-json produced empty text")?;
+    println!(
+        "[perf] claude stream-json completed in {}ms (api={}ms)",
+        t0.elapsed().as_millis(),
+        api_ms.unwrap_or(0)
+    );
+    Ok(out)
 }
 
 pub fn run_cli_reply_command(
@@ -645,16 +947,20 @@ fn compute_pending_pill_rect(stroke_bounds: Rect, existing_replies: &[InlineRepl
     candidate
 }
 
+thread_local! {
+    static THREAD_TEXT: TextRenderer = TextRenderer::load_system();
+}
+
 /// Computes a non-overlapping rectangle in the right margin directly beneath the user's strokes.
 pub fn compute_reply_placement(
     stroke_bounds: Rect,
     reply_text: &str,
     existing_replies: &[InlineReply],
 ) -> Rect {
-    let text = TextRenderer::load_system();
     let inner_w = (REPLY_MARGIN_W.saturating_sub(26)) as f32;
-    let lines = text.wrap_text(reply_text, 20.0, FontStyle::Sans, inner_w);
-    let line_count = lines.len().clamp(1, 14) as u32;
+    let line_count = THREAD_TEXT
+        .with(|text| text.wrap_text(reply_text, 20.0, FontStyle::Sans, inner_w).len())
+        .clamp(1, 14) as u32;
     let card_h = 34 + line_count * 26 + 14;
 
     let mut y = if stroke_bounds.x >= MARGIN_DIVIDER_X.saturating_sub(32) {

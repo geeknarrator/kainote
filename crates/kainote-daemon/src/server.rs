@@ -32,7 +32,8 @@ pub fn run_server(bind: &str, store: Store, cfg: AppConfig, token: Option<String
         println!("bearer token auth: ENABLED");
     }
 
-    // Start background inbox drop-folder watcher & scheduled feed fetcher.
+    // Pre-warm an authenticated single-turn `stream-json` Claude worker + start background watchers.
+    crate::ai::prewarm_cli_pool(&cfg);
     spawn_inbox_watcher(Arc::clone(&store), (*cfg).clone());
     spawn_feed_scheduler(Arc::clone(&store), (*cfg).clone());
 
@@ -57,6 +58,7 @@ pub fn run_server(bind: &str, store: Store, cfg: AppConfig, token: Option<String
 struct HttpRequest {
     method: String,
     path: String,
+    wait_cli: bool,
     headers: HashMap<String, String>,
     body: Vec<u8>,
 }
@@ -75,7 +77,9 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
         return Ok(None);
     }
     let method = parts[0].to_string();
-    let path = parts[1].split('?').next().unwrap_or("/").to_string();
+    let (raw_path, query) = parts[1].split_once('?').unwrap_or((parts[1], ""));
+    let path = if raw_path.is_empty() { "/" } else { raw_path }.to_string();
+    let wait_cli = query.split('&').any(|kv| kv == "wait=1");
 
     let mut headers = HashMap::new();
     loop {
@@ -104,6 +108,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
     Ok(Some(HttpRequest {
         method,
         path,
+        wait_cli,
         headers,
         body,
     }))
@@ -295,7 +300,7 @@ fn handle_connection(
                 }
             };
             let fresh_cfg = AppConfig::load_or_create(store.root()).unwrap_or_else(|_| cfg.clone());
-            match store.ask_inline(id, &fresh_cfg, ask_req) {
+            match store.ask_inline_opt(id, &fresh_cfg, ask_req, req.wait_cli) {
                 Ok(resp) => {
                     if let Some(ref r) = resp.reply {
                         println!(
@@ -391,7 +396,7 @@ fn handle_connection(
                 }
             };
             let fresh_cfg = AppConfig::load_or_create(store.root()).unwrap_or_else(|_| cfg.clone());
-            match store.ask_sketchpad(id, &fresh_cfg, ask_req) {
+            match store.ask_sketchpad(id, &fresh_cfg, ask_req, req.wait_cli) {
                 Ok(resp) => write_json(&mut stream, 200, &resp),
                 Err(e) => write_json(&mut stream, 400, &serde_json::json!({ "error": e.to_string() })),
             }

@@ -273,6 +273,113 @@ pub fn render_annotated_crop_png_bytes(
     Ok(out)
 }
 
+/// Renders a compact, ink-preserving downscaled RGB crop PNG (`<= 880px` wide) for live `[ASK AI]`
+/// vision inference — cuts LLM vision prefill tokens by ~2.5x while keeping Charter text and
+/// crimson handwritten strokes razor-sharp.
+pub fn render_annotated_crop_png_for_ai(
+    page_w: u32,
+    page_h: u32,
+    gray: &[u8],
+    crop: Rect,
+    strokes: &[&Stroke],
+    stamps: &[&Stamp],
+) -> Result<Vec<u8>> {
+    let cw = crop.w.max(1);
+    let ch = crop.h.max(1);
+    if cw <= 880 {
+        return render_annotated_crop_png_bytes(page_w, page_h, gray, crop, strokes, stamps);
+    }
+
+    let mut rgb = vec![255u8; (cw * ch * 3) as usize];
+    for y in 0..ch {
+        let sy = (crop.y + y).min(page_h - 1);
+        for x in 0..cw {
+            let sx = (crop.x + x).min(page_w - 1);
+            let g = gray[(sy * page_w + sx) as usize];
+            let off = ((y * cw + x) * 3) as usize;
+            rgb[off] = g;
+            rgb[off + 1] = g;
+            rgb[off + 2] = g;
+        }
+    }
+    for s in strokes.iter().filter(|s| s.tool == ToolKind::Highlighter) {
+        draw_rgb_stroke(&mut rgb, cw, ch, crop, s, [255, 232, 92], true);
+    }
+    for s in strokes
+        .iter()
+        .filter(|s| matches!(s.tool, ToolKind::Pen | ToolKind::Pencil))
+    {
+        draw_rgb_stroke(&mut rgb, cw, ch, crop, s, [217, 30, 24], false);
+    }
+    for st in stamps {
+        let color = match st.kind {
+            StampKind::Question => [24, 98, 214],
+            StampKind::Important => [210, 28, 28],
+            StampKind::Bookmark => [22, 148, 66],
+            StampKind::FollowUp => [196, 112, 16],
+        };
+        let lx = st.x as i32 - crop.x as i32;
+        let ly = st.y as i32 - crop.y as i32;
+        draw_rgb_ring(&mut rgb, cw, ch, lx, ly, 22, 5, color);
+    }
+
+    let out_w = 880u32;
+    let scale = cw as f32 / out_w as f32;
+    let out_h = ((ch as f32 / scale).round() as u32).max(1);
+    let mut small = vec![255u8; (out_w * out_h * 3) as usize];
+
+    for oy in 0..out_h {
+        let sy0 = ((oy as f32 * scale) as u32).min(ch - 1);
+        let sy1 = (((oy + 1) as f32 * scale).ceil() as u32).min(ch).max(sy0 + 1);
+        for ox in 0..out_w {
+            let sx0 = ((ox as f32 * scale) as u32).min(cw - 1);
+            let sx1 = (((ox + 1) as f32 * scale).ceil() as u32).min(cw).max(sx0 + 1);
+            let mut r_sum = 0u32;
+            let mut g_sum = 0u32;
+            let mut b_sum = 0u32;
+            let mut count = 0u32;
+            let mut darkest_lum = u32::MAX;
+            let mut darkest_px = [255u8; 3];
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let i = ((sy * cw + sx) * 3) as usize;
+                    let pr = rgb[i] as u32;
+                    let pg = rgb[i + 1] as u32;
+                    let pb = rgb[i + 2] as u32;
+                    r_sum += pr;
+                    g_sum += pg;
+                    b_sum += pb;
+                    count += 1;
+                    let lum = pr + pg * 2 + pb;
+                    if lum < darkest_lum {
+                        darkest_lum = lum;
+                        darkest_px = [rgb[i], rgb[i + 1], rgb[i + 2]];
+                    }
+                }
+            }
+            let avg_r = (r_sum / count) as u8;
+            let avg_g = (g_sum / count) as u8;
+            let avg_b = (b_sum / count) as u8;
+            let di = ((oy * out_w + ox) * 3) as usize;
+            // Blend 55% average + 45% darkest sample so fine pen ink & serifs stay bold!
+            small[di] = ((avg_r as u16 * 55 + darkest_px[0] as u16 * 45) / 100) as u8;
+            small[di + 1] = ((avg_g as u16 * 55 + darkest_px[1] as u16 * 45) / 100) as u8;
+            small[di + 2] = ((avg_b as u16 * 55 + darkest_px[2] as u16 * 45) / 100) as u8;
+        }
+    }
+
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(Cursor::new(&mut out), out_w, out_h);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&small)?;
+    }
+    Ok(out)
+}
+
 fn draw_rgb_stroke(
     rgb: &mut [u8],
     cw: u32,

@@ -10,11 +10,16 @@ use kainote_protocol::{
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::ai::{resolve_cli_job, run_cli_reply_command};
+use crate::ai::{resolve_cli_job, run_cli_job, AsyncCliJob};
 use crate::config::AppConfig;
 
+/// Logical coordinate grid exposed to the AI (`0..1000` x `0..1300`).
 const VISION_W: u32 = 1000;
 const VISION_H: u32 = 1300;
+/// Compact physical vision image (`680x884` = ~800 vision tokens vs 1,733 before -> >2x faster prefill!).
+const IMG_W: u32 = 680;
+const IMG_H: u32 = 884;
+const IMG_SCALE: f32 = 0.68;
 
 struct RgbCanvas {
     buf: Vec<u8>,
@@ -22,7 +27,7 @@ struct RgbCanvas {
 
 impl RgbCanvas {
     fn new(r: u8, g: u8, b: u8) -> Self {
-        let len = (VISION_W * VISION_H * 3) as usize;
+        let len = (IMG_W * IMG_H * 3) as usize;
         let mut buf = vec![0u8; len];
         for px in buf.chunks_exact_mut(3) {
             px[0] = r;
@@ -34,8 +39,8 @@ impl RgbCanvas {
 
     #[inline]
     fn put(&mut self, x: u32, y: u32, col: [u8; 3]) {
-        if x < VISION_W && y < VISION_H {
-            let i = ((y * VISION_W + x) * 3) as usize;
+        if x < IMG_W && y < IMG_H {
+            let i = ((y * IMG_W + x) * 3) as usize;
             self.buf[i] = col[0];
             self.buf[i + 1] = col[1];
             self.buf[i + 2] = col[2];
@@ -45,9 +50,10 @@ impl RgbCanvas {
     fn encode_png(&self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         {
-            let mut enc = png::Encoder::new(&mut out, VISION_W, VISION_H);
+            let mut enc = png::Encoder::new(&mut out, IMG_W, IMG_H);
             enc.set_color(png::ColorType::Rgb);
             enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fast);
             let mut writer = enc.write_header()?;
             writer.write_image_data(&self.buf)?;
         }
@@ -55,8 +61,8 @@ impl RgbCanvas {
     }
 }
 
-/// Renders the active Sketchpad viewport into a `1000x1300` RGB PNG with:
-/// - Labeled `100`-unit coordinate grid lines (`0..1000` x `0..1300`) so vision models read exact positions
+/// Renders the active Sketchpad viewport into a compact `680x884` RGB PNG labeled with
+/// logical `0..1000` x `0..1300` grid coordinates (`100`-unit lines):
 /// - User strokes in bold crimson (`#C81428`)
 /// - Prior AI strokes in bold royal blue (`#1450DC`)
 pub fn render_sketch_vision_png(req: &SketchAskRequest) -> Result<Vec<u8>> {
@@ -64,35 +70,37 @@ pub fn render_sketch_vision_png(req: &SketchAskRequest) -> Result<Vec<u8>> {
     let vw = req.view_w.max(100.0);
     let vh = req.view_h.max(100.0);
 
-    // 1. Coordinate grid lines every 100 units (major lines at 500 & 1000)
+    // 1. Coordinate grid lines every 100 logical units (major lines at 500 & 1000)
     for gx in (100..VISION_W).step_by(100) {
+        let px_x = ((gx as f32) * IMG_SCALE).round() as u32;
         let col = if gx == 500 {
             [165, 198, 232]
         } else {
             [216, 232, 248]
         };
-        for y in 0..VISION_H {
-            img.put(gx, y, col);
+        for y in 0..IMG_H {
+            img.put(px_x, y, col);
         }
-        draw_tiny_number(&mut img, gx + 4, 6, gx, [90, 130, 175]);
-        draw_tiny_number(&mut img, gx + 4, VISION_H - 18, gx, [90, 130, 175]);
+        draw_tiny_number(&mut img, px_x + 3, 5, gx, [90, 130, 175]);
+        draw_tiny_number(&mut img, px_x + 3, IMG_H - 15, gx, [90, 130, 175]);
     }
     for gy in (100..VISION_H).step_by(100) {
+        let px_y = ((gy as f32) * IMG_SCALE).round() as u32;
         let col = if gy == 500 || gy == 1000 {
             [165, 198, 232]
         } else {
             [216, 232, 248]
         };
-        for x in 0..VISION_W {
-            img.put(x, gy, col);
+        for x in 0..IMG_W {
+            img.put(x, px_y, col);
         }
-        draw_tiny_number(&mut img, 6, gy + 4, gy, [90, 130, 175]);
-        draw_tiny_number(&mut img, VISION_W - 42, gy + 4, gy, [90, 130, 175]);
+        draw_tiny_number(&mut img, 5, px_y + 3, gy, [90, 130, 175]);
+        draw_tiny_number(&mut img, IMG_W - 38, px_y + 3, gy, [90, 130, 175]);
     }
 
-    // 2. Render strokes mapped into [0..1000, 0..1300]
-    let scale_x = VISION_W as f32 / vw;
-    let scale_y = VISION_H as f32 / vh;
+    // 2. Render strokes mapped into physical [0..IMG_W, 0..IMG_H]
+    let scale_x = IMG_W as f32 / vw;
+    let scale_y = IMG_H as f32 / vh;
     let scale_avg = 0.5 * (scale_x + scale_y);
 
     for s in &req.strokes {
@@ -106,16 +114,24 @@ pub fn render_sketch_vision_png(req: &SketchAskRequest) -> Result<Vec<u8>> {
         } else {
             [200, 20, 40] // Crimson red = User's handwriting/drawings
         };
-        let radius = ((s.width * scale_avg * 0.55).clamp(1.6, 9.0)).ceil() as i32;
+        let radius = ((s.width * scale_avg * 0.62).clamp(1.5, 7.5)).ceil() as i32;
 
         if s.points.len() == 1 {
-            let (px, py) = map_world_to_vision(s.points[0].x, s.points[0].y, req);
-            stamp_disc(&mut img, px, py, radius, color);
+            let (vx, vy) = map_world_to_vision(s.points[0].x, s.points[0].y, req);
+            stamp_disc(&mut img, vx * IMG_SCALE, vy * IMG_SCALE, radius, color);
         } else {
             for win in s.points.windows(2) {
                 let (x0, y0) = map_world_to_vision(win[0].x, win[0].y, req);
                 let (x1, y1) = map_world_to_vision(win[1].x, win[1].y, req);
-                draw_rgb_seg(&mut img, x0, y0, x1, y1, radius, color);
+                draw_rgb_seg(
+                    &mut img,
+                    x0 * IMG_SCALE,
+                    y0 * IMG_SCALE,
+                    x1 * IMG_SCALE,
+                    y1 * IMG_SCALE,
+                    radius,
+                    color,
+                );
             }
         }
     }
@@ -146,12 +162,12 @@ fn stamp_disc(img: &mut RgbCanvas, cx: f32, cy: f32, r: i32, col: [u8; 3]) {
     let r2 = r * r;
     for dy in -r..=r {
         let py = iy + dy;
-        if py < 0 || py >= VISION_H as i32 {
+        if py < 0 || py >= IMG_H as i32 {
             continue;
         }
         for dx in -r..=r {
             let px = ix + dx;
-            if px < 0 || px >= VISION_W as i32 {
+            if px < 0 || px >= IMG_W as i32 {
                 continue;
             }
             if dx * dx + dy * dy <= r2 {
@@ -692,10 +708,7 @@ pub enum SketchOutcome {
     Immediate(Vec<Stroke>),
     Async {
         task_id: String,
-        command: String,
-        badge: String,
-        png_path: std::path::PathBuf,
-        prompt: String,
+        job: AsyncCliJob,
     },
 }
 
@@ -719,7 +732,14 @@ pub fn prepare_sketch_ask(
     }
 
     let prompt = build_sketch_prompt(req);
-    if let Some(job) = resolve_cli_job(cfg, &pref, &png_path, &prompt, "Sketchpad canvas") {
+    if let Some(job) = resolve_cli_job(
+        cfg,
+        &pref,
+        &png_path,
+        png_bytes,
+        &prompt,
+        "Sketchpad canvas",
+    ) {
         // Persist initial in-progress task file
         let init_status = SketchTaskStatus {
             task_id: tid.clone(),
@@ -731,13 +751,7 @@ pub fn prepare_sketch_ask(
             tasks_dir.join(format!("{tid}.json")),
             serde_json::to_string_pretty(&init_status)?,
         )?;
-        return Ok(SketchOutcome::Async {
-            task_id: tid,
-            command: job.command,
-            badge: job.badge,
-            png_path,
-            prompt,
-        });
+        return Ok(SketchOutcome::Async { task_id: tid, job });
     }
 
     bail!("no AI CLI/provider available for Sketchpad; run `kainote-daemon set-agent claude-cli`")
@@ -746,14 +760,12 @@ pub fn prepare_sketch_ask(
 pub fn execute_async_sketch_job(
     tasks_dir: &Path,
     task_id: &str,
-    command: &str,
-    badge: &str,
-    png_path: &Path,
-    prompt: &str,
+    job: &AsyncCliJob,
     req: &SketchAskRequest,
 ) -> SketchTaskStatus {
+    let badge = &job.badge;
     println!("[sketch-ai] drawing task={task_id} via {badge}...");
-    let status = match run_cli_reply_command(command, png_path, prompt, "Sketchpad") {
+    let status = match run_cli_job(job) {
         Ok(raw) => match parse_sketch_ai_strokes(&raw, req) {
             Ok(strokes) => {
                 if strokes.is_empty() {
