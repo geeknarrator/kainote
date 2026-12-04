@@ -15,7 +15,7 @@ chrono.workspace = true
 clap.workspace = true
 kainote-hal = { path = "../kainote-hal", default-features = false }
 kainote-protocol.workspace = true
-png.workspace = true
+png = "0.17"
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true

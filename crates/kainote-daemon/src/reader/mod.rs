@@ -1,4 +1,5 @@
 pub mod extract;
+pub mod figures;
 pub mod pipeline;
 pub mod prompts;
 pub mod sources;

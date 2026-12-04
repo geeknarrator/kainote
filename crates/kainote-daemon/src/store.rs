@@ -21,8 +21,11 @@ use crate::ai::{
 };
 use crate::bots::BotRequest;
 use crate::config::AppConfig;
-use crate::exporter::export_review;
-use crate::paginator::render_document;
+use crate::exporter::{decode_grayscale_png, export_review};
+use crate::paginator::{
+    render_document, render_document_with_figures, render_document_with_options,
+};
+use crate::reader::figures::GrayBitmap;
 use crate::sketch_ai::{execute_sketch_job, make_immediate_response, prepare_sketch_ask};
 
 /// Atomically writes `bytes` to `path` via a unique sibling temporary file + `fsync` + `rename`,
@@ -122,20 +125,62 @@ impl Store {
     }
 
     pub fn push_doc(&self, req: PushDocRequest) -> Result<PushDocResponse> {
+        self.push_doc_with_options(req, &HashMap::new(), &[])
+    }
+
+    pub fn push_doc_with_options(
+        &self,
+        req: PushDocRequest,
+        figures: &HashMap<String, GrayBitmap>,
+        math_command: &[String],
+    ) -> Result<PushDocResponse> {
         let id = Uuid::new_v4().to_string()[..8].to_string();
-        let rendered = render_document(
-            &req.title,
-            req.category,
-            req.kind,
-            &req.content,
-            req.source_path.as_deref().or(req.source_url.as_deref()),
-        )?;
+        let src_ref = req.source_path.as_deref().or(req.source_url.as_deref());
+        let rendered = if figures.is_empty() && math_command.is_empty() {
+            render_document(&req.title, req.category, req.kind, &req.content, src_ref)?
+        } else if math_command.is_empty() {
+            render_document_with_figures(
+                &req.title,
+                req.category,
+                req.kind,
+                &req.content,
+                src_ref,
+                figures,
+            )?
+        } else {
+            render_document_with_options(
+                &req.title,
+                req.category,
+                req.kind,
+                &req.content,
+                src_ref,
+                figures,
+                math_command,
+            )?
+        };
 
         let doc_lock = self.doc_mutex(&id);
         let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         let dir = self.doc_dir(&id);
         fs::create_dir_all(&dir)?;
+
+        if !figures.is_empty() {
+            let figs_dir = dir.join("figures");
+            fs::create_dir_all(&figs_dir)?;
+            for (key, bmp) in figures {
+                if let Some(idx_str) = key.strip_prefix("fig:") {
+                    if idx_str.bytes().all(|b| b.is_ascii_digit()) {
+                        let mut c = kainote_hal::Canvas::new(bmp.width, bmp.height);
+                        c.pixels.copy_from_slice(&bmp.pixels);
+                        if let Ok(png) = crate::paginator::encode_grayscale_png(&c) {
+                            // Best-effort figure PNG persistence for future `rerender_all_docs`.
+                            let _ = fs::write(figs_dir.join(format!("fig_{idx_str}.png")), png);
+                        }
+                    }
+                }
+            }
+        }
 
         let mut page_metas = Vec::with_capacity(rendered.len());
         for page in rendered {
@@ -215,7 +260,11 @@ impl Store {
                 continue;
             };
             let content = fs::read_to_string(&source_path).unwrap_or_default();
-            let rendered = render_document(
+            let math_cmd = AppConfig::reload(&self.root)
+                .map(|c| c.reader.math_command)
+                .unwrap_or_default();
+            let saved_figs = load_saved_figures(&dir.join("figures"));
+            let rendered = render_document_with_options(
                 &manifest.summary.title,
                 manifest.summary.category,
                 manifest.summary.kind,
@@ -225,6 +274,8 @@ impl Store {
                     .source_path
                     .as_deref()
                     .or(manifest.summary.source_url.as_deref()),
+                &saved_figs,
+                &math_cmd,
             )?;
 
             // Remove old page files so shrunk page counts leave no stale pages behind.
@@ -311,7 +362,7 @@ impl Store {
             return Ok(fs::read(&rle_path)?);
         }
         let png_path = self.doc_dir(id).join(format!("page_{page:03}.png"));
-        let (_w, _h, gray) = crate::exporter::decode_grayscale_png(&png_path)?;
+        let (_w, _h, gray) = decode_grayscale_png(&png_path)?;
         let rle = kainote_protocol::rle::encode_rle(&gray);
         // Best-effort cache write; caller still receives the encoded `rle` bytes even if disk cache fails.
         let _ = atomic_write(&rle_path, &rle);
@@ -1045,6 +1096,32 @@ impl Store {
         ];
         Ok(created)
     }
+}
+
+fn load_saved_figures(figs_dir: &Path) -> HashMap<String, GrayBitmap> {
+    let mut map = HashMap::new();
+    let Ok(entries) = fs::read_dir(figs_dir) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if let Some(idx_str) = s.strip_prefix("fig_").and_then(|r| r.strip_suffix(".png")) {
+            if idx_str.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok((width, height, pixels)) = decode_grayscale_png(&entry.path()) {
+                    map.insert(
+                        format!("fig:{idx_str}"),
+                        GrayBitmap {
+                            width,
+                            height,
+                            pixels,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    map
 }
 
 fn prune_stale_tmp_files(dir: &Path, now: SystemTime, max_age: Duration) -> usize {

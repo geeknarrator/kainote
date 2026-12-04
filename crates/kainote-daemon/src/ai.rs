@@ -5,8 +5,8 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use kainote_hal::{FontStyle, TextRenderer};
 use kainote_protocol::{
-    AskInlineRequest, BlockAnchor, DocManifest, InlineReply, PendingQuestion, Rect, Stroke,
-    ToolKind, DISPLAY_HEIGHT, DISPLAY_WIDTH, MARGIN_DIVIDER_X,
+    AskInlineRequest, BlockAnchor, BlockKind, DocManifest, InlineReply, PendingQuestion, Rect,
+    Stroke, ToolKind, DISPLAY_HEIGHT, DISPLAY_WIDTH, MARGIN_DIVIDER_X,
 };
 use uuid::Uuid;
 
@@ -187,10 +187,14 @@ Document title: \"{}\"\n",
         manifest.summary.title
     );
     if let Some(a) = anchor {
-        p.push_str(&format!(
-            "Anchored paragraph/section:\n\"\"\"\n{}\n\"\"\"\n\n",
-            a.text_excerpt
-        ));
+        let label = match a.kind {
+            BlockKind::Figure => "Anchored figure",
+            BlockKind::Table => "Anchored table",
+            BlockKind::Math => "Anchored equation",
+            BlockKind::CodeBlock => "Anchored code block",
+            _ => "Anchored paragraph/section",
+        };
+        p.push_str(&format!("{label}:\n\"\"\"\n{}\n\"\"\"\n\n", a.text_excerpt));
     }
     if !existing_replies.is_empty() {
         p.push_str("Previous margin replies on this page:\n");

@@ -130,6 +130,8 @@ pub struct ReaderConfig {
     pub interests: Vec<String>,
     pub avoid: Vec<String>,
     pub prompts_dir: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub math_command: Vec<String>,
     pub sources: Vec<ReaderSourceConfig>,
 }
 
@@ -162,6 +164,7 @@ impl Default for ReaderConfig {
             ],
             avoid: vec!["crypto prices".into(), "engagement bait".into()],
             prompts_dir: String::new(),
+            math_command: Vec::new(),
             sources: vec![
                 ReaderSourceConfig::default_rss(
                     "Martin Kleppmann",

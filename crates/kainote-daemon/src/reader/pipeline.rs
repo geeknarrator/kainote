@@ -13,14 +13,15 @@ use serde_json::json;
 
 use crate::bots::{complete, parse_duration, BotConfig, BotRequest};
 use crate::config::{AppConfig, ReaderConfig, ReaderSourceConfig, ReaderSourceKind};
-use crate::net::{fetch_text, FetchLimits};
-use crate::paginator::render_document;
+use crate::net::{fetch, fetch_text, FetchLimits};
+use crate::paginator::{render_document, render_document_with_options, CONTENT_WIDTH};
 use crate::server::{HeavyPermit, HeavySemaphore};
 use crate::store::Store;
 
 use super::extract::{
     canonicalize_url, dedupe_candidates, extract_readable_html, Candidate, MediaRef,
 };
+use super::figures::{process_raster_for_eink, should_keep_media, GrayBitmap};
 use super::prompts::{load_prompt, render_prompt, PromptKind};
 use super::sources::{collect_arxiv, collect_rss, collect_search, expand_arxiv_html};
 use super::state::{source_config_id, ReaderStateFile};
@@ -435,16 +436,20 @@ pub(crate) fn run_reader_pipeline_at(
             break;
         }
 
-        let push_resp = store.push_doc(PushDocRequest {
-            title: rendered.final_title.clone(),
-            category: DocCategory::Reading,
-            kind: DocKind::Markdown,
-            content: rendered.final_markdown,
-            source_path: None,
-            source_url: expanded.canonical_url.clone(),
-            author: expanded.author.clone(),
-            source: Some(cand.source.clone()),
-        })?;
+        let push_resp = store.push_doc_with_options(
+            PushDocRequest {
+                title: rendered.final_title.clone(),
+                category: DocCategory::Reading,
+                kind: DocKind::Markdown,
+                content: rendered.final_markdown,
+                source_path: None,
+                source_url: expanded.canonical_url.clone(),
+                author: expanded.author.clone(),
+                source: Some(cand.source.clone()),
+            },
+            &rendered.figures,
+            &cfg.reader.math_command,
+        )?;
 
         // Mark seen ONLY AFTER `store.push_doc` succeeds!
         state.mark_seen(cand.key.clone(), now_epoch);
@@ -556,6 +561,7 @@ pub struct RenderedArticleResult {
     pub path_used: String,
     pub reason: String,
     pub extraction: Option<ExtractionResult>,
+    pub figures: HashMap<String, GrayBitmap>,
 }
 
 struct DryRunArticlePreview {
@@ -625,6 +631,87 @@ pub fn keep_or_condense_article(
     gate: Option<&ReaderBotGate>,
     notes: &mut Vec<String>,
 ) -> Result<RenderedArticleResult> {
+    keep_or_condense_article_with_fetcher(
+        input,
+        reader_cfg,
+        prompts_dir,
+        writer_bot,
+        gate,
+        notes,
+        &mut |url| fetch(url, FetchLimits::default()).map(|r| r.bytes),
+    )
+}
+
+fn collect_article_figures<F>(
+    md: &str,
+    media: &[MediaRef],
+    allowed: Option<&[usize]>,
+    target_width: u32,
+    notes: &mut Vec<String>,
+    fetcher: &mut F,
+) -> (String, HashMap<String, GrayBitmap>)
+where
+    F: FnMut(&str) -> Result<Vec<u8>>,
+{
+    if media.is_empty() || !md.contains("](fig:") {
+        return (md.to_string(), HashMap::new());
+    }
+    let mut figs = HashMap::new();
+    for (idx, item) in media.iter().enumerate() {
+        let key = format!("fig:{idx}");
+        if !md.contains(&format!("]({key})")) || allowed.is_some_and(|a| !a.contains(&idx)) {
+            continue;
+        }
+        if !should_keep_media(item) {
+            notes.push(format!("filtered out media {key} (`{}`)", item.url));
+            continue;
+        }
+        match fetcher(&item.url).and_then(|b| process_raster_for_eink(&b, target_width)) {
+            Ok(Some(bmp)) => {
+                figs.insert(key, bmp);
+            }
+            Ok(None) => notes.push(format!("filtered out {key} after decode (`{}`)", item.url)),
+            Err(e) => notes.push(format!("figure {key} failed (`{}`): {e:#}", item.url)),
+        }
+    }
+    let (mut out, mut rest) = (String::with_capacity(md.len()), md);
+    while let Some(b) = rest.find("![") {
+        out.push_str(&rest[..b]);
+        let after = &rest[b + 2..];
+        let Some((cap, tail)) = after.split_once("](fig:") else {
+            out.push_str("![");
+            rest = after;
+            continue;
+        };
+        let Some((id, rem)) = tail.split_once(')') else {
+            out.push_str("![");
+            rest = after;
+            continue;
+        };
+        let key = format!("fig:{}", id.trim());
+        if figs.contains_key(&key) {
+            out.push_str(&format!("![{cap}]({key})"));
+        } else if !cap.trim().is_empty() && !cap.trim().eq_ignore_ascii_case("figure") {
+            out.push_str(&format!("*{}*", cap.trim()));
+        }
+        rest = rem;
+    }
+    out.push_str(rest);
+    (out, figs)
+}
+
+fn keep_or_condense_article_with_fetcher<F>(
+    input: &ExpandedArticleInput,
+    reader_cfg: &ReaderConfig,
+    prompts_dir: &str,
+    writer_bot: &BotConfig,
+    gate: Option<&ReaderBotGate>,
+    notes: &mut Vec<String>,
+    img_fetcher: &mut F,
+) -> Result<RenderedArticleResult>
+where
+    F: FnMut(&str) -> Result<Vec<u8>>,
+{
     let draft_for_measure = build_path_a_markdown(
         &input.title,
         &input.source_badge,
@@ -637,12 +724,14 @@ pub fn keep_or_condense_article(
         input.canonical_url.as_deref(),
     );
 
-    let source_pages = render_document(
+    let source_pages = render_document_with_options(
         &input.title,
         DocCategory::Reading,
         DocKind::Markdown,
         &draft_for_measure,
         input.canonical_url.as_deref(),
+        &HashMap::new(),
+        &reader_cfg.math_command,
     )?
     .len()
     .max(1);
@@ -659,20 +748,59 @@ pub fn keep_or_condense_article(
         input.canonical_url.as_deref(),
     );
 
+    let finish_path_a = |path_used: &str,
+                         reason: String,
+                         extraction: Option<ExtractionResult>,
+                         notes: &mut Vec<String>,
+                         fetcher: &mut F|
+     -> Result<RenderedArticleResult> {
+        let (final_md, figures) = collect_article_figures(
+            &path_a_md,
+            &input.media,
+            None,
+            CONTENT_WIDTH,
+            notes,
+            fetcher,
+        );
+        let final_pages = if figures.is_empty() && final_md == path_a_md {
+            source_pages
+        } else {
+            render_document_with_options(
+                &input.title,
+                DocCategory::Reading,
+                DocKind::Markdown,
+                &final_md,
+                input.canonical_url.as_deref(),
+                &figures,
+                &reader_cfg.math_command,
+            )?
+            .len()
+            .max(1)
+        };
+        Ok(RenderedArticleResult {
+            final_title: input.title.clone(),
+            final_markdown: final_md,
+            final_pages,
+            source_pages,
+            path_used: path_used.into(),
+            reason,
+            extraction,
+            figures,
+        })
+    };
+
     // Path A: keep original word for word (zero bot calls!).
     if source_pages <= reader_cfg.rewrite_over_pages {
-        return Ok(RenderedArticleResult {
-            final_title: input.title.clone(),
-            final_markdown: path_a_md,
-            final_pages: source_pages,
-            source_pages,
-            path_used: "kept_original".into(),
-            reason: format!(
+        return finish_path_a(
+            "kept_original",
+            format!(
                 "{source_pages} pages <= rewrite_over_pages ({})",
                 reader_cfg.rewrite_over_pages
             ),
-            extraction: None,
-        });
+            None,
+            notes,
+            img_fetcher,
+        );
     }
 
     // Path B: Extract key details & quotes (`search: None`, `images: &[]`).
@@ -698,15 +826,7 @@ pub fn keep_or_condense_article(
         Err(e) => {
             let reason = format!("extract bot call failed ({e:#}); kept full original");
             notes.push(format!("{}: {reason}", input.key));
-            return Ok(RenderedArticleResult {
-                final_title: input.title.clone(),
-                final_markdown: path_a_md,
-                final_pages: source_pages,
-                source_pages,
-                path_used: "fallback_original".into(),
-                reason,
-                extraction: None,
-            });
+            return finish_path_a("fallback_original", reason, None, notes, img_fetcher);
         }
     };
 
@@ -715,15 +835,7 @@ pub fn keep_or_condense_article(
         Err(e) => {
             let reason = format!("extract JSON invalid ({e:#}); kept full original");
             notes.push(format!("{}: {reason}", input.key));
-            return Ok(RenderedArticleResult {
-                final_title: input.title.clone(),
-                final_markdown: path_a_md,
-                final_pages: source_pages,
-                source_pages,
-                path_used: "fallback_original".into(),
-                reason,
-                extraction: None,
-            });
+            return finish_path_a("fallback_original", reason, None, notes, img_fetcher);
         }
     };
 
@@ -822,25 +934,25 @@ pub fn keep_or_condense_article(
         Err(e) => {
             let reason = format!("condense bot call failed ({e:#}); kept full original");
             notes.push(format!("{}: {reason}", input.key));
-            return Ok(RenderedArticleResult {
-                final_title: input.title.clone(),
-                final_markdown: path_a_md,
-                final_pages: source_pages,
-                source_pages,
-                path_used: "fallback_original".into(),
+            return finish_path_a(
+                "fallback_original",
                 reason,
-                extraction: Some(parsed_extract),
-            });
+                Some(parsed_extract),
+                notes,
+                img_fetcher,
+            );
         }
     };
 
     let title_1 = extract_markdown_h1(&draft_1).unwrap_or_else(|| input.title.clone());
-    let pages_1 = render_document(
+    let pages_1 = render_document_with_options(
         &title_1,
         DocCategory::Reading,
         DocKind::Markdown,
         &draft_1,
         input.canonical_url.as_deref(),
+        &HashMap::new(),
+        &reader_cfg.math_command,
     )?
     .len()
     .max(1);
@@ -855,15 +967,39 @@ pub fn keep_or_condense_article(
     );
 
     if failures_1.is_empty() {
-        let final_md = attach_bookmark_note_if_needed(&draft_1, input.bookmarked_note.as_deref());
+        let with_note = attach_bookmark_note_if_needed(&draft_1, input.bookmarked_note.as_deref());
+        let (final_md, figures) = collect_article_figures(
+            &with_note,
+            &input.media,
+            Some(&parsed_extract.figures),
+            CONTENT_WIDTH,
+            notes,
+            img_fetcher,
+        );
+        let final_pages = if figures.is_empty() && final_md == draft_1 {
+            pages_1
+        } else {
+            render_document_with_options(
+                &title_1,
+                DocCategory::Reading,
+                DocKind::Markdown,
+                &final_md,
+                input.canonical_url.as_deref(),
+                &figures,
+                &reader_cfg.math_command,
+            )?
+            .len()
+            .max(1)
+        };
         return Ok(RenderedArticleResult {
             final_title: title_1,
             final_markdown: final_md,
-            final_pages: pages_1,
+            final_pages,
             source_pages,
             path_used: "condensed".into(),
-            reason: format!("condensed from {source_pages} pages to {pages_1} pages"),
+            reason: format!("condensed from {source_pages} pages to {final_pages} pages"),
             extraction: Some(parsed_extract),
+            figures,
         });
     }
 
@@ -892,25 +1028,25 @@ pub fn keep_or_condense_article(
         Err(e) => {
             let reason = format!("condense retry failed ({e:#}); kept full original");
             notes.push(format!("{}: {reason}", input.key));
-            return Ok(RenderedArticleResult {
-                final_title: input.title.clone(),
-                final_markdown: path_a_md,
-                final_pages: source_pages,
-                source_pages,
-                path_used: "fallback_original".into(),
+            return finish_path_a(
+                "fallback_original",
                 reason,
-                extraction: Some(parsed_extract),
-            });
+                Some(parsed_extract),
+                notes,
+                img_fetcher,
+            );
         }
     };
 
     let title_2 = extract_markdown_h1(&draft_2).unwrap_or_else(|| input.title.clone());
-    let pages_2 = render_document(
+    let pages_2 = render_document_with_options(
         &title_2,
         DocCategory::Reading,
         DocKind::Markdown,
         &draft_2,
         input.canonical_url.as_deref(),
+        &HashMap::new(),
+        &reader_cfg.math_command,
     )?
     .len()
     .max(1);
@@ -925,17 +1061,41 @@ pub fn keep_or_condense_article(
     );
 
     if failures_2.is_empty() {
-        let final_md = attach_bookmark_note_if_needed(&draft_2, input.bookmarked_note.as_deref());
+        let with_note = attach_bookmark_note_if_needed(&draft_2, input.bookmarked_note.as_deref());
+        let (final_md, figures) = collect_article_figures(
+            &with_note,
+            &input.media,
+            Some(&parsed_extract.figures),
+            CONTENT_WIDTH,
+            notes,
+            img_fetcher,
+        );
+        let final_pages = if figures.is_empty() && final_md == draft_2 {
+            pages_2
+        } else {
+            render_document_with_options(
+                &title_2,
+                DocCategory::Reading,
+                DocKind::Markdown,
+                &final_md,
+                input.canonical_url.as_deref(),
+                &figures,
+                &reader_cfg.math_command,
+            )?
+            .len()
+            .max(1)
+        };
         return Ok(RenderedArticleResult {
             final_title: title_2,
             final_markdown: final_md,
-            final_pages: pages_2,
+            final_pages,
             source_pages,
             path_used: "condensed".into(),
             reason: format!(
-                "condensed from {source_pages} pages to {pages_2} pages (after 1 verifier retry)"
+                "condensed from {source_pages} pages to {final_pages} pages (after 1 verifier retry)"
             ),
             extraction: Some(parsed_extract),
+            figures,
         });
     }
 
@@ -945,15 +1105,13 @@ pub fn keep_or_condense_article(
         failures_2.join("; ")
     );
     notes.push(format!("{}: {reason}", input.key));
-    Ok(RenderedArticleResult {
-        final_title: input.title.clone(),
-        final_markdown: path_a_md,
-        final_pages: source_pages,
-        source_pages,
-        path_used: "fallback_original".into(),
+    finish_path_a(
+        "fallback_original",
         reason,
-        extraction: Some(parsed_extract),
-    })
+        Some(parsed_extract),
+        notes,
+        img_fetcher,
+    )
 }
 
 fn attach_bookmark_note_if_needed(condensed_md: &str, bookmark_note: Option<&str>) -> String {
@@ -2179,6 +2337,171 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_fetches_all_surviving_path_a_figures_and_only_referenced_extracted_path_b_figures()
+    {
+        use image::codecs::png::PngEncoder;
+        use image::{ExtendedColorType, ImageEncoder};
+        use std::cell::RefCell;
+
+        let make_png = |w: u32, h: u32| -> Vec<u8> {
+            let mut rgb = vec![200u8; (w * h * 3) as usize];
+            for (i, px) in rgb.iter_mut().enumerate() {
+                *px = ((i * 37) % 255) as u8;
+            }
+            let mut out = Vec::new();
+            PngEncoder::new(&mut out)
+                .write_image(&rgb, w, h, ExtendedColorType::Rgb8)
+                .unwrap();
+            out
+        };
+        let valid_png = make_png(320, 240);
+        let tiny_png = make_png(64, 64);
+        let hits: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let mut fetcher = |url: &str| -> Result<Vec<u8>> {
+            hits.borrow_mut().push(url.to_string());
+            if url.contains("tiny") {
+                Ok(tiny_png.clone())
+            } else {
+                Ok(valid_png.clone())
+            }
+        };
+
+        // 1. Path A: keeps good0, filters tiny1 after decode (replacing with caption), skips /ads/ URL without fetch.
+        let mut notes_a = Vec::new();
+        let input_a = ExpandedArticleInput {
+            key: "url:https://example.com/a".into(),
+            source_badge: "BLOG".into(),
+            title: "Path A Figures".into(),
+            author: None,
+            published: None,
+            canonical_url: Some("https://example.com/a".into()),
+            bookmarked_note: None,
+            cleaned_md:
+                "Intro.\n\n![Throughput chart](fig:0)\n\n![Tiny icon](fig:1)\n\n![Ad](fig:2)".into(),
+            media: vec![
+                MediaRef {
+                    url: "https://example.com/img/good0.png".into(),
+                    alt: Some("Throughput chart".into()),
+                    width: None,
+                    height: None,
+                },
+                MediaRef {
+                    url: "https://example.com/img/tiny1.png".into(),
+                    alt: Some("Tiny icon".into()),
+                    width: None,
+                    height: None,
+                },
+                MediaRef {
+                    url: "https://example.com/ads/banner.png".into(),
+                    alt: Some("Ad".into()),
+                    width: None,
+                    height: None,
+                },
+            ],
+            is_partial: false,
+        };
+        let res_a = keep_or_condense_article_with_fetcher(
+            &input_a,
+            &ReaderConfig::default(),
+            "",
+            &dummy_writer_bot(),
+            None,
+            &mut notes_a,
+            &mut fetcher,
+        )
+        .unwrap();
+        assert_eq!(res_a.path_used, "kept_original");
+        assert!(res_a.figures.contains_key("fig:0"));
+        assert_eq!(res_a.figures.len(), 1);
+        assert!(res_a.final_markdown.contains("![Throughput chart](fig:0)"));
+        assert!(res_a.final_markdown.contains("*Tiny icon*"));
+
+        // 2. Path B: extraction lists [0, 1], condensed_md references fig:1 (and unextracted fig:2 stays out) -> ONLY fig:1 is fetched!
+        let mut long_md = build_six_page_article_markdown();
+        long_md
+            .push_str("\n\n![Latency cdf](fig:0)\n\n![Compaction tiers](fig:1)\n\n![Photo](fig:2)");
+        let input_b = ExpandedArticleInput {
+            key: "url:https://brooker.co.za/blog/figs".into(),
+            source_badge: "BROOKER".into(),
+            title: "Six Page With Figures".into(),
+            author: Some("Marc Brooker".into()),
+            published: Some("2026-12-04".into()),
+            canonical_url: Some("https://brooker.co.za/blog/figs".into()),
+            bookmarked_note: None,
+            cleaned_md: long_md,
+            media: vec![
+                MediaRef {
+                    url: "https://brooker.co.za/img/fig0.png".into(),
+                    alt: Some("Latency cdf".into()),
+                    width: Some(640),
+                    height: Some(400),
+                },
+                MediaRef {
+                    url: "https://brooker.co.za/img/fig1.png".into(),
+                    alt: Some("Compaction tiers".into()),
+                    width: Some(640),
+                    height: Some(400),
+                },
+                MediaRef {
+                    url: "https://brooker.co.za/img/fig2.png".into(),
+                    alt: Some("Photo".into()),
+                    width: Some(640),
+                    height: Some(400),
+                },
+            ],
+            is_partial: false,
+        };
+        let step = Rc::new(Cell::new(0usize));
+        let step_m = Rc::clone(&step);
+        let mut notes_b = Vec::new();
+        let res_b = with_mock(
+            move |_bot, _req| {
+                let idx = step_m.get();
+                step_m.set(idx + 1);
+                if idx == 0 {
+                    Ok(r#"{
+                        "key_details": ["p99 latency fell from 41 ms to 9 ms at 50,000 writes/s"],
+                        "quotes": [{"text": "Compaction isn't free — every background merge competes with foreground reads.", "by": "Marc Brooker", "why": "key"}],
+                        "figures": [0, 1]
+                    }"#.into())
+                } else {
+                    Ok("# Six Page With Figures\n\n\
+                        *BROOKER · Marc Brooker · condensed from 6 pages*\n\n\
+                        ## Key points\n\n\
+                        - Production p99 latency fell from 41 ms to 9 ms at 50,000 writes/s.\n\n\
+                        ![Compaction tiers](fig:1)\n\n\
+                        > \"Compaction isn't free — every background merge competes with foreground reads.\"\n\
+                        > — Marc Brooker\n\n\
+                        Source: https://brooker.co.za/blog/figs"
+                        .into())
+                }
+            },
+            || {
+                keep_or_condense_article_with_fetcher(
+                    &input_b,
+                    &ReaderConfig::default(),
+                    "",
+                    &dummy_writer_bot(),
+                    None,
+                    &mut notes_b,
+                    &mut fetcher,
+                )
+                .unwrap()
+            },
+        );
+        assert_eq!(res_b.path_used, "condensed");
+        assert_eq!(res_b.figures.keys().collect::<Vec<_>>(), vec!["fig:1"]);
+        assert_eq!(
+            *hits.borrow(),
+            vec![
+                "https://example.com/img/good0.png",
+                "https://example.com/img/tiny1.png",
+                "https://brooker.co.za/img/fig1.png",
+            ]
+        );
+    }
+
+    #[test]
     fn x_timeline_brief_mode_expands_article_verifies_quotes_retries_and_updates_since_id() {
         use crate::reader::x::{save_x_token, with_x_http_mock, XTokenFile};
 
@@ -2206,7 +2529,7 @@ mod tests {
             &XTokenFile {
                 access_token: "tok_brief_test".into(),
                 refresh_token: "ref_brief_test".into(),
-                expires_at_epoch: now_epoch + 7200,
+                expires_at_epoch: Utc::now().timestamp() + 7200,
                 user_id: "888".into(),
                 username: "kaivalya".into(),
                 scope: "tweet.read users.read offline.access".into(),
@@ -2356,7 +2679,7 @@ mod tests {
             &XTokenFile {
                 access_token: "tok_fb".into(),
                 refresh_token: "ref_fb".into(),
-                expires_at_epoch: now_epoch + 7200,
+                expires_at_epoch: Utc::now().timestamp() + 7200,
                 user_id: "888".into(),
                 username: "kaivalya".into(),
                 scope: "tweet.read users.read offline.access".into(),

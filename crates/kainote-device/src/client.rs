@@ -825,6 +825,7 @@ mod tests {
                                 serde_json::to_vec(&HealthResponse {
                                     status: "ok".into(),
                                     server_time: server_now,
+                                    protocol_version: kainote_protocol::PROTOCOL_VERSION,
                                 })
                                 .unwrap(),
                             )
@@ -967,6 +968,7 @@ mod tests {
                             let body = serde_json::to_vec(&HealthResponse {
                                 status: "ok".into(),
                                 server_time: local_unix_secs() + 600,
+                                protocol_version: kainote_protocol::PROTOCOL_VERSION,
                             })
                             .unwrap();
                             let hdr = format!(
@@ -1060,6 +1062,7 @@ mod tests {
                             let resp = serde_json::to_vec(&HealthResponse {
                                 status: "ok".into(),
                                 server_time: server_now,
+                                protocol_version: kainote_protocol::PROTOCOL_VERSION,
                             })
                             .unwrap();
                             let hdr = format!(

@@ -537,10 +537,7 @@ fn extract_inline_quotes(text: &str, exempt_full_article_ref: bool) -> Vec<Strin
             let mut close_pos = None;
             let mut j = start;
             while j < chars.len() {
-                if chars[j] == expected_close
-                    || (ch == '\u{201C}' && chars[j] == '"')
-                    || (ch == '"' && chars[j] == '\u{201D}')
-                {
+                if chars[j] == expected_close {
                     close_pos = Some(j);
                     break;
                 }

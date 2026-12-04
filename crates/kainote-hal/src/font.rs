@@ -30,6 +30,7 @@ pub struct TextRenderer {
     serif_bold: Option<Rc<Font>>,
     serif_italic: Option<Rc<Font>>,
     mono: Option<Rc<Font>>,
+    math: Option<Rc<Font>>,
     glyph_cache: RefCell<HashMap<GlyphKey, (Metrics, Vec<u8>)>>,
     advance_cache: RefCell<HashMap<GlyphKey, f32>>,
 }
@@ -159,6 +160,11 @@ impl TextRenderer {
             ("/System/Library/Fonts/Supplemental/Andale Mono.ttf", 0),
         ]);
         let mono = load_first(&mono_paths);
+        let math = load_first(&[
+            ("/System/Library/Fonts/Supplemental/STIXTwoMath.otf", 0),
+            ("/System/Library/Fonts/Supplemental/STIXGeneral.otf", 0),
+            ("/usr/share/fonts/opentype/stix/STIXTwoMath-Regular.otf", 0),
+        ]);
 
         Self {
             sans,
@@ -167,6 +173,7 @@ impl TextRenderer {
             serif_bold,
             serif_italic,
             mono,
+            math,
             glyph_cache: RefCell::new(HashMap::with_capacity(512)),
             advance_cache: RefCell::new(HashMap::with_capacity(512)),
         }
@@ -195,6 +202,18 @@ impl TextRenderer {
         }
     }
 
+    #[inline]
+    fn resolve_char_font<'a>(&'a self, primary: &'a Font, ch: char) -> &'a Font {
+        if primary.lookup_glyph_index(ch) == 0 {
+            if let Some(ref mf) = self.math {
+                if mf.lookup_glyph_index(ch) != 0 {
+                    return mf;
+                }
+            }
+        }
+        primary
+    }
+
     pub fn measure_width(&self, text: &str, size_px: f32, style: FontStyle) -> f32 {
         if let Some(font) = self.font_for(style) {
             let size_key = (size_px * 2.0).round() as u16;
@@ -206,7 +225,8 @@ impl TextRenderer {
             let mut width = 0.0f32;
             let mut prev = None;
             for ch in text.chars() {
-                if check_kern {
+                let ch_font = self.resolve_char_font(font, ch);
+                if check_kern && std::ptr::eq(ch_font, font) {
                     if let Some(p) = prev {
                         if let Some(kern) = font.horizontal_kern(p, ch, size_px) {
                             width += kern;
@@ -215,9 +235,13 @@ impl TextRenderer {
                 }
                 let adv = *adv_cache
                     .entry((style, size_key, ch))
-                    .or_insert_with(|| font.metrics(ch, size_px).advance_width);
+                    .or_insert_with(|| ch_font.metrics(ch, size_px).advance_width);
                 width += adv;
-                prev = Some(ch);
+                prev = if std::ptr::eq(ch_font, font) {
+                    Some(ch)
+                } else {
+                    None
+                };
             }
             width
         } else {
@@ -261,7 +285,8 @@ impl TextRenderer {
 
             let check_kern = style != FontStyle::Mono;
             for ch in text.chars() {
-                if check_kern {
+                let ch_font = self.resolve_char_font(font, ch);
+                if check_kern && std::ptr::eq(ch_font, font) {
                     if let Some(p) = prev {
                         if let Some(kern) = font.horizontal_kern(p, ch, size_px) {
                             pen_x += kern;
@@ -271,7 +296,7 @@ impl TextRenderer {
                 let key = (style, size_key, ch);
                 let (metrics, bitmap) = cache
                     .entry(key)
-                    .or_insert_with(|| font.rasterize(ch, size_px));
+                    .or_insert_with(|| ch_font.rasterize(ch, size_px));
 
                 let gx = pen_x.round() as i32 + metrics.xmin;
                 let gy = baseline_y.round() as i32 - metrics.height as i32 - metrics.ymin;
@@ -303,7 +328,11 @@ impl TextRenderer {
                     }
                 }
                 pen_x += metrics.advance_width;
-                prev = Some(ch);
+                prev = if std::ptr::eq(ch_font, font) {
+                    Some(ch)
+                } else {
+                    None
+                };
             }
             if max_x > min_x && max_y > min_y {
                 canvas.mark_dirty(Rect::new(min_x, min_y, max_x - min_x, max_y - min_y));

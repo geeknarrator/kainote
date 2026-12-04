@@ -10,6 +10,9 @@ pub const DISPLAY_HEIGHT: u32 = 1872;
 /// Default companion daemon port.
 pub const DEFAULT_PORT: u16 = 8787;
 
+/// Wire protocol version between `kainote-daemon` and `kainote-device`.
+pub const PROTOCOL_VERSION: u32 = 2;
+
 /// X coordinate separating main document text from the right-hand handwritten note & reply margin.
 pub const MARGIN_DIVIDER_X: u32 = 956;
 
@@ -188,6 +191,9 @@ pub enum BlockKind {
     ListItem,
     BlockQuote,
     Rule,
+    Figure,
+    Table,
+    Math,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -520,11 +526,17 @@ pub struct ArchiveDocRequest {
     pub archived: bool,
 }
 
+fn default_protocol_version() -> u32 {
+    PROTOCOL_VERSION
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub status: String,
     #[serde(default)]
     pub server_time: i64,
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
 }
 
 #[cfg(test)]
@@ -611,5 +623,19 @@ mod tests {
         let roundtripped: DocSummary = serde_json::from_str(&encoded).unwrap();
         assert_eq!(roundtripped.category, DocCategory::Reading);
         assert_eq!(roundtripped.source.as_deref(), Some("X BOOKMARK"));
+    }
+
+    #[test]
+    fn protocol_v2_and_phase4_block_kinds_roundtrip() {
+        assert_eq!(PROTOCOL_VERSION, 2);
+        let legacy_health: HealthResponse =
+            serde_json::from_str(r#"{"status":"ok","server_time":1700000000}"#).unwrap();
+        assert_eq!(legacy_health.protocol_version, PROTOCOL_VERSION);
+
+        for kind in [BlockKind::Figure, BlockKind::Table, BlockKind::Math] {
+            let json = serde_json::to_string(&kind).unwrap();
+            let back: BlockKind = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, kind);
+        }
     }
 }

@@ -49,15 +49,11 @@ impl RgbCanvas {
     }
 
     fn encode_png(&self) -> Result<Vec<u8>> {
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        use image::{ExtendedColorType, ImageEncoder};
         let mut out = Vec::new();
-        {
-            let mut enc = png::Encoder::new(&mut out, IMG_W, IMG_H);
-            enc.set_color(png::ColorType::Rgb);
-            enc.set_depth(png::BitDepth::Eight);
-            enc.set_compression(png::Compression::Fast);
-            let mut writer = enc.write_header()?;
-            writer.write_image_data(&self.buf)?;
-        }
+        PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive)
+            .write_image(&self.buf, IMG_W, IMG_H, ExtendedColorType::Rgb8)?;
         Ok(out)
     }
 }

@@ -4,6 +4,8 @@ use std::io::Cursor;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ExtendedColorType, ImageEncoder, ImageFormat, ImageReader};
 use kainote_protocol::{
     AnnotatedItem, BlockAnchor, DocManifest, InlineReply, PageMeta, Rect, ReviewExport,
     ReviewSubmission, Stamp, StampKind, Stroke, ToolKind,
@@ -202,28 +204,12 @@ pub fn match_rect_to_anchor<'a>(rect: Rect, page: &'a PageMeta) -> Option<&'a Bl
 
 pub fn decode_grayscale_png(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let decoder = png::Decoder::new(Cursor::new(bytes));
-    let mut reader = decoder.read_info().context("png decode header failed")?;
-    let mut buf = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf)?;
-    let raw = &buf[..info.buffer_size()];
-    let gray = match info.color_type {
-        png::ColorType::Grayscale => raw.to_vec(),
-        png::ColorType::Rgb => raw
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|c| ((c[0] as u16 + c[1] as u16 + c[2] as u16) / 3) as u8)
-            .collect(),
-        png::ColorType::Rgba => raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| ((c[0] as u16 + c[1] as u16 + c[2] as u16) / 3) as u8)
-            .collect(),
-        _ => vec![255u8; (info.width * info.height) as usize],
-    };
-    Ok((info.width, info.height, gray))
+    let luma = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png)
+        .decode()
+        .context("png decode failed")?
+        .into_luma8();
+    let (w, h) = luma.dimensions();
+    Ok((w, h, luma.into_raw()))
 }
 
 /// Renders an RGB crop PNG with grayscale document underneath, translucent golden-yellow
@@ -274,14 +260,9 @@ pub fn render_annotated_crop_png_bytes(
     }
 
     let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(Cursor::new(&mut out), cw, ch);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header()?;
-        writer.write_image_data(&rgb)?;
-    }
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive)
+        .write_image(&rgb, cw, ch, ExtendedColorType::Rgb8)
+        .context("crop png encode failed")?;
     Ok(out)
 }
 
@@ -385,14 +366,9 @@ pub fn render_annotated_crop_png_for_ai(
     }
 
     let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(Cursor::new(&mut out), out_w, out_h);
-        encoder.set_color(png::ColorType::Rgb);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header()?;
-        writer.write_image_data(&small)?;
-    }
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive)
+        .write_image(&small, out_w, out_h, ExtendedColorType::Rgb8)
+        .context("ai crop png encode failed")?;
     Ok(out)
 }
 

@@ -439,6 +439,7 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
             &HealthResponse {
                 status: "ok".into(),
                 server_time: Utc::now().timestamp(),
+                protocol_version: kainote_protocol::PROTOCOL_VERSION,
             },
         );
     }
