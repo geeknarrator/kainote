@@ -77,6 +77,14 @@ enum ReaderCommand {
 }
 
 #[derive(Subcommand)]
+enum XCommand {
+    /// Authenticate with X via OAuth 2.0 PKCE and enable x_bookmarks / x_timeline sources
+    Login,
+    /// Remove stored X OAuth tokens (x_token.json)
+    Logout,
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Start the HTTP companion daemon and background reader scheduler
     Serve {
@@ -117,6 +125,11 @@ enum Command {
     Reader {
         #[command(subcommand)]
         cmd: ReaderCommand,
+    },
+    /// Manage X API OAuth 2.0 PKCE authentication (`login` / `logout`)
+    X {
+        #[command(subcommand)]
+        cmd: XCommand,
     },
     /// List documents in the inbox and their status
     List {
@@ -185,7 +198,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let data_dir = cli.data_dir.unwrap_or_else(Store::default_data_dir);
     let store = Store::open(data_dir.clone())?;
-    let cfg = AppConfig::load_or_create(&data_dir)?;
+    let mut cfg = AppConfig::load_or_create(&data_dir)?;
 
     match cli.cmd {
         Command::Serve {
@@ -337,6 +350,21 @@ fn main() -> Result<()> {
             }
             ReaderCommand::Status => {
                 print!("{}", format_reader_status(&data_dir)?);
+                Ok(())
+            }
+        },
+        Command::X { cmd } => match cmd {
+            XCommand::Login => {
+                let tok = crate::reader::x::x_login(&data_dir, &mut cfg)?;
+                println!("Logged in to X as @{} (id: {}).", tok.username, tok.user_id);
+                Ok(())
+            }
+            XCommand::Logout => {
+                if crate::reader::x::x_logout(&data_dir)? {
+                    println!("Removed X OAuth token.");
+                } else {
+                    println!("No X OAuth token found.");
+                }
                 Ok(())
             }
         },

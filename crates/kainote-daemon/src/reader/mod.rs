@@ -4,6 +4,7 @@ pub mod prompts;
 pub mod sources;
 pub mod state;
 pub mod verify;
+pub mod x;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

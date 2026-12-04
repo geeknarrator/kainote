@@ -24,7 +24,10 @@ use super::extract::{
 use super::prompts::{load_prompt, render_prompt, PromptKind};
 use super::sources::{collect_arxiv, collect_rss, collect_search, expand_arxiv_html};
 use super::state::{source_config_id, ReaderStateFile};
-use super::verify::{parse_json_loose, sanitize_extraction, verify_condensed, ExtractionResult};
+use super::verify::{
+    parse_json_loose, sanitize_extraction, verify_brief, verify_condensed, ExtractionResult,
+};
+use super::x::{collect_x_bookmarks, collect_x_timeline, x_token_path, DEFAULT_X_API_BASE};
 
 #[derive(Debug, Clone, Default)]
 pub struct ReaderRunOptions {
@@ -142,6 +145,8 @@ pub(crate) fn run_reader_pipeline_at(
     let mut report = ReaderRunReport::default();
     let mut raw_candidates: Vec<Candidate> = Vec::new();
     let mut ran_any_source = false;
+    let mut pending_since_ids: Vec<(String, String)> = Vec::new();
+    let mut timeline_brief_enabled = false;
 
     // 3 & 4. Determine due enabled sources and collect candidates.
     for (idx, source) in cfg.reader.sources.iter().enumerate() {
@@ -164,9 +169,45 @@ pub(crate) fn run_reader_pipeline_at(
 
         match source.kind {
             ReaderSourceKind::XBookmarks | ReaderSourceKind::XTimeline => {
-                report
-                    .notes
-                    .push("X source skipped (not logged in)".to_string());
+                if !x_token_path(data_dir).exists() {
+                    report
+                        .notes
+                        .push("X source skipped (not logged in)".to_string());
+                } else {
+                    ran_any_source = true;
+                    let cid = cfg.reader.x_client_id.as_deref();
+                    let lim = limit.unwrap_or(50);
+                    let res = if source.kind == ReaderSourceKind::XBookmarks {
+                        collect_x_bookmarks(data_dir, cid, lim, &state, DEFAULT_X_API_BASE)
+                    } else {
+                        if source
+                            .mode
+                            .as_deref()
+                            .is_none_or(|m| m.trim().eq_ignore_ascii_case("brief"))
+                        {
+                            timeline_brief_enabled = true;
+                        }
+                        let since = state.since_id.get(&sid).map(String::as_str);
+                        collect_x_timeline(data_dir, cid, since, lim, DEFAULT_X_API_BASE)
+                    };
+                    state.last_run.insert(sid.clone(), now_epoch);
+                    match res {
+                        Ok((items, newest)) => {
+                            state.last_error.remove(&sid);
+                            if source.kind == ReaderSourceKind::XTimeline {
+                                if let Some(nid) = newest {
+                                    pending_since_ids.push((sid.clone(), nid));
+                                }
+                            }
+                            raw_candidates.extend(items);
+                        }
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            state.last_error.insert(sid.clone(), msg.clone());
+                            report.notes.push(format!("source `{sid}` failed: {msg}"));
+                        }
+                    }
+                }
             }
             ReaderSourceKind::Rss => {
                 ran_any_source = true;
@@ -253,10 +294,14 @@ pub(crate) fn run_reader_pipeline_at(
 
     if unseen.is_empty() {
         if !opts.dry_run && ran_any_source {
+            for (sid, nid) in pending_since_ids {
+                state.since_id.insert(sid, nid);
+            }
             state.save(data_dir)?;
         }
         if opts.dry_run {
-            report.dry_run_output = Some(format_dry_run_report(&[], &[], None, &report.notes));
+            report.dry_run_output =
+                Some(format_dry_run_report(&[], &[], None, None, &report.notes));
         }
         return Ok(report);
     }
@@ -299,14 +344,27 @@ pub(crate) fn run_reader_pipeline_at(
         }
 
         let mut triaged_article_count = 0usize;
+        let mut timeline_article_count = 0usize;
         let max_articles = cfg.reader.max_articles_per_run.max(1);
         for cand in &needs_triage {
+            let is_tl_brief = timeline_brief_enabled && cand.source == "X TIMELINE";
             if let Some(d) = decision_by_key.get(cand.key.as_str()) {
                 let verdict_norm = d.verdict.trim().to_ascii_lowercase();
-                if verdict_norm == "article" && triaged_article_count < max_articles {
+                let under_tl_cap = !is_tl_brief || timeline_article_count < 3;
+                if verdict_norm == "article" && triaged_article_count < max_articles && under_tl_cap
+                {
                     triaged_article_count += 1;
+                    if is_tl_brief {
+                        timeline_article_count += 1;
+                    }
                     picked_articles.push(cand.clone());
                     report.triage_verdicts.push((*d).clone());
+                } else if verdict_norm == "article" && is_tl_brief {
+                    report.triage_verdicts.push(TriageVerdict {
+                        key: cand.key.clone(),
+                        verdict: "brief".into(),
+                        why: "included in brief (article cap reached)".into(),
+                    });
                 } else if verdict_norm == "article" {
                     report.triage_verdicts.push(TriageVerdict {
                         key: cand.key.clone(),
@@ -328,6 +386,7 @@ pub(crate) fn run_reader_pipeline_at(
 
     // In `--dry-run`, render only the first picked article for prompt tuning and push nothing.
     let mut dry_run_first_article: Option<DryRunArticlePreview> = None;
+    let mut expanded_titles: HashMap<String, String> = HashMap::new();
     let to_process = if opts.dry_run {
         picked_articles.into_iter().take(1).collect::<Vec<_>>()
     } else {
@@ -353,6 +412,7 @@ pub(crate) fn run_reader_pipeline_at(
             gate,
             &mut report.notes,
         )?;
+        expanded_titles.insert(cand.key.clone(), rendered.final_title.clone());
 
         if opts.dry_run {
             let outcome = ArticleRunOutcome {
@@ -418,14 +478,55 @@ pub(crate) fn run_reader_pipeline_at(
         report.pushed_docs.push(push_resp.summary);
     }
 
+    let dry_run_brief = if timeline_brief_enabled {
+        let keep_keys: std::collections::HashSet<&str> = report
+            .triage_verdicts
+            .iter()
+            .filter(|v| {
+                matches!(
+                    v.verdict.trim().to_ascii_lowercase().as_str(),
+                    "article" | "brief"
+                )
+            })
+            .map(|v| v.key.as_str())
+            .collect();
+        let brief_cands: Vec<&Candidate> = unseen
+            .iter()
+            .filter(|c| c.source == "X TIMELINE" && keep_keys.contains(c.key.as_str()))
+            .collect();
+        if brief_cands.is_empty() {
+            None
+        } else {
+            let mut bctx = BriefRunCtx {
+                store,
+                data_dir,
+                reader_cfg: &cfg.reader,
+                prompts_dir: &prompts_dir,
+                writer_bot: &writer_bot,
+                gate,
+                dry_run: opts.dry_run,
+                now_epoch,
+                state: &mut state,
+                report: &mut report,
+            };
+            process_x_brief(&brief_cands, &expanded_titles, &mut bctx)?
+        }
+    } else {
+        None
+    };
+
     if opts.dry_run {
         report.dry_run_output = Some(format_dry_run_report(
             &unseen,
             &report.triage_verdicts,
             dry_run_first_article.as_ref(),
+            dry_run_brief.as_deref(),
             &report.notes,
         ));
     } else if ran_any_source {
+        for (sid, nid) in pending_since_ids {
+            state.since_id.insert(sid, nid);
+        }
         state.save(data_dir)?;
     }
 
@@ -1263,6 +1364,7 @@ fn format_dry_run_report(
     candidates: &[Candidate],
     verdicts: &[TriageVerdict],
     first_article: Option<&DryRunArticlePreview>,
+    brief_md: Option<&str>,
     notes: &[String],
 ) -> String {
     let mut out = String::new();
@@ -1315,6 +1417,183 @@ fn format_dry_run_report(
         out.push('\n');
     }
 
+    if let Some(b_md) = brief_md {
+        out.push_str("\n=== X BRIEF PREVIEW ===\n");
+        out.push_str(b_md);
+        out.push('\n');
+    }
+
+    out
+}
+
+struct BriefRunCtx<'a> {
+    store: &'a Store,
+    data_dir: &'a Path,
+    reader_cfg: &'a ReaderConfig,
+    prompts_dir: &'a str,
+    writer_bot: &'a BotConfig,
+    gate: Option<&'a ReaderBotGate>,
+    dry_run: bool,
+    now_epoch: i64,
+    state: &'a mut ReaderStateFile,
+    report: &'a mut ReaderRunReport,
+}
+
+fn process_x_brief(
+    brief_cands: &[&Candidate],
+    expanded_titles: &HashMap<String, String>,
+    ctx: &mut BriefRunCtx<'_>,
+) -> Result<Option<String>> {
+    let date_str = chrono::DateTime::<Utc>::from_timestamp(ctx.now_epoch, 0)
+        .unwrap_or_else(Utc::now)
+        .format("%Y-%m-%d")
+        .to_string();
+    let title = format!("X brief — {date_str}");
+    let interests = if ctx.reader_cfg.interests.is_empty() {
+        "Systems engineering, databases, and AI research".to_string()
+    } else {
+        ctx.reader_cfg.interests.join("; ")
+    };
+    let posts_jsonl = brief_cands
+        .iter()
+        .map(|c| {
+            let mut obj = json!({"handle": c.author.as_deref().unwrap_or("@x_user"), "text": c.text, "published": c.published});
+            if let Some(exp) = expanded_titles.get(&c.key) {
+                obj["expanded_article_title"] = json!(exp);
+            }
+            serde_json::to_string(&obj).unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let posts_src = brief_cands
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let tmpl = load_prompt(ctx.prompts_dir, ctx.data_dir, PromptKind::Brief)?;
+    let base_prompt = render_prompt(
+        &tmpl,
+        &[
+            ("interests", &interests),
+            ("date", &date_str),
+            ("posts", &posts_jsonl),
+        ],
+    );
+
+    let (mut cur_prompt, mut chosen, mut last_err) = (base_prompt.clone(), None, String::new());
+    for attempt in 0..2 {
+        let req = BotRequest {
+            system: "",
+            prompt: &cur_prompt,
+            images: &[],
+            search: None,
+            max_output_tokens: 4096,
+        };
+        match call_bot(ctx.gate, ctx.writer_bot, &req) {
+            Ok(draft) => {
+                let fails = verify_brief(&draft, &posts_src);
+                if fails.is_empty() {
+                    let msg = if attempt == 0 {
+                        "verified X brief"
+                    } else {
+                        "verified X brief (after 1 retry)"
+                    };
+                    chosen = Some((draft, "brief".to_string(), msg.to_string()));
+                    break;
+                }
+                last_err = format!("brief verifier failed twice ({})", fails.join("; "));
+                let bullets = fails
+                    .iter()
+                    .map(|f| format!("- {f}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                cur_prompt = format!("{base_prompt}\n\nPREVIOUS BRIEF FAILED VERIFICATION — FIX EVERY ITEM BELOW:\n{bullets}");
+            }
+            Err(e) => {
+                last_err = format!("brief bot call failed ({e:#})");
+                break;
+            }
+        }
+    }
+    let (final_md, path_used, reason) = chosen.unwrap_or_else(|| {
+        let r = format!("{last_err}; used verbatim digest");
+        ctx.report.notes.push(r.clone());
+        (
+            build_verbatim_brief(&title, brief_cands, expanded_titles),
+            "fallback_brief".into(),
+            r,
+        )
+    });
+
+    let pages = render_document(
+        &title,
+        DocCategory::Reading,
+        DocKind::Markdown,
+        &final_md,
+        None,
+    )?
+    .len()
+    .max(1);
+    let mut outcome = ArticleRunOutcome {
+        key: format!("x_brief:{date_str}"),
+        title: title.clone(),
+        source: "X BRIEF".into(),
+        path: path_used.clone(),
+        pages,
+        source_pages: pages,
+        partial: false,
+        doc_id: None,
+        reason: reason.clone(),
+    };
+    if ctx.dry_run {
+        ctx.report.outcomes.push(outcome);
+        return Ok(Some(final_md));
+    }
+
+    let push_resp = ctx.store.push_doc(PushDocRequest {
+        title: title.clone(),
+        category: DocCategory::Reading,
+        kind: DocKind::Markdown,
+        content: final_md,
+        source_path: None,
+        source_url: None,
+        author: None,
+        source: Some("X BRIEF".into()),
+    })?;
+    for c in brief_cands {
+        ctx.state.mark_seen(c.key.clone(), ctx.now_epoch);
+    }
+    ctx.state.record_outcome(format!(
+        "{title} (X BRIEF) -> {path_used} ({} pages) — {reason}",
+        push_resp.page_count
+    ));
+    ctx.state.save(ctx.data_dir)?;
+    outcome.pages = push_resp.page_count;
+    outcome.doc_id = Some(push_resp.id);
+    ctx.report.outcomes.push(outcome);
+    ctx.report.pushed_docs.push(push_resp.summary);
+    Ok(None)
+}
+
+fn build_verbatim_brief(
+    title: &str,
+    brief_cands: &[&Candidate],
+    expanded_titles: &HashMap<String, String>,
+) -> String {
+    let mut out = format!("# {title}\n\n## Timeline digest");
+    for c in brief_cands {
+        let raw_h = c.author.as_deref().unwrap_or("@x_user");
+        let handle = if raw_h.starts_with('@') {
+            raw_h.to_string()
+        } else {
+            format!("@{raw_h}")
+        };
+        let clean = c.text.replace("https://", "").replace("http://", "");
+        out.push_str(&format!("\n\n**{handle}** — {}", clean.trim()));
+        if let Some(exp) = expanded_titles.get(&c.key) {
+            out.push_str(&format!(" → Full article: \"{exp}\""));
+        }
+    }
     out
 }
 
@@ -1897,5 +2176,235 @@ mod tests {
         server_handle.join().unwrap();
         // Best-effort cleanup of temporary test directory.
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn x_timeline_brief_mode_expands_article_verifies_quotes_retries_and_updates_since_id() {
+        use crate::reader::x::{save_x_token, with_x_http_mock, XTokenFile};
+
+        const TIMELINE_P1: &str = include_str!("../../tests/fixtures/reader/x_timeline_page1.json");
+        let tmp = std::env::temp_dir().join(format!("kainote_xbrief_e2e_{}", Uuid::new_v4()));
+        let store = Store::open(tmp.clone()).unwrap();
+
+        let mut cfg = AppConfig::load_or_create(&tmp).unwrap();
+        cfg.reader.sources = vec![ReaderSourceConfig {
+            kind: ReaderSourceKind::XTimeline,
+            name: None,
+            every: Some("6h".into()),
+            limit: Some(50),
+            enabled: true,
+            url: None,
+            categories: Vec::new(),
+            query: None,
+            mode: Some("brief".into()),
+        }];
+        cfg.save(&tmp).unwrap();
+
+        let now_epoch = 1_796_385_600i64; // 2026-12-04T12:00:00Z
+        save_x_token(
+            &tmp,
+            &XTokenFile {
+                access_token: "tok_brief_test".into(),
+                refresh_token: "ref_brief_test".into(),
+                expires_at_epoch: now_epoch + 7200,
+                user_id: "888".into(),
+                username: "kaivalya".into(),
+                scope: "tweet.read users.read offline.access".into(),
+            },
+        )
+        .unwrap();
+
+        // 1. `--dry-run` previews both expanded article and X brief without pushing or updating since_id!
+        let dry_rep = with_x_http_mock(
+            |_method, url, _bearer, _form| {
+                assert!(url.contains("/2/users/888/timelines/reverse_chronological"));
+                assert!(!url.contains("since_id="));
+                Ok(TIMELINE_P1.to_string())
+            },
+            || {
+                with_mock(
+                    |_bot, req| {
+                        assert!(req.search.is_none());
+                        if req.prompt.contains("Reply with JSON only") {
+                            Ok(r#"[
+                                {"key":"x:19101","verdict":"article","why":"WAL group commit benchmarks"},
+                                {"key":"x:19102","verdict":"brief","why":"hash join spill latency"},
+                                {"key":"x:19103","verdict":"brief","why":"io_uring buffer rings"},
+                                {"key":"x:19104","verdict":"skip","why":"crypto spam"}
+                            ]"#
+                            .into())
+                        } else {
+                            Ok("# X brief — 2026-12-04\n\n## Storage & Kernel\n\n**@SystemsAda** — Group commit cut p99 latency to 6.4 ms at 80k commits/s. → Full article: \"Deterministic WAL Group Commit in Rust Storage Engines\"\n\n**@QueryPlannerDan** — Adaptive hash joins cut p99 query time to 1.1 s. \"Spilling early beats an OOM kill on skewed keys every single time.\"\n\n## Worth a look later\n\n- **@RustKernelMia** — Registered buffer rings in io_uring cut packet syscall overhead by 34%.".into())
+                        }
+                    },
+                    || {
+                        run_reader_pipeline_at(
+                            &store,
+                            &tmp,
+                            &ReaderRunOptions {
+                                dry_run: true,
+                                ..ReaderRunOptions::default()
+                            },
+                            None,
+                            now_epoch,
+                        )
+                        .unwrap()
+                    },
+                )
+            },
+        );
+        assert!(dry_rep.pushed_docs.is_empty());
+        assert!(!tmp.join("reader/state.json").exists());
+        let dry_out = dry_rep.dry_run_output.unwrap();
+        assert!(dry_out.contains("=== X BRIEF PREVIEW ==="));
+        assert!(dry_out.contains(
+            "→ Full article: \"Deterministic WAL Group Commit in Rust Storage Engines\""
+        ));
+
+        // 2. Real run: enforces `verify_brief` (attempt 1 fails on fabricated quote -> retries once -> attempt 2 passes),
+        // pushes 1 full `X TIMELINE` article + 1 `X BRIEF` doc, and records `since_id = "19104"`!
+        let brief_attempts = Rc::new(Cell::new(0usize));
+        let attempts_mock = Rc::clone(&brief_attempts);
+        let real_rep = with_x_http_mock(
+            |_method, _url, _bearer, _form| Ok(TIMELINE_P1.to_string()),
+            || {
+                with_mock(
+                    move |_bot, req| {
+                        assert!(req.search.is_none());
+                        assert!(req.images.is_empty());
+                        if req.prompt.contains("Reply with JSON only") {
+                            return Ok(r#"[
+                                {"key":"x:19101","verdict":"article","why":"WAL group commit benchmarks"},
+                                {"key":"x:19102","verdict":"brief","why":"hash join spill latency"},
+                                {"key":"x:19103","verdict":"brief","why":"io_uring buffer rings"},
+                                {"key":"x:19104","verdict":"skip","why":"crypto spam"}
+                            ]"#
+                            .into());
+                        }
+                        // Verify brief prompt has expanded_article_title and excludes skipped x:19104!
+                        assert!(req.prompt.contains("\"expanded_article_title\":\"Deterministic WAL Group Commit in Rust Storage Engines\""));
+                        assert!(!req.prompt.contains("CryptoMoonPump"));
+
+                        let n = attempts_mock.get();
+                        attempts_mock.set(n + 1);
+                        if n == 0 {
+                            // Attempt 1: fabricated quote not in posts -> must fail verify_brief!
+                            Ok("# X brief — 2026-12-04\n\n## Systems\n\n**@QueryPlannerDan** — \"This fabricated quote never appeared in any timeline post.\"".into())
+                        } else {
+                            assert!(req.prompt.contains("PREVIOUS BRIEF FAILED VERIFICATION"));
+                            assert!(req.prompt.contains("fabricated or paraphrased quote"));
+                            Ok("# X brief — 2026-12-04\n\n## Storage & Query Execution\n\n**@SystemsAda** — Bounded 2 ms group commit epochs cut p99 NVMe latency from 42 ms to 6.4 ms at 80k commits/s. → Full article: \"Deterministic WAL Group Commit in Rust Storage Engines\"\n\n**@QueryPlannerDan** — Adaptive spill thresholds at 128 MB work_mem cut p99 query time from 8.2 s to 1.1 s. \"Spilling early beats an OOM kill on skewed keys every single time.\"\n\n## Kernel I/O\n\n**@RustKernelMia** — Registered buffer rings in io_uring reduced packet syscall overhead by 34% at 400k pps. \"Zero-copy ring buffers turn network bursts into predictable batches.\"\n\n## Worth a look later\n\n- Check adaptive spill configuration in query execution.".into())
+                        }
+                    },
+                    || {
+                        run_reader_pipeline_at(
+                            &store,
+                            &tmp,
+                            &ReaderRunOptions {
+                                force_all_due: true,
+                                ..ReaderRunOptions::default()
+                            },
+                            None,
+                            now_epoch,
+                        )
+                        .unwrap()
+                    },
+                )
+            },
+        );
+
+        assert_eq!(brief_attempts.get(), 2);
+        assert_eq!(real_rep.pushed_docs.len(), 2);
+        assert_eq!(
+            real_rep.pushed_docs[0].source.as_deref(),
+            Some("X TIMELINE")
+        );
+        assert_eq!(
+            real_rep.pushed_docs[0].title,
+            "Deterministic WAL Group Commit in Rust Storage Engines"
+        );
+        assert_eq!(real_rep.pushed_docs[1].source.as_deref(), Some("X BRIEF"));
+        assert!(real_rep.pushed_docs[1].title.starts_with("X brief — "));
+
+        let brief_saved = fs::read_to_string(
+            store
+                .doc_dir(&real_rep.pushed_docs[1].id)
+                .join("source.txt"),
+        )
+        .unwrap();
+        assert!(brief_saved.contains(
+            "→ Full article: \"Deterministic WAL Group Commit in Rust Storage Engines\""
+        ));
+        assert!(brief_saved.contains("Spilling early beats an OOM kill"));
+
+        let st = ReaderStateFile::load(&tmp).unwrap();
+        assert_eq!(
+            st.since_id.get("x_timeline:0").map(String::as_str),
+            Some("19104")
+        );
+        assert!(st.is_seen("x:19101"));
+        assert!(st.is_seen("x:19102"));
+        assert!(st.is_seen("x:19103"));
+        assert!(!st.is_seen("x:19104"));
+
+        // 3. Fallback digest when both brief attempts fail verification: nothing dropped or fabricated!
+        let tmp_fb = std::env::temp_dir().join(format!("kainote_xbrief_fb_{}", Uuid::new_v4()));
+        let store_fb = Store::open(tmp_fb.clone()).unwrap();
+        cfg.save(&tmp_fb).unwrap();
+        save_x_token(
+            &tmp_fb,
+            &XTokenFile {
+                access_token: "tok_fb".into(),
+                refresh_token: "ref_fb".into(),
+                expires_at_epoch: now_epoch + 7200,
+                user_id: "888".into(),
+                username: "kaivalya".into(),
+                scope: "tweet.read users.read offline.access".into(),
+            },
+        )
+        .unwrap();
+        let fb_rep = with_x_http_mock(
+            |_, _, _, _| Ok(TIMELINE_P1.to_string()),
+            || {
+                with_mock(
+                    |_, req| {
+                        if req.prompt.contains("Reply with JSON only") {
+                            Ok(r#"[{"key":"x:19102","verdict":"brief","why":"hash join"}]"#.into())
+                        } else {
+                            Ok(
+                                "# X brief\n\n\"Invented quote every single time on purpose.\""
+                                    .into(),
+                            )
+                        }
+                    },
+                    || {
+                        run_reader_pipeline_at(
+                            &store_fb,
+                            &tmp_fb,
+                            &ReaderRunOptions {
+                                force_all_due: true,
+                                ..ReaderRunOptions::default()
+                            },
+                            None,
+                            now_epoch,
+                        )
+                        .unwrap()
+                    },
+                )
+            },
+        );
+        assert_eq!(fb_rep.pushed_docs.len(), 1);
+        assert_eq!(fb_rep.outcomes[0].path, "fallback_brief");
+        let fb_md = fs::read_to_string(
+            store_fb
+                .doc_dir(&fb_rep.pushed_docs[0].id)
+                .join("source.txt"),
+        )
+        .unwrap();
+        assert!(fb_md.contains("**@QueryPlannerDan** — Adaptive hash join spill thresholds"));
+
+        // Best-effort cleanup of temporary test directories.
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&tmp_fb);
     }
 }

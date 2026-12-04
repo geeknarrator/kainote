@@ -14,7 +14,6 @@ pub enum PromptKind {
     Triage,
     Extract,
     Condense,
-    #[allow(dead_code)]
     Brief,
     Search,
 }

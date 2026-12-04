@@ -120,6 +120,8 @@ pub struct ReaderConfig {
     pub writer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_client_id: Option<String>,
     pub every: String,
     pub quiet_hours: String,
     pub max_articles_per_run: usize,
@@ -147,6 +149,7 @@ impl Default for ReaderConfig {
         Self {
             writer: "claude".into(),
             search: None,
+            x_client_id: None,
             every: "6h".into(),
             quiet_hours: "23:00-06:30".into(),
             max_articles_per_run: 6,
@@ -698,7 +701,7 @@ pub fn generate_secret_hex() -> String {
 }
 
 #[cfg(unix)]
-fn tighten_permissions_0600(path: &Path) -> Result<()> {
+pub(crate) fn tighten_permissions_0600(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let meta = fs::metadata(path).with_context(|| format!("failed to stat {}", path.display()))?;
     if meta.permissions().mode() & 0o777 != 0o600 {
@@ -709,11 +712,11 @@ fn tighten_permissions_0600(path: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn tighten_permissions_0600(_path: &Path) -> Result<()> {
+pub(crate) fn tighten_permissions_0600(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write_config_0600(path: &Path, contents: &str) -> Result<()> {
+pub(crate) fn write_config_0600(path: &Path, contents: &str) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() {
         fs::create_dir_all(parent)?;
@@ -792,6 +795,14 @@ impl AppConfig {
             .is_some_and(|s| s.trim().is_empty())
         {
             cfg.reader.search = None;
+        }
+        if cfg
+            .reader
+            .x_client_id
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            cfg.reader.x_client_id = None;
         }
         Ok(cfg)
     }
@@ -928,10 +939,17 @@ mod tests {
         assert!(migrate_legacy(&cfg_path, &raw).unwrap().is_none());
         assert!(!tmp.join("config.toml.bak").exists());
 
-        let edited = raw.replace("max_articles_per_run = 6", "max_articles_per_run = 9");
+        let edited = raw.replace(
+            "max_articles_per_run = 6",
+            "x_client_id = \"env:X_CLIENT_ID\"\nmax_articles_per_run = 9",
+        );
         fs::write(&cfg_path, edited).unwrap();
         let reloaded = AppConfig::reload(&tmp).unwrap();
         assert_eq!(reloaded.reader.max_articles_per_run, 9);
+        assert_eq!(
+            reloaded.reader.x_client_id.as_deref(),
+            Some("env:X_CLIENT_ID")
+        );
 
         // Best-effort cleanup of temporary test directory.
         let _ = fs::remove_dir_all(&tmp);

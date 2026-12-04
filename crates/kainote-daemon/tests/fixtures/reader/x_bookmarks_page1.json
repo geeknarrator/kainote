@@ -1,0 +1,91 @@
+{
+  "data": [
+    {
+      "id": "18202",
+      "author_id": "u_marc",
+      "conversation_id": "18201",
+      "created_at": "2026-12-03T18:02:00.000Z",
+      "text": "2/2 Tiered compaction with bounded L0 fanout cut p99 read stalls from 38 ms to 7 ms &amp; kept write amp under 4.2x: https://t.co/lsm2026 https://t.co/pic18202",
+      "entities": {
+        "urls": [
+          {
+            "url": "https://t.co/lsm2026",
+            "expanded_url": "https://brooker.co.za/blog/2026/12/tiered-lsm.html?utm_source=x",
+            "unwound_url": "https://brooker.co.za/blog/2026/12/tiered-lsm.html",
+            "display_url": "brooker.co.za/blog/2026/12/tiered-lsm.html"
+          },
+          {
+            "url": "https://t.co/pic18202",
+            "expanded_url": "https://x.com/MarcJBrooker/status/18202/photo/1",
+            "display_url": "pic.x.com/pic18202"
+          }
+        ]
+      },
+      "attachments": {
+        "media_keys": ["3_img1"]
+      },
+      "referenced_tweets": [
+        {
+          "type": "replied_to",
+          "id": "18201"
+        }
+      ]
+    },
+    {
+      "id": "18201",
+      "author_id": "u_marc",
+      "conversation_id": "18201",
+      "created_at": "2026-12-03T18:00:00.000Z",
+      "text": "1/2 Notes on scheduling LSM compaction when NVMe read queues saturate during bursty point lookups."
+    },
+    {
+      "id": "18203",
+      "author_id": "u_phil",
+      "conversation_id": "18203",
+      "created_at": "2026-12-03T15:30:00.000Z",
+      "text": "Why deterministic simulation testing catches distributed consensus bugs faster than cluster chaos runs…",
+      "note_tweet": {
+        "text": "Why deterministic simulation testing catches distributed consensus bugs faster than cluster chaos runs: a single-threaded seeded PRNG explores 50,000 disk reorderings per minute and reproduces every failure from one 64-bit seed. Full write-up: https://t.co/dst2026",
+        "entities": {
+          "urls": [
+            {
+              "url": "https://t.co/dst2026",
+              "expanded_url": "https://notes.eatonphil.com/2026-dst-storage.html",
+              "unwound_url": "https://notes.eatonphil.com/2026-dst-storage.html",
+              "display_url": "notes.eatonphil.com/2026-dst-storage.html"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "includes": {
+    "users": [
+      {
+        "id": "u_marc",
+        "name": "Marc Brooker",
+        "username": "MarcJBrooker"
+      },
+      {
+        "id": "u_phil",
+        "name": "Phil Eaton",
+        "username": "eatonphil"
+      }
+    ],
+    "media": [
+      {
+        "media_key": "3_img1",
+        "type": "photo",
+        "url": "https://pbs.twimg.com/media/lsm_latency_chart.png",
+        "alt_text": "p99 latency histogram across compaction tiers",
+        "width": 1200,
+        "height": 675
+      }
+    ],
+    "tweets": []
+  },
+  "meta": {
+    "result_count": 3,
+    "next_token": "b26v89c19zqg8o3fpytm9p2"
+  }
+}

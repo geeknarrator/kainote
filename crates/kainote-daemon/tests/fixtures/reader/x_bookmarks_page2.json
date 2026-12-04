@@ -1,0 +1,103 @@
+{
+  "data": [
+    {
+      "id": "18190",
+      "author_id": "u_dan",
+      "conversation_id": "18190",
+      "created_at": "2026-12-02T20:10:00.000Z",
+      "text": "Good measurements on B-tree CRDT merge overhead under concurrent page splits https://t.co/quote18150 https://t.co/vid18190",
+      "entities": {
+        "urls": [
+          {
+            "url": "https://t.co/quote18150",
+            "expanded_url": "https://x.com/kleppmann/status/18150",
+            "display_url": "x.com/kleppmann/status/18150"
+          },
+          {
+            "url": "https://t.co/vid18190",
+            "expanded_url": "https://x.com/danluu/status/18190/video/1",
+            "display_url": "pic.x.com/vid18190"
+          }
+        ]
+      },
+      "referenced_tweets": [
+        {
+          "type": "quoted",
+          "id": "18150"
+        }
+      ],
+      "attachments": {
+        "media_keys": ["7_vid1"]
+      }
+    },
+    {
+      "id": "18180",
+      "author_id": "u_simon",
+      "conversation_id": "18180",
+      "created_at": "2026-12-01T11:00:00.000Z",
+      "text": "SQLite WAL checkpointing gotchas when reader transactions stay open across HTTP streaming responses."
+    }
+  ],
+  "includes": {
+    "users": [
+      {
+        "id": "u_dan",
+        "name": "Dan Luu",
+        "username": "danluu"
+      },
+      {
+        "id": "u_martin",
+        "name": "Martin Kleppmann",
+        "username": "kleppmann"
+      },
+      {
+        "id": "u_simon",
+        "name": "Simon Willison",
+        "username": "simonw"
+      }
+    ],
+    "tweets": [
+      {
+        "id": "18150",
+        "author_id": "u_martin",
+        "conversation_id": "18150",
+        "created_at": "2026-12-02T17:00:00.000Z",
+        "text": "Benchmarked local-first B-tree sync over 1M ops: metadata overhead stays at 11 bytes per key. Post: https://t.co/crdt2026",
+        "entities": {
+          "urls": [
+            {
+              "url": "https://t.co/crdt2026",
+              "expanded_url": "https://martin.kleppmann.com/2026/12/crdt-b-trees.html",
+              "unwound_url": "https://martin.kleppmann.com/2026/12/crdt-b-trees.html",
+              "display_url": "martin.kleppmann.com/2026/12/crdt-b-trees.html"
+            }
+          ]
+        },
+        "attachments": {
+          "media_keys": ["3_qimg1"]
+        }
+      }
+    ],
+    "media": [
+      {
+        "media_key": "7_vid1",
+        "type": "video",
+        "preview_image_url": "https://pbs.twimg.com/ext_tw_video_thumb/split_trace.jpg",
+        "alt_text": "Flamegraph of page split merge",
+        "width": 1280,
+        "height": 720
+      },
+      {
+        "media_key": "3_qimg1",
+        "type": "photo",
+        "url": "https://pbs.twimg.com/media/crdt_btree_nodes.png",
+        "alt_text": "CRDT B-tree node layout",
+        "width": 960,
+        "height": 540
+      }
+    ]
+  },
+  "meta": {
+    "result_count": 2
+  }
+}

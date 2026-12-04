@@ -335,8 +335,7 @@ pub fn verify_condensed(
 }
 
 /// Mechanically verifies an X brief document against ASD-STE100 limits, verbatim quote matching,
-/// SVG safety, and banned link/boilerplate rules (consumed by Phase 3 `x_timeline` brief mode).
-#[allow(dead_code)]
+/// SVG safety, and banned link/boilerplate rules.
 pub fn verify_brief(brief_md: &str, posts_source_text: &str) -> Vec<String> {
     let mut failures = Vec::new();
     let norm_source = normalize_for_quote_match(posts_source_text);

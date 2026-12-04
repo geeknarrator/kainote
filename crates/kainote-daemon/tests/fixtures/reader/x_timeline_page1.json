@@ -1,0 +1,66 @@
+{
+  "data": [
+    {
+      "id": "19104",
+      "author_id": "u_hype",
+      "conversation_id": "19104",
+      "created_at": "2026-12-04T11:45:00.000Z",
+      "text": "Crypto prices 100x moonshot alert! Retweet for giveaway!"
+    },
+    {
+      "id": "19103",
+      "author_id": "u_mia",
+      "conversation_id": "19103",
+      "created_at": "2026-12-04T10:20:00.000Z",
+      "text": "Registered buffer rings in io_uring cut packet syscall overhead by 34% at 400k pps. Zero-copy ring buffers turn network bursts into predictable batches."
+    },
+    {
+      "id": "19102",
+      "author_id": "u_dan_q",
+      "conversation_id": "19102",
+      "created_at": "2026-12-04T09:15:00.000Z",
+      "text": "Adaptive hash join spill thresholds at 128 MB work_mem dropped p99 query time from 8.2 s to 1.1 s. Spilling early beats an OOM kill on skewed keys every single time."
+    },
+    {
+      "id": "19101",
+      "author_id": "u_ada",
+      "conversation_id": "19101",
+      "created_at": "2026-12-04T08:05:00.000Z",
+      "text": "Deterministic WAL Group Commit in Rust Storage Engines…",
+      "note_tweet": {
+        "text": "Deterministic WAL Group Commit in Rust Storage Engines\n\nBatching fsync across bounded 2 ms epochs removes lock convoying without risking durability. At 80k commits/s on NVMe, p99 commit latency dropped from 42 ms to 6.4 ms while keeping checksummed frame headers intact."
+      }
+    }
+  ],
+  "includes": {
+    "users": [
+      {
+        "id": "u_hype",
+        "name": "Moon Pump",
+        "username": "CryptoMoonPump"
+      },
+      {
+        "id": "u_mia",
+        "name": "Mia Systems",
+        "username": "RustKernelMia"
+      },
+      {
+        "id": "u_dan_q",
+        "name": "Dan Planner",
+        "username": "QueryPlannerDan"
+      },
+      {
+        "id": "u_ada",
+        "name": "Ada Storage",
+        "username": "SystemsAda"
+      }
+    ],
+    "tweets": [],
+    "media": []
+  },
+  "meta": {
+    "newest_id": "19104",
+    "oldest_id": "19101",
+    "result_count": 4
+  }
+}

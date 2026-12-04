@@ -29,6 +29,9 @@ Replace the stock Qt software (`xochitl`) on your **reMarkable 1** with a fast R
 
    # Check per-source last run times, next due window, and recent errors
    cargo run -p kainote-daemon -- reader status
+
+   # Optional: link an X developer app (x_client_id in [reader]) via OAuth 2.0 PKCE for bookmarks & timeline
+   cargo run -p kainote-daemon -- x login
    ```
 4. **Test handwritten margin Q&A:**
    - Open any document, write a question in the margin, and tap `ASK AI` (or inspect queued questions with `kainote-daemon questions` and answer via `kainote-daemon reply <qid> "..." --agent Claude` when `reply = ""`).
