@@ -81,17 +81,13 @@ impl Sha256 {
         self.buf_len += 1;
 
         if self.buf_len > 56 {
-            for b in &mut self.buf[self.buf_len..64] {
-                *b = 0;
-            }
+            self.buf[self.buf_len..64].fill(0);
             let block = self.buf;
             self.compress(&block);
             self.buf_len = 0;
         }
 
-        for b in &mut self.buf[self.buf_len..56] {
-            *b = 0;
-        }
+        self.buf[self.buf_len..56].fill(0);
         self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
         let block = self.buf;
         self.compress(&block);

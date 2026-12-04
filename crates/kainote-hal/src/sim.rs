@@ -92,7 +92,7 @@ impl SimBackend {
                         cnt += 1;
                     }
                 }
-                let avg = if cnt > 0 { (sum / cnt) as u8 } else { 255 };
+                let avg = sum.checked_div(cnt).map_or(255, |v| v as u8);
                 self.rgb_buf[wy * self.win_w + wx] = Self::map_gray_to_eink_rgb(avg);
             }
         }
@@ -103,9 +103,7 @@ impl PlatformBackend for SimBackend {
     fn present(&mut self, canvas: &Canvas, region: Rect, mode: RefreshMode) -> Result<()> {
         if mode == RefreshMode::FullClear {
             // Brief subtle inverted flash mimicking an e-ink full anti-ghosting cycle.
-            for px in &mut self.rgb_buf {
-                *px = 0x0024_2422;
-            }
+            self.rgb_buf.fill(0x0024_2422);
             let _ = self
                 .window
                 .update_with_buffer(&self.rgb_buf, self.win_w, self.win_h);

@@ -210,11 +210,15 @@ pub fn decode_grayscale_png(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     let gray = match info.color_type {
         png::ColorType::Grayscale => raw.to_vec(),
         png::ColorType::Rgb => raw
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|c| ((c[0] as u16 + c[1] as u16 + c[2] as u16) / 3) as u8)
             .collect(),
         png::ColorType::Rgba => raw
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| ((c[0] as u16 + c[1] as u16 + c[2] as u16) / 3) as u8)
             .collect(),
         _ => vec![255u8; (info.width * info.height) as usize],

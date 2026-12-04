@@ -34,10 +34,8 @@ impl RgbCanvas {
     fn new(r: u8, g: u8, b: u8) -> Self {
         let len = (IMG_W * IMG_H * 3) as usize;
         let mut buf = vec![0u8; len];
-        for px in buf.chunks_exact_mut(3) {
-            px[0] = r;
-            px[1] = g;
-            px[2] = b;
+        for px in buf.as_chunks_mut::<3>().0 {
+            *px = [r, g, b];
         }
         Self { buf }
     }

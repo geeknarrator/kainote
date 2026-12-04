@@ -11,7 +11,6 @@ members = [
 version = "0.2.0"
 edition = "2021"
 license = "MIT"
-authors = ["kainote"]
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -30,7 +29,6 @@ ureq = { version = "3.3", default-features = false, features = ["rustls", "json"
 uuid = { version = "1.18", features = ["v4"] }
 
 kainote-protocol = { path = "crates/kainote-protocol" }
-kainote-hal = { path = "crates/kainote-hal" }
 
 [profile.release]
 opt-level = 3
