@@ -301,12 +301,9 @@ pub(crate) fn resolve_cli_job(
                 find_binary(&["/opt/homebrew/bin/gemini", "/usr/local/bin/gemini"])
             {
                 ("GEMINI".into(), build_gemini_cli_cmd(&bin, model))
-            } else if let Some(bin) =
-                find_binary(&["/opt/homebrew/bin/codex", "/usr/local/bin/codex"])
-            {
-                ("CODEX".into(), build_codex_cli_cmd(&bin, model))
             } else {
-                return None;
+                let bin = find_binary(&["/opt/homebrew/bin/codex", "/usr/local/bin/codex"])?;
+                ("CODEX".into(), build_codex_cli_cmd(&bin, model))
             }
         }
         _ => return None,

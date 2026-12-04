@@ -317,9 +317,9 @@ impl TicTacToeBoard {
 
     fn empty_cells(&self) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
-        for r in 0..3 {
-            for c in 0..3 {
-                if self.cells[r][c] == CellOwner::Empty {
+        for (r, row) in self.cells.iter().enumerate() {
+            for (c, &cell) in row.iter().enumerate() {
+                if cell == CellOwner::Empty {
                     out.push((r, c));
                 }
             }
