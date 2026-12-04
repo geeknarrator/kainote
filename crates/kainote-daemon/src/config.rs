@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::bots::{default_bot_timeout, BotConfig, BotKind, SearchTool};
+use crate::extensions::ExtensionsConfig;
 
 const CONFIG_HEADER: &str = "# Kainote Companion Daemon Configuration\n\
 # Bots are defined once under [bots.<name>]; roles (`reply`, `sketch`, `reader.writer`, `reader.search`) refer to a bot by name.\n\
@@ -236,6 +237,9 @@ pub struct AppConfig {
     pub bots: BTreeMap<String, BotConfig>,
     /// Curated e-ink reader pipeline and source schedule.
     pub reader: ReaderConfig,
+    /// Optional extension runner settings (`disabled = [...]`).
+    #[serde(default)]
+    pub extensions: ExtensionsConfig,
 }
 
 impl Default for AppConfig {
@@ -250,6 +254,7 @@ impl Default for AppConfig {
             reply_max_words: default_reply_max_words(),
             bots: default_bots(),
             reader: ReaderConfig::default(),
+            extensions: ExtensionsConfig::default(),
         }
     }
 }
@@ -363,6 +368,8 @@ struct LegacyAppConfig {
     reply_max_words: Option<usize>,
     bots: BTreeMap<String, BotConfig>,
     reader: Option<ReaderConfig>,
+    #[serde(default)]
+    extensions: ExtensionsConfig,
     x_feed: Option<LegacyXFeedConfig>,
     papers_and_blogs: Option<LegacyPapersAndBlogsConfig>,
 }
@@ -683,6 +690,7 @@ pub fn migrate_legacy(config_path: &Path, raw: &str) -> Result<Option<String>> {
         reply_max_words,
         bots,
         reader,
+        extensions: legacy.extensions,
     };
 
     let body = toml::to_string_pretty(&migrated)?;

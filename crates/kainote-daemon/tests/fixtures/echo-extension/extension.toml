@@ -1,0 +1,4 @@
+id = "echo-extension"
+name = "Echo Fixture"
+command = ["sh", "./echo-ext"]
+timeout = "3s"

@@ -1,0 +1,81 @@
+#!/bin/sh
+set -eu
+
+INPUT="$(cat)"
+
+case "$INPUT" in
+    *'"event":"open"'*|*'"event": "open"'*)
+        printf '{"state":{"turn":0},"clear":true,"draw":[{"rect":[100,100,240,90]},{"text":{"x":120,"y":128,"size":32,"value":"ECHO READY"}}],"status":"ready:0"}\n'
+        exit 0
+        ;;
+    *'"event":"reset"'*|*'"event": "reset"'*)
+        printf '{"state":{"turn":0},"clear":true,"draw":[{"rect":[100,100,240,90]},{"text":{"x":120,"y":128,"size":32,"value":"ECHO RESET"}}],"status":"reset:0"}\n'
+        exit 0
+        ;;
+esac
+
+TURN=0
+case "$INPUT" in
+    *'"turn":'*)
+        AFTER="${INPUT#*\"turn\":}"
+        AFTER="${AFTER#"${AFTER%%[0-9]*}"}"
+        DIGITS="${AFTER%%[!0-9]*}"
+        if [ -n "$DIGITS" ]; then
+            TURN="$DIGITS"
+        fi
+        ;;
+esac
+
+case "$INPUT" in
+    *'[-999,1]'*|*'[-999.0,1.0]'*)
+        sleep 30 &
+        wait
+        exit 0
+        ;;
+    *'[-999,2]'*|*'[-999.0,2.0]'*)
+        awk 'BEGIN { for (i = 0; i < 1100000; i++) printf "x" }'
+        exit 0
+        ;;
+    *'[-999,3]'*|*'[-999.0,3.0]'*)
+        printf 'not-json {{{ broken\n'
+        exit 0
+        ;;
+    *'[-999,4]'*|*'[-999.0,4.0]'*)
+        printf 'trace: step 1\nfatal: boom in echo-ext\n' >&2
+        exit 17
+        ;;
+    *'[-999,5]'*|*'[-999.0,5.0]'*)
+        NEXT=$((TURN + 1))
+        printf '{"state":{"turn":%d},"clear":false,"draw":[{"line":[-500,-300,5000,9000]},{"circle":[2200,-150,400]},{"rect":[-200,1800,4000,600]},{"text":{"x":-80,"y":2500,"size":30,"value":"CLAMP"}},{"polyline":[[-100,-50],[3000,4000]]},{"arrow":[-50,500,2500,500]}],"status":"clamped:%d"}\n' "$NEXT" "$NEXT"
+        exit 0
+        ;;
+    *'[-999,6]'*|*'[-999.0,6.0]'*)
+        awk 'BEGIN {
+            printf "{\"state\":{\"turn\":99},\"clear\":false,\"draw\":["
+            for (i = 0; i < 2005; i++) {
+                if (i > 0) printf ","
+                printf "{\"line\":[10,10,50,50]}"
+            }
+            printf "],\"status\":\"too-many\"}\n"
+        }'
+        exit 0
+        ;;
+    *'[-999,7]'*|*'[-999.0,7.0]'*)
+        NEXT=$((TURN + 1))
+        printf '{"state":{"turn":%d},"clear":true,"draw":[{"circle":[702,936,60]}],"status":"cleared:%d"}\n' "$NEXT" "$NEXT"
+        exit 0
+        ;;
+    *'[-999,8]'*|*'[-999.0,8.0]'*)
+        NEXT=$((TURN + 1))
+        HAS_HOME="no"
+        [ -n "${HOME:-}" ] && HAS_HOME="yes"
+        HAS_PATH="no"
+        [ -n "${PATH:-}" ] && HAS_PATH="yes"
+        LEAK="${CARGO_MANIFEST_DIR:-none}"
+        printf '{"state":{"turn":%d},"clear":false,"draw":[{"line":[20,20,80,80]}],"status":"env:home=%s,path=%s,leak=%s"}\n' "$NEXT" "$HAS_HOME" "$HAS_PATH" "$LEAK"
+        exit 0
+        ;;
+esac
+
+NEXT=$((TURN + 1))
+printf '{"state":{"turn":%d},"clear":false,"draw":[{"circle":[702,936,48]},{"line":[300,936,1104,936]}],"status":"turn:%d"}\n' "$NEXT" "$NEXT"

@@ -10,10 +10,10 @@ use kainote_hal::{
     Canvas, FontStyle, InputEvent, PhysicalButton, PlatformBackend, RefreshMode, TextRenderer,
 };
 use kainote_protocol::{
-    AskInlineRequest, AskInlineResponse, AutosaveRequest, DocCategory, DocManifest, DocStatus,
-    DocSummary, InlineReply, Rect, ReviewSubmission, SketchAskRequest, SketchAskResponse,
-    SketchTaskStatus, Stamp, StampKind, Stroke, StrokePoint, ToolKind, DISPLAY_HEIGHT,
-    DISPLAY_WIDTH,
+    AppInkResponse, AppSummary, AskInlineRequest, AskInlineResponse, AutosaveRequest, DocCategory,
+    DocManifest, DocStatus, DocSummary, InlineReply, Rect, ReviewSubmission, SketchAskRequest,
+    SketchAskResponse, SketchTaskStatus, Stamp, StampKind, Stroke, StrokePoint, ToolKind,
+    DISPLAY_HEIGHT, DISPLAY_WIDTH,
 };
 use uuid::Uuid;
 
@@ -107,6 +107,7 @@ enum InboxFilter {
     All,
     Reading,
     Plans,
+    Apps,
     Archive,
 }
 
@@ -128,6 +129,7 @@ impl InboxFilter {
             InboxFilter::All => !is_doc_archived(d),
             InboxFilter::Reading => !is_doc_archived(d) && d.category == DocCategory::Reading,
             InboxFilter::Plans => !is_doc_archived(d) && d.category == DocCategory::Plan,
+            InboxFilter::Apps => false,
             InboxFilter::Archive => is_doc_archived(d),
         }
     }
@@ -153,6 +155,303 @@ enum Screen {
     Inbox,
     Reader(Box<ReaderState>),
     Sketchpad(Box<SketchpadState>),
+    App(Box<AppState>),
+}
+
+/// Shared stroke buffer, undo stack, pen/eraser gesture state, and rasterization helpers
+/// reused by both `SketchpadState` (unbounded camera) and `AppState` (fixed 1404x1872 page).
+struct InkSurface {
+    strokes: Vec<Stroke>,
+    undo_stack: Vec<Vec<Stroke>>,
+    active_stroke: Option<Stroke>,
+    eraser_active: bool,
+    eraser_pushed_undo: bool,
+    mode: ActiveMode,
+    stroke_size: StrokeSize,
+    last_pen_activity: Option<Instant>,
+}
+
+impl InkSurface {
+    fn new(strokes: Vec<Stroke>) -> Self {
+        Self {
+            strokes,
+            undo_stack: Vec::new(),
+            active_stroke: None,
+            eraser_active: false,
+            eraser_pushed_undo: false,
+            mode: ActiveMode::Tool(ToolKind::Pen),
+            stroke_size: StrokeSize::Medium,
+            last_pen_activity: None,
+        }
+    }
+
+    fn is_pen_quiet(&self) -> bool {
+        self.active_stroke.is_none()
+            && self
+                .last_pen_activity
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(PEN_QUIET_BEFORE_POLL_MS))
+    }
+
+    fn push_undo_snapshot(&mut self) {
+        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.strokes.clone());
+    }
+
+    fn undo(&mut self) -> bool {
+        self.active_stroke = None;
+        self.eraser_active = false;
+        self.eraser_pushed_undo = false;
+        if let Some(prev) = self.undo_stack.pop() {
+            self.strokes = prev;
+            self.last_pen_activity = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish_stroke(&mut self) -> Option<Stroke> {
+        self.eraser_active = false;
+        self.eraser_pushed_undo = false;
+        if let Some(stroke) = self.active_stroke.take() {
+            if !stroke.points.is_empty() {
+                self.push_undo_snapshot();
+                self.strokes.push(stroke.clone());
+                return Some(stroke);
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pen_down(
+        &mut self,
+        canvas: &mut Canvas,
+        sx: f32,
+        sy: f32,
+        pressure: f32,
+        cam_x: f32,
+        cam_y: f32,
+        zoom: f32,
+        vp: Rect,
+    ) -> (Rect, Option<Rect>) {
+        self.last_pen_activity = Some(Instant::now());
+        if !vp.contains(sx as u32, sy as u32) {
+            return (Rect::new(0, 0, 0, 0), None);
+        }
+        match self.mode {
+            ActiveMode::Tool(ToolKind::Eraser) => {
+                self.eraser_active = true;
+                self.eraser_pushed_undo = false;
+                let (wx, wy) = (cam_x + sx / zoom, cam_y + sy / zoom);
+                (
+                    Rect::new(0, 0, 0, 0),
+                    self.erase_at(wx, wy, cam_x, cam_y, zoom),
+                )
+            }
+            ActiveMode::Tool(tool @ (ToolKind::Pen | ToolKind::Pencil | ToolKind::Highlighter)) => {
+                let width = self.stroke_size.width_for(tool);
+                let world_pt = StrokePoint {
+                    x: cam_x + sx / zoom,
+                    y: cam_y + sy / zoom,
+                    pressure,
+                };
+                let screen_pt = StrokePoint {
+                    x: sx,
+                    y: sy,
+                    pressure,
+                };
+                self.active_stroke = Some(Stroke {
+                    id: Uuid::new_v4().to_string()[..8].to_string(),
+                    page: 0,
+                    tool,
+                    width,
+                    points: vec![world_pt],
+                    timestamp_ms: now_ms(),
+                    author_is_ai: false,
+                });
+                let dirty =
+                    draw_stroke_segment(canvas, tool, width * zoom, screen_pt, screen_pt, Some(vp));
+                (dirty, None)
+            }
+            _ => (Rect::new(0, 0, 0, 0), None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pen_move(
+        &mut self,
+        canvas: &mut Canvas,
+        sx: f32,
+        sy: f32,
+        pressure: f32,
+        cam_x: f32,
+        cam_y: f32,
+        zoom: f32,
+        vp: Rect,
+    ) -> (Rect, Option<Rect>) {
+        self.last_pen_activity = Some(Instant::now());
+        if self.eraser_active {
+            let (wx, wy) = (cam_x + sx / zoom, cam_y + sy / zoom);
+            return (
+                Rect::new(0, 0, 0, 0),
+                self.erase_at(wx, wy, cam_x, cam_y, zoom),
+            );
+        }
+        if let Some(stroke) = &mut self.active_stroke {
+            if vp.contains(sx as u32, sy as u32) {
+                let prev_w = *stroke.points.last().unwrap();
+                let prev_sx = (prev_w.x - cam_x) * zoom;
+                let prev_sy = (prev_w.y - cam_y) * zoom;
+                let dx = sx - prev_sx;
+                let dy = sy - prev_sy;
+                if dx * dx + dy * dy >= 2.25 {
+                    let prev_screen = StrokePoint {
+                        x: prev_sx,
+                        y: prev_sy,
+                        pressure: prev_w.pressure,
+                    };
+                    let next_screen = StrokePoint {
+                        x: sx,
+                        y: sy,
+                        pressure,
+                    };
+                    let next_w = StrokePoint {
+                        x: cam_x + sx / zoom,
+                        y: cam_y + sy / zoom,
+                        pressure,
+                    };
+                    let dirty = draw_stroke_segment(
+                        canvas,
+                        stroke.tool,
+                        stroke.width * zoom,
+                        prev_screen,
+                        next_screen,
+                        Some(vp),
+                    );
+                    stroke.points.push(next_w);
+                    return (dirty, None);
+                }
+            }
+        }
+        (Rect::new(0, 0, 0, 0), None)
+    }
+
+    /// Erases any user or AI stroke within `28px / zoom` of `(wx, wy)` and returns the dirty screen `Rect`.
+    fn erase_at(&mut self, wx: f32, wy: f32, cam_x: f32, cam_y: f32, zoom: f32) -> Option<Rect> {
+        let world_rad = 28.0 / zoom.max(0.35);
+        let rad_sq = world_rad * world_rad;
+        let any_hit = self.strokes.iter().any(|st| {
+            st.points.iter().any(|p| {
+                let dx = p.x - wx;
+                let dy = p.y - wy;
+                dx * dx + dy * dy <= rad_sq
+            })
+        });
+        if !any_hit {
+            return None;
+        }
+        if !self.eraser_pushed_undo {
+            self.push_undo_snapshot();
+            self.eraser_pushed_undo = true;
+        }
+
+        let mut dirty = Rect::new(0, 0, 0, 0);
+        let mut kept = Vec::with_capacity(self.strokes.len());
+        let map_wb = |wb: (f32, f32, f32, f32), pad_px: u32| -> Option<Rect> {
+            let sx0 = (wb.0 - cam_x) * zoom;
+            let sy0 = (wb.1 - cam_y) * zoom;
+            let sx1 = (wb.2 - cam_x) * zoom;
+            let sy1 = (wb.3 - cam_y) * zoom;
+            if sx1 < 0.0 || sy1 < 0.0 || sx0 >= DISPLAY_WIDTH as f32 || sy0 >= DISPLAY_HEIGHT as f32
+            {
+                return None;
+            }
+            let x0 = sx0.floor().clamp(0.0, DISPLAY_WIDTH as f32) as u32;
+            let y0 = sy0.floor().clamp(0.0, DISPLAY_HEIGHT as f32) as u32;
+            let x1 = sx1.ceil().clamp(0.0, DISPLAY_WIDTH as f32) as u32;
+            let y1 = sy1.ceil().clamp(0.0, DISPLAY_HEIGHT as f32) as u32;
+            let r = Rect::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0));
+            Some(r.expand(pad_px, DISPLAY_WIDTH, DISPLAY_HEIGHT))
+        };
+
+        for st in self.strokes.drain(..) {
+            let hit = st.points.iter().any(|p| {
+                let dx = p.x - wx;
+                let dy = p.y - wy;
+                dx * dx + dy * dy <= rad_sq
+            });
+            if hit {
+                if let Some(wb) = st.world_bounds() {
+                    let pad = ((st.width * zoom).ceil() as u32).max(10) + 6;
+                    if let Some(sr) = map_wb(wb, pad) {
+                        dirty = dirty.union(&sr);
+                    }
+                }
+            } else {
+                kept.push(st);
+            }
+        }
+        self.strokes = kept;
+        if dirty.is_empty() {
+            None
+        } else {
+            Some(dirty)
+        }
+    }
+
+    fn render_strokes(
+        &self,
+        canvas: &mut Canvas,
+        cam_x: f32,
+        cam_y: f32,
+        zoom: f32,
+        clip: Option<Rect>,
+    ) {
+        for st in self
+            .strokes
+            .iter()
+            .filter(|s| s.tool == ToolKind::Highlighter)
+        {
+            replay_sketch_stroke(canvas, st, cam_x, cam_y, zoom, clip);
+        }
+        for st in self
+            .strokes
+            .iter()
+            .filter(|s| matches!(s.tool, ToolKind::Pen | ToolKind::Pencil))
+        {
+            replay_sketch_stroke(canvas, st, cam_x, cam_y, zoom, clip);
+        }
+    }
+}
+
+/// Fixed 1404x1872 extension app session (`Screen::App`), sharing `InkSurface` with `SketchpadState`.
+struct AppState {
+    id: String,
+    name: String,
+    status: String,
+    surface: InkSurface,
+    unsent_strokes: Vec<Stroke>,
+    ink_rx: Option<Receiver<Result<AppInkResponse>>>,
+}
+
+impl AppState {
+    fn viewport(&self) -> Rect {
+        Rect::new(
+            0,
+            READER_TOP_H,
+            DISPLAY_WIDTH,
+            DISPLAY_HEIGHT - READER_TOP_H,
+        )
+    }
+
+    fn sync_unsent_with_surface(&mut self) {
+        let live_ids: HashSet<&str> = self.surface.strokes.iter().map(|s| s.id.as_str()).collect();
+        self.unsent_strokes
+            .retain(|s| live_ids.contains(s.id.as_str()));
+    }
 }
 
 /// Unlimited 2D dot-grid Sketchpad where AI draws strokes directly onto the canvas!
@@ -168,16 +467,10 @@ struct SketchpadState {
     last_mutation: Option<Instant>,
     autosave_rx: Option<Receiver<(u64, u64, Option<String>, Result<()>)>>,
     last_autosave_err: Option<Instant>,
-    strokes: Vec<Stroke>,
-    undo_stack: Vec<Vec<Stroke>>,
-    eraser_pushed_undo: bool,
+    surface: InkSurface,
     replies: Vec<InlineReply>,
     comment_view: CommentView,
     comments_overlay_rect: Option<Rect>,
-    active_stroke: Option<Stroke>,
-    eraser_active: bool,
-    mode: ActiveMode,
-    stroke_size: StrokeSize,
     rail_open: bool,
     /// Unbounded world coordinate at screen `(0, 0)` and zoom scale (`0.35 ..= 3.2`).
     cam_x: f32,
@@ -187,7 +480,6 @@ struct SketchpadState {
     zoom_dirty: bool,
     last_gesture_event: Instant,
     last_hud_flush: Instant,
-    last_pen_activity: Option<Instant>,
     pending_ask_rx: Option<Receiver<Result<SketchAskResponse>>>,
     active_task_id: Option<String>,
     task_poll_rx: Option<Receiver<Result<SketchTaskStatus>>>,
@@ -210,20 +502,9 @@ impl SketchpadState {
         self.pending_ask_rx.is_some() || self.active_task_id.is_some()
     }
 
-    fn push_undo_snapshot(&mut self) {
-        if self.undo_stack.len() >= MAX_UNDO_STEPS {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(self.strokes.clone());
-    }
-
     fn commit_active_stroke(&mut self, journal: &LocalJournal) {
-        if let Some(stroke) = self.active_stroke.take() {
-            if !stroke.points.is_empty() {
-                self.push_undo_snapshot();
-                self.strokes.push(stroke);
-                mark_sketch_dirty(self, journal);
-            }
+        if self.surface.finish_stroke().is_some() {
+            mark_sketch_dirty(self, journal);
         }
     }
 }
@@ -404,6 +685,7 @@ enum UiAction {
     SyncInbox,
     RefreshFeeds,
     NewSketchpad,
+    OpenExtensionApp { id: String, name: String },
     SwitchToStockOs,
     SelectTab(InboxFilter),
     OpenDoc(usize),
@@ -412,6 +694,9 @@ enum UiAction {
     InboxDelete(String),
     InboxPrev,
     InboxNext,
+    // Extension App chrome
+    CloseApp,
+    ResetExtensionApp,
     // Sketchpad chrome
     CloseSketchpad,
     ClearSketchpad,
@@ -452,6 +737,7 @@ pub struct App {
     text: TextRenderer,
     screen: Screen,
     docs: Vec<DocSummary>,
+    apps: Vec<AppSummary>,
     filter: InboxFilter,
     inbox_page: usize,
     buttons: Vec<UiButton>,
@@ -461,6 +747,7 @@ pub struct App {
     pending_feed_refresh: Option<Receiver<Result<()>>>,
     last_inbox_poll: Instant,
     inbox_poll_rx: Option<Receiver<Result<Vec<DocSummary>>>>,
+    apps_poll_rx: Option<Receiver<Result<Vec<AppSummary>>>>,
     offline_sync_rx: Option<Receiver<Vec<(String, String, u64)>>>,
     last_offline_retry: Instant,
     last_user_input: Instant,
@@ -478,6 +765,7 @@ impl App {
             text: TextRenderer::load_system(),
             screen: Screen::Inbox,
             docs: Vec::new(),
+            apps: Vec::new(),
             filter: InboxFilter::All,
             inbox_page: 0,
             buttons: Vec::new(),
@@ -487,6 +775,7 @@ impl App {
             pending_feed_refresh: None,
             last_inbox_poll: now,
             inbox_poll_rx: None,
+            apps_poll_rx: None,
             offline_sync_rx: None,
             last_offline_retry: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
             last_user_input: now,
@@ -549,7 +838,8 @@ impl App {
 
             let actively_drawing = match &self.screen {
                 Screen::Reader(r) => r.active_stroke.is_some() || !r.lasso_points.is_empty(),
-                Screen::Sketchpad(s) => s.active_stroke.is_some(),
+                Screen::Sketchpad(s) => s.surface.active_stroke.is_some(),
+                Screen::App(a) => a.surface.active_stroke.is_some(),
                 Screen::Inbox => false,
             };
             if !actively_drawing && !self.sim_sleeping {
@@ -601,11 +891,12 @@ impl App {
             let waiting_zoom_settle = match &self.screen {
                 Screen::Reader(r) => r.gesture_active && r.zoom_dirty,
                 Screen::Sketchpad(s) => s.gesture_active && s.zoom_dirty,
-                Screen::Inbox => false,
+                Screen::App(_) | Screen::Inbox => false,
             };
             let waiting_ai = match &self.screen {
                 Screen::Reader(r) => r.pending_ask.is_some(),
                 Screen::Sketchpad(s) => s.is_ai_working(),
+                Screen::App(a) => a.ink_rx.is_some() || !a.unsent_strokes.is_empty(),
                 Screen::Inbox => false,
             };
 
@@ -635,9 +926,11 @@ impl App {
             backend.wait_for_events(wait_ms);
             if crate::journal::shutdown_requested() {
                 events.clear();
+                // Best-effort final drain of queued input events during shutdown.
                 let _ = backend.poll_events(&mut events);
                 for ev in events.drain(..) {
                     if ev != InputEvent::Quit {
+                        // Best-effort final commit of in-progress stroke during shutdown.
                         let _ = self.handle_event(ev, backend);
                     }
                 }
@@ -664,6 +957,45 @@ impl App {
                 r.zoom_dirty = false;
                 r.last_gesture_flush = Instant::now();
                 self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Regal));
+            }
+        }
+
+        // Extension App: 750ms pen-quiet -> POST /apps/<id>/ink -> apply strokes_to_add & clear!
+        if let Screen::App(a) = &mut self.screen {
+            if let Some(rx) = &a.ink_rx {
+                if let Ok(res) = rx.try_recv() {
+                    a.ink_rx = None;
+                    match res {
+                        Ok(resp) => {
+                            self.online = true;
+                            if resp.clear {
+                                let inflight_ids: HashSet<&str> =
+                                    a.unsent_strokes.iter().map(|s| s.id.as_str()).collect();
+                                a.surface
+                                    .strokes
+                                    .retain(|s| inflight_ids.contains(s.id.as_str()));
+                                a.surface.undo_stack.clear();
+                            }
+                            a.surface.strokes.extend(resp.strokes_to_add);
+                            a.status = resp.status;
+                        }
+                        Err(e) => {
+                            self.online = false;
+                            a.status = format!("INK ERR: {e}");
+                        }
+                    }
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                }
+            } else if !a.unsent_strokes.is_empty() && a.surface.is_pen_quiet() {
+                let batch = std::mem::take(&mut a.unsent_strokes);
+                let app_id = a.id.clone();
+                let client = self.client.clone();
+                let (tx, rx) = mpsc::channel();
+                thread::spawn(move || {
+                    // Receiver only drops if user closes the app while /ink is in flight.
+                    let _ = tx.send(client.send_app_ink(&app_id, &batch));
+                });
+                a.ink_rx = Some(rx);
             }
         }
 
@@ -714,15 +1046,14 @@ impl App {
                         }
                     }
                 } else if let Some(tid) = s.active_task_id.clone() {
-                    let pen_quiet = s.active_stroke.is_none()
-                        && s.last_pen_activity
-                            .map(|t| t.elapsed() >= Duration::from_millis(PEN_QUIET_BEFORE_POLL_MS))
-                            .unwrap_or(true);
-                    if pen_quiet && s.last_task_poll.elapsed() >= Duration::from_millis(350) {
+                    if s.surface.is_pen_quiet()
+                        && s.last_task_poll.elapsed() >= Duration::from_millis(350)
+                    {
                         s.last_task_poll = Instant::now();
                         let client = self.client.clone();
                         let (tx, rx) = mpsc::channel();
                         thread::spawn(move || {
+                            // Receiver only drops if Sketchpad closes while task poll is in flight.
                             let _ = tx.send(client.get_sketch_task(&tid));
                         });
                         s.task_poll_rx = Some(rx);
@@ -743,7 +1074,7 @@ impl App {
 
                 if let Screen::Sketchpad(s) = &mut self.screen {
                     if !new_ai_strokes.is_empty() {
-                        s.push_undo_snapshot();
+                        s.surface.push_undo_snapshot();
                         let vp = s.viewport();
                         let cam_x = s.cam_x;
                         let cam_y = s.cam_y;
@@ -761,7 +1092,7 @@ impl App {
                                 ai_dirty = ai_dirty.union(&d);
                             }
                         }
-                        s.strokes.extend(new_ai_strokes.clone());
+                        s.surface.strokes.extend(new_ai_strokes.clone());
                         mark_sketch_dirty(s, &self.journal);
                     }
 
@@ -771,6 +1102,7 @@ impl App {
                             s.replies.push(rep);
                         }
                         let pen_busy = s
+                            .surface
                             .last_pen_activity
                             .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
                         if !pen_busy {
@@ -813,6 +1145,19 @@ impl App {
         }
 
         if matches!(self.screen, Screen::Inbox) {
+            if let Some(rx) = &self.apps_poll_rx {
+                if let Ok(res) = rx.try_recv() {
+                    self.apps_poll_rx = None;
+                    if let Ok(new_apps) = res {
+                        self.online = true;
+                        if new_apps != self.apps {
+                            self.apps = new_apps;
+                            self.clamp_inbox_page();
+                            self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                        }
+                    }
+                }
+            }
             if let Some(rx) = &self.inbox_poll_rx {
                 if let Ok(res) = rx.try_recv() {
                     self.inbox_poll_rx = None;
@@ -936,6 +1281,7 @@ impl App {
                     let doc_id = r.manifest.summary.id.clone();
                     let (tx, rx) = mpsc::channel();
                     thread::spawn(move || {
+                        // Receiver only drops if Reader closes while reply poll is in flight.
                         let _ = tx.send(client.get_replies(&doc_id));
                     });
                     r.reply_poll_rx = Some(rx);
@@ -1051,7 +1397,7 @@ impl App {
                     }
                 }
                 if s.dirty_rev > s.synced_rev
-                    && s.active_stroke.is_none()
+                    && s.surface.active_stroke.is_none()
                     && s.autosave_rx.is_none()
                     && !s.is_ai_working()
                     && s.last_mutation
@@ -1063,7 +1409,7 @@ impl App {
                     spawn_sketch_autosave(s, &self.client, &self.journal);
                 }
             }
-            Screen::Inbox => {}
+            Screen::App(_) | Screen::Inbox => {}
         }
 
         // Background 12s offline journal replay for closed documents & offline-created sketchpads
@@ -1096,9 +1442,8 @@ impl App {
                 Screen::Reader(r) => r
                     .last_pen_activity
                     .is_none_or(|t| t.elapsed() >= Duration::from_millis(PEN_QUIET_BEFORE_POLL_MS)),
-                Screen::Sketchpad(s) => s
-                    .last_pen_activity
-                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(PEN_QUIET_BEFORE_POLL_MS)),
+                Screen::Sketchpad(s) => s.surface.is_pen_quiet(),
+                Screen::App(a) => a.surface.is_pen_quiet(),
                 Screen::Inbox => true,
             };
             if pen_quiet {
@@ -1106,7 +1451,7 @@ impl App {
                 let active_doc_id = match &self.screen {
                     Screen::Reader(r) => Some(r.manifest.summary.id.as_str()),
                     Screen::Sketchpad(s) => Some(s.doc_id.as_str()),
-                    Screen::Inbox => None,
+                    Screen::App(_) | Screen::Inbox => None,
                 };
                 let unsynced: Vec<JournalEntry> = self
                     .journal
@@ -1115,49 +1460,8 @@ impl App {
                     .filter(|e| Some(e.doc_id.as_str()) != active_doc_id)
                     .collect();
                 if !unsynced.is_empty() {
-                    let client = self.client.clone();
-                    let journal = self.journal.clone();
-                    let (tx, rx) = mpsc::channel();
-                    thread::spawn(move || {
-                        let mut synced_out: Vec<(String, String, u64)> = Vec::new();
-                        for entry in unsynced {
-                            let old_id = entry.doc_id.clone();
-                            let mut target_id = old_id.clone();
-                            if entry.is_sketch && target_id.starts_with("local_") {
-                                match client.create_sketchpad(&entry.title) {
-                                    Ok(resp) => {
-                                        journal.remap_doc_id(&old_id, &resp.id);
-                                        target_id = resp.id;
-                                    }
-                                    Err(err) => {
-                                        if !err.to_string().contains("returned HTTP") {
-                                            break;
-                                        }
-                                        continue;
-                                    }
-                                }
-                            }
-                            let req = AutosaveRequest {
-                                doc_id: target_id.clone(),
-                                strokes: entry.strokes,
-                                stamps: entry.stamps,
-                                updated_at_ms: entry.updated_at_ms,
-                            };
-                            match client.autosave_doc(&target_id, &req) {
-                                Ok(()) => {
-                                    journal.mark_synced(&target_id, entry.updated_at_ms);
-                                    synced_out.push((old_id, target_id, entry.updated_at_ms));
-                                }
-                                Err(err) => {
-                                    if !err.to_string().contains("returned HTTP") {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        let _ = tx.send(synced_out);
-                    });
-                    self.offline_sync_rx = Some(rx);
+                    self.offline_sync_rx =
+                        Some(spawn_journal_replay(unsynced, &self.client, &self.journal));
                 }
             }
         }
@@ -1252,7 +1556,21 @@ impl App {
         Ok(())
     }
 
+    fn trigger_async_apps_sync(&mut self) {
+        if self.apps_poll_rx.is_some() {
+            return;
+        }
+        let client = self.client.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            // Receiver only drops if App shuts down while GET /apps is in flight.
+            let _ = tx.send(client.list_apps());
+        });
+        self.apps_poll_rx = Some(rx);
+    }
+
     fn trigger_async_inbox_sync(&mut self) {
+        self.trigger_async_apps_sync();
         if self.inbox_poll_rx.is_some() {
             return;
         }
@@ -1260,15 +1578,24 @@ impl App {
         let client = self.client.clone();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
+            // Receiver only drops if App shuts down while GET /docs is in flight.
             let _ = tx.send(client.list_docs());
         });
         self.inbox_poll_rx = Some(rx);
     }
 
     fn sync_inbox(&mut self, show_err: bool) -> bool {
+        let mut apps_changed = false;
+        if let Ok(new_apps) = self.client.list_apps() {
+            if new_apps != self.apps {
+                self.apps = new_apps;
+                apps_changed = true;
+            }
+        }
         match self.client.list_docs() {
             Ok(list) => {
-                let changed = list.len() != self.docs.len()
+                let changed = apps_changed
+                    || list.len() != self.docs.len()
                     || list.iter().zip(self.docs.iter()).any(|(a, b)| {
                         a.id != b.id
                             || a.updated_at != b.updated_at
@@ -1289,7 +1616,7 @@ impl App {
                 if show_err {
                     self.status_msg = Some(format!("OFFLINE: {e}"));
                 }
-                false
+                apps_changed
             }
         }
     }
@@ -1298,8 +1625,16 @@ impl App {
         filtered_doc_indices_for(&self.docs, self.filter)
     }
 
+    fn inbox_item_count(&self) -> usize {
+        if self.filter == InboxFilter::Apps {
+            1 + self.apps.len()
+        } else {
+            self.filtered_doc_indices().len()
+        }
+    }
+
     fn clamp_inbox_page(&mut self) {
-        let count = self.filtered_doc_indices().len();
+        let count = self.inbox_item_count();
         let max_p = count.saturating_sub(1) / INBOX_ROWS_PER_PAGE;
         if self.inbox_page > max_p {
             self.inbox_page = max_p;
@@ -1307,6 +1642,14 @@ impl App {
     }
 
     fn flush_dirty_ink_on_navigation(&mut self) {
+        self.flush_dirty_sync(false);
+    }
+
+    fn flush_dirty_on_shutdown(&mut self) {
+        self.flush_dirty_sync(true);
+    }
+
+    fn flush_dirty_sync(&mut self, delete_empty_new_sketch: bool) {
         match &mut self.screen {
             Screen::Reader(r) => {
                 if let Some(stroke) = r.active_stroke.take() {
@@ -1348,7 +1691,14 @@ impl App {
             Screen::Sketchpad(s) => {
                 s.commit_active_stroke(&self.journal);
                 let doc_id = s.doc_id.clone();
-                if s.newly_created && s.strokes.is_empty() {
+                if s.newly_created && s.surface.strokes.is_empty() {
+                    if delete_empty_new_sketch {
+                        self.journal.remove(&doc_id);
+                        if !doc_id.starts_with("local_") {
+                            // Best-effort cleanup of empty newly-created remote sketchpad on shutdown.
+                            let _ = self.client.delete_doc(&doc_id);
+                        }
+                    }
                     self.journal.flush();
                     return;
                 }
@@ -1363,7 +1713,7 @@ impl App {
                         doc_id: doc_id.clone(),
                         title: s.title.clone(),
                         is_sketch: true,
-                        strokes: s.strokes.clone(),
+                        strokes: s.surface.strokes.clone(),
                         stamps: Vec::new(),
                         updated_at_ms: ts,
                         synced: false,
@@ -1386,7 +1736,7 @@ impl App {
                     if can_autosave {
                         let req = AutosaveRequest {
                             doc_id: target_id.clone(),
-                            strokes: s.strokes.clone(),
+                            strokes: s.surface.strokes.clone(),
                             stamps: Vec::new(),
                             updated_at_ms: ts,
                         };
@@ -1399,7 +1749,7 @@ impl App {
                     }
                 }
             }
-            Screen::Inbox => {}
+            Screen::App(_) | Screen::Inbox => {}
         }
         self.journal.flush();
     }
@@ -1408,7 +1758,7 @@ impl App {
         let active_doc_id = match &self.screen {
             Screen::Reader(r) => Some(r.manifest.summary.id.clone()),
             Screen::Sketchpad(s) => Some(s.doc_id.clone()),
-            Screen::Inbox => None,
+            Screen::App(_) | Screen::Inbox => None,
         };
         let unsynced: Vec<JournalEntry> = self
             .journal
@@ -1462,49 +1812,8 @@ impl App {
             }
         } else if self.offline_sync_rx.is_none() {
             self.last_offline_retry = Instant::now();
-            let client = self.client.clone();
-            let journal = self.journal.clone();
-            let (tx, rx) = mpsc::channel();
-            thread::spawn(move || {
-                let mut synced_out: Vec<(String, String, u64)> = Vec::new();
-                for entry in unsynced {
-                    let old_id = entry.doc_id.clone();
-                    let mut target_id = old_id.clone();
-                    if entry.is_sketch && target_id.starts_with("local_") {
-                        match client.create_sketchpad(&entry.title) {
-                            Ok(resp) => {
-                                journal.remap_doc_id(&old_id, &resp.id);
-                                target_id = resp.id;
-                            }
-                            Err(err) => {
-                                if !err.to_string().contains("returned HTTP") {
-                                    break;
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    let req = AutosaveRequest {
-                        doc_id: target_id.clone(),
-                        strokes: entry.strokes,
-                        stamps: entry.stamps,
-                        updated_at_ms: entry.updated_at_ms,
-                    };
-                    match client.autosave_doc(&target_id, &req) {
-                        Ok(()) => {
-                            journal.mark_synced(&target_id, entry.updated_at_ms);
-                            synced_out.push((old_id, target_id, entry.updated_at_ms));
-                        }
-                        Err(err) => {
-                            if !err.to_string().contains("returned HTTP") {
-                                break;
-                            }
-                        }
-                    }
-                }
-                let _ = tx.send(synced_out);
-            });
-            self.offline_sync_rx = Some(rx);
+            self.offline_sync_rx =
+                Some(spawn_journal_replay(unsynced, &self.client, &self.journal));
         }
     }
 
@@ -1603,16 +1912,10 @@ impl App {
             last_mutation: None,
             autosave_rx: None,
             last_autosave_err: None,
-            strokes: Vec::new(),
-            undo_stack: Vec::new(),
-            eraser_pushed_undo: false,
+            surface: InkSurface::new(Vec::new()),
             replies: Vec::new(),
             comment_view: CommentView::Closed,
             comments_overlay_rect: None,
-            active_stroke: None,
-            eraser_active: false,
-            mode: ActiveMode::Tool(ToolKind::Pen),
-            stroke_size: StrokeSize::Medium,
             rail_open: true,
             cam_x: 0.0,
             cam_y: 0.0,
@@ -1621,7 +1924,6 @@ impl App {
             zoom_dirty: false,
             last_gesture_event: Instant::now(),
             last_hud_flush: Instant::now(),
-            last_pen_activity: None,
             pending_ask_rx: None,
             active_task_id: None,
             task_poll_rx: None,
@@ -1637,6 +1939,30 @@ impl App {
         self.status_msg = None;
         self.trigger_async_inbox_sync();
         self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+    }
+
+    fn open_extension_app(&mut self, id: String, name: String) {
+        self.flush_active_document_async();
+        match self.client.open_app(&id) {
+            Ok(resp) => {
+                self.online = true;
+                self.screen = Screen::App(Box::new(AppState {
+                    id,
+                    name,
+                    status: resp.status,
+                    surface: InkSurface::new(resp.strokes),
+                    unsent_strokes: Vec::new(),
+                    ink_rx: None,
+                }));
+                self.status_msg = None;
+                self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+            }
+            Err(e) => {
+                self.online = false;
+                self.status_msg = Some(format!("OPEN APP ERR: {e}"));
+                self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
+            }
+        }
     }
 
     fn trigger_immediate_reader_autosave(&mut self) {
@@ -1721,7 +2047,7 @@ impl App {
             Screen::Sketchpad(s) => {
                 s.commit_active_stroke(&self.journal);
                 let doc_id = s.doc_id.clone();
-                if s.newly_created && s.strokes.is_empty() {
+                if s.newly_created && s.surface.strokes.is_empty() {
                     self.journal.remove(&doc_id);
                     if !doc_id.starts_with("local_") {
                         let client = self.client.clone();
@@ -1744,7 +2070,7 @@ impl App {
                         };
                         s.last_dirty_ms = ts;
                         let title = s.title.clone();
-                        let strokes = s.strokes.clone();
+                        let strokes = s.surface.strokes.clone();
                         let entry = JournalEntry {
                             doc_id: doc_id.clone(),
                             title: title.clone(),
@@ -1787,111 +2113,8 @@ impl App {
                     }
                 }
             }
-            Screen::Inbox => {}
+            Screen::App(_) | Screen::Inbox => {}
         }
-    }
-
-    fn flush_dirty_on_shutdown(&mut self) {
-        match &mut self.screen {
-            Screen::Reader(r) => {
-                if let Some(stroke) = r.active_stroke.take() {
-                    if !stroke.points.is_empty() {
-                        r.strokes.push(stroke.clone());
-                        r.push_undo(UndoOp::AddStroke(stroke));
-                        mark_reader_dirty(r, &self.journal);
-                    }
-                }
-                let doc_id = r.manifest.summary.id.clone();
-                let has_unsynced_journal = self.journal.load(&doc_id).is_some_and(|j| !j.synced);
-                if r.dirty_rev > r.synced_rev || has_unsynced_journal {
-                    let ts = now_ms();
-                    r.last_dirty_ms = ts;
-                    let entry = JournalEntry {
-                        doc_id: doc_id.clone(),
-                        title: r.manifest.summary.title.clone(),
-                        is_sketch: false,
-                        strokes: r.strokes.clone(),
-                        stamps: r.stamps.clone(),
-                        updated_at_ms: ts,
-                        synced: false,
-                    };
-                    self.journal.save(&entry);
-                    let req = AutosaveRequest {
-                        doc_id: doc_id.clone(),
-                        strokes: r.strokes.clone(),
-                        stamps: r.stamps.clone(),
-                        updated_at_ms: ts,
-                    };
-                    if self.client.autosave_doc(&doc_id, &req).is_ok() {
-                        self.journal.mark_synced(&doc_id, ts);
-                        r.synced_rev = r.dirty_rev;
-                        r.autosave_inflight_rev = r.dirty_rev;
-                        self.online = true;
-                    }
-                }
-            }
-            Screen::Sketchpad(s) => {
-                s.commit_active_stroke(&self.journal);
-                let doc_id = s.doc_id.clone();
-                if s.newly_created && s.strokes.is_empty() {
-                    self.journal.remove(&doc_id);
-                    if !doc_id.starts_with("local_") {
-                        // Best-effort cleanup of empty newly-created remote sketchpad on shutdown.
-                        let _ = self.client.delete_doc(&doc_id);
-                    }
-                } else {
-                    let has_unsynced_journal =
-                        self.journal.load(&doc_id).is_some_and(|j| !j.synced);
-                    if s.dirty_rev > s.synced_rev
-                        || doc_id.starts_with("local_")
-                        || has_unsynced_journal
-                    {
-                        let ts = now_ms();
-                        s.last_dirty_ms = ts;
-                        let entry = JournalEntry {
-                            doc_id: doc_id.clone(),
-                            title: s.title.clone(),
-                            is_sketch: true,
-                            strokes: s.strokes.clone(),
-                            stamps: Vec::new(),
-                            updated_at_ms: ts,
-                            synced: false,
-                        };
-                        self.journal.save(&entry);
-                        let mut target_id = doc_id.clone();
-                        let mut can_autosave = true;
-                        if target_id.starts_with("local_") {
-                            match self.client.create_sketchpad(&s.title) {
-                                Ok(resp) => {
-                                    self.journal.remap_doc_id(&doc_id, &resp.id);
-                                    target_id = resp.id;
-                                    s.doc_id = target_id.clone();
-                                }
-                                Err(_) => {
-                                    can_autosave = false;
-                                }
-                            }
-                        }
-                        if can_autosave {
-                            let req = AutosaveRequest {
-                                doc_id: target_id.clone(),
-                                strokes: s.strokes.clone(),
-                                stamps: Vec::new(),
-                                updated_at_ms: ts,
-                            };
-                            if self.client.autosave_doc(&target_id, &req).is_ok() {
-                                self.journal.mark_synced(&target_id, ts);
-                                s.synced_rev = s.dirty_rev;
-                                s.autosave_inflight_rev = s.dirty_rev;
-                                self.online = true;
-                            }
-                        }
-                    }
-                }
-            }
-            Screen::Inbox => {}
-        }
-        self.journal.flush();
     }
 
     fn trigger_sketchpad_ask(&mut self) {
@@ -1901,7 +2124,7 @@ impl App {
         if s.is_ai_working() {
             return;
         };
-        if s.strokes.is_empty() {
+        if s.surface.strokes.is_empty() {
             self.status_msg = Some("DRAW SOMETHING FIRST, THEN TAP [ASK AI]".into());
             self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
             return;
@@ -1919,12 +2142,13 @@ impl App {
             view_y: s.cam_y,
             view_w: DISPLAY_WIDTH as f32 / s.zoom,
             view_h: DISPLAY_HEIGHT as f32 / s.zoom,
-            strokes: s.strokes.clone(),
+            strokes: s.surface.strokes.clone(),
         };
         let doc_id = s.doc_id.clone();
         let client = self.client.clone();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
+            // Receiver only drops if Sketchpad closes while sketch-ask is in flight.
             let _ = tx.send(client.ask_sketchpad(&doc_id, &req));
         });
         s.pending_ask_rx = Some(rx);
@@ -1970,16 +2194,10 @@ impl App {
                 last_mutation,
                 autosave_rx: None,
                 last_autosave_err: None,
-                strokes,
-                undo_stack: Vec::new(),
-                eraser_pushed_undo: false,
+                surface: InkSurface::new(strokes),
                 replies,
                 comment_view: CommentView::Closed,
                 comments_overlay_rect: None,
-                active_stroke: None,
-                eraser_active: false,
-                mode: ActiveMode::Tool(ToolKind::Pen),
-                stroke_size: StrokeSize::Medium,
                 rail_open: true,
                 cam_x: 0.0,
                 cam_y: 0.0,
@@ -1988,7 +2206,6 @@ impl App {
                 zoom_dirty: false,
                 last_gesture_event: Instant::now(),
                 last_hud_flush: Instant::now(),
-                last_pen_activity: None,
                 pending_ask_rx: None,
                 active_task_id: None,
                 task_poll_rx: None,
@@ -2178,7 +2395,7 @@ impl App {
                     });
                 }
                 Screen::Sketchpad(s) => {
-                    s.mode = match n {
+                    s.surface.mode = match n {
                         0 => ActiveMode::Tool(ToolKind::Pen),
                         1 => ActiveMode::Tool(ToolKind::Pencil),
                         _ => ActiveMode::Tool(ToolKind::Eraser),
@@ -2188,6 +2405,13 @@ impl App {
                     } else {
                         RefreshScope::Full(RefreshMode::FastUi)
                     });
+                }
+                Screen::App(a) => {
+                    a.surface.mode = match n {
+                        0 | 1 => ActiveMode::Tool(ToolKind::Pen),
+                        _ => ActiveMode::Tool(ToolKind::Eraser),
+                    };
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
                 }
                 Screen::Inbox => {}
             },
@@ -2247,7 +2471,7 @@ impl App {
                         }
                     }
                 }
-                Screen::Inbox => {}
+                Screen::App(_) | Screen::Inbox => {}
             },
             InputEvent::TouchPan { .. } => {
                 // Disabled per strict hand-touch policy: only button/control clicks and pinch-zoom act!
@@ -2276,7 +2500,7 @@ impl App {
                         }
                     }
                 }
-                Screen::Inbox => {}
+                Screen::App(_) | Screen::Inbox => {}
             },
             InputEvent::PenDown { x, y, pressure } => {
                 let ux = x as u32;
@@ -2365,6 +2589,7 @@ impl App {
                                             }
                                         }
                                         self.canvas.take_dirty();
+                                        // Best-effort fast partial repaint of erased Reader region.
                                         let _ = backend.present(
                                             &self.canvas,
                                             clamped,
@@ -2418,79 +2643,41 @@ impl App {
                         }
                         return Ok(ink_dirty);
                     }
-                    s.last_pen_activity = Some(Instant::now());
                     let vp = s.viewport();
-                    if vp.contains(ux, uy) {
-                        match s.mode {
-                            ActiveMode::Tool(ToolKind::Eraser) => {
-                                s.eraser_active = true;
-                                s.eraser_pushed_undo = false;
-                                let (wx, wy) = s.screen_to_world(x, y);
-                                if let Some(screen_patch) = erase_sketch_near(s, wx, wy) {
-                                    mark_sketch_dirty(s, &self.journal);
-                                    let clamped = clamp_rect_to(screen_patch, vp);
-                                    if !clamped.is_empty() {
-                                        draw_infinite_dot_grid(
-                                            &mut self.canvas,
-                                            clamped,
-                                            s.cam_x,
-                                            s.cam_y,
-                                            s.zoom,
-                                        );
-                                        for st in &s.strokes {
-                                            replay_sketch_stroke(
-                                                &mut self.canvas,
-                                                st,
-                                                s.cam_x,
-                                                s.cam_y,
-                                                s.zoom,
-                                                Some(clamped),
-                                            );
-                                        }
-                                        self.canvas.take_dirty();
-                                        let _ = backend.present(
-                                            &self.canvas,
-                                            clamped,
-                                            RefreshMode::FastUi,
-                                        );
-                                    }
-                                }
-                            }
-                            ActiveMode::Tool(
-                                tool @ (ToolKind::Pen | ToolKind::Pencil | ToolKind::Highlighter),
-                            ) => {
-                                let width = s.stroke_size.width_for(tool);
-                                let (wx, wy) = s.screen_to_world(x, y);
-                                let world_pt = StrokePoint {
-                                    x: wx,
-                                    y: wy,
-                                    pressure,
-                                };
-                                let screen_pt = StrokePoint { x, y, pressure };
-                                let stroke = Stroke {
-                                    id: Uuid::new_v4().to_string()[..8].to_string(),
-                                    page: 0,
-                                    tool,
-                                    width,
-                                    points: vec![world_pt],
-                                    timestamp_ms: now_ms(),
-                                    author_is_ai: false,
-                                };
-                                let dirty = draw_stroke_segment(
-                                    &mut self.canvas,
-                                    tool,
-                                    width * s.zoom,
-                                    screen_pt,
-                                    screen_pt,
-                                    Some(vp),
-                                );
-                                s.active_stroke = Some(stroke);
-                                if !dirty.is_empty() {
-                                    ink_dirty = ink_dirty.union(&dirty);
-                                }
-                            }
-                            _ => {}
-                        }
+                    let (cam_x, cam_y, zoom) = (s.cam_x, s.cam_y, s.zoom);
+                    let (dirty, erased) = s.surface.pen_down(
+                        &mut self.canvas,
+                        x,
+                        y,
+                        pressure,
+                        cam_x,
+                        cam_y,
+                        zoom,
+                        vp,
+                    );
+                    if !dirty.is_empty() {
+                        ink_dirty = ink_dirty.union(&dirty);
+                    }
+                    if let Some(screen_patch) = erased {
+                        repaint_sketch_erase(
+                            &mut self.canvas,
+                            backend,
+                            s,
+                            &self.journal,
+                            screen_patch,
+                            vp,
+                        );
+                    }
+                } else if let Screen::App(a) = &mut self.screen {
+                    let vp = a.viewport();
+                    let (dirty, erased) =
+                        a.surface
+                            .pen_down(&mut self.canvas, x, y, pressure, 0.0, 0.0, 1.0, vp);
+                    if !dirty.is_empty() {
+                        ink_dirty = ink_dirty.union(&dirty);
+                    }
+                    if let Some(screen_patch) = erased {
+                        repaint_app_erase(&mut self.canvas, backend, a, screen_patch, vp);
                     }
                 }
             }
@@ -2582,6 +2769,7 @@ impl App {
                                     }
                                 }
                                 self.canvas.take_dirty();
+                                // Best-effort fast partial repaint of erased Reader region.
                                 let _ = backend.present(&self.canvas, clamped, RefreshMode::FastUi);
                             }
                         }
@@ -2625,70 +2813,41 @@ impl App {
                     if s.comment_view != CommentView::Closed {
                         return Ok(ink_dirty);
                     }
-                    s.last_pen_activity = Some(Instant::now());
                     let vp = s.viewport();
-                    if s.eraser_active {
-                        let (wx, wy) = s.screen_to_world(x, y);
-                        if let Some(screen_patch) = erase_sketch_near(s, wx, wy) {
-                            mark_sketch_dirty(s, &self.journal);
-                            let clamped = clamp_rect_to(screen_patch, vp);
-                            if !clamped.is_empty() {
-                                draw_infinite_dot_grid(
-                                    &mut self.canvas,
-                                    clamped,
-                                    s.cam_x,
-                                    s.cam_y,
-                                    s.zoom,
-                                );
-                                for st in &s.strokes {
-                                    replay_sketch_stroke(
-                                        &mut self.canvas,
-                                        st,
-                                        s.cam_x,
-                                        s.cam_y,
-                                        s.zoom,
-                                        Some(clamped),
-                                    );
-                                }
-                                self.canvas.take_dirty();
-                                let _ = backend.present(&self.canvas, clamped, RefreshMode::FastUi);
-                            }
-                        }
-                    } else if let (cam_x, cam_y, zoom, Some(stroke)) =
-                        (s.cam_x, s.cam_y, s.zoom, &mut s.active_stroke)
-                    {
-                        if vp.contains(x as u32, y as u32) {
-                            let prev_w = *stroke.points.last().unwrap();
-                            let prev_sx = (prev_w.x - cam_x) * zoom;
-                            let prev_sy = (prev_w.y - cam_y) * zoom;
-                            let dx = x - prev_sx;
-                            let dy = y - prev_sy;
-                            if dx * dx + dy * dy >= 2.25 {
-                                let prev_screen = StrokePoint {
-                                    x: prev_sx,
-                                    y: prev_sy,
-                                    pressure: prev_w.pressure,
-                                };
-                                let next_screen = StrokePoint { x, y, pressure };
-                                let next_w = StrokePoint {
-                                    x: cam_x + x / zoom,
-                                    y: pan_or_cam(cam_y, y, zoom),
-                                    pressure,
-                                };
-                                let dirty = draw_stroke_segment(
-                                    &mut self.canvas,
-                                    stroke.tool,
-                                    stroke.width * zoom,
-                                    prev_screen,
-                                    next_screen,
-                                    Some(vp),
-                                );
-                                stroke.points.push(next_w);
-                                if !dirty.is_empty() {
-                                    ink_dirty = ink_dirty.union(&dirty);
-                                }
-                            }
-                        }
+                    let (cam_x, cam_y, zoom) = (s.cam_x, s.cam_y, s.zoom);
+                    let (dirty, erased) = s.surface.pen_move(
+                        &mut self.canvas,
+                        x,
+                        y,
+                        pressure,
+                        cam_x,
+                        cam_y,
+                        zoom,
+                        vp,
+                    );
+                    if !dirty.is_empty() {
+                        ink_dirty = ink_dirty.union(&dirty);
+                    }
+                    if let Some(screen_patch) = erased {
+                        repaint_sketch_erase(
+                            &mut self.canvas,
+                            backend,
+                            s,
+                            &self.journal,
+                            screen_patch,
+                            vp,
+                        );
+                    }
+                } else if let Screen::App(a) = &mut self.screen {
+                    let vp = a.viewport();
+                    let (dirty, erased) =
+                        a.surface
+                            .pen_move(&mut self.canvas, x, y, pressure, 0.0, 0.0, 1.0, vp);
+                    if !dirty.is_empty() {
+                        ink_dirty = ink_dirty.union(&dirty);
+                    }
+                    if let Some(screen_patch) = erased {
+                        repaint_app_erase(&mut self.canvas, backend, a, screen_patch, vp);
                     }
                 }
             }
@@ -2770,44 +2929,41 @@ impl App {
                     if s.comment_view != CommentView::Closed {
                         return Ok(ink_dirty);
                     }
-                    s.last_pen_activity = Some(Instant::now());
-                    s.eraser_active = false;
-                    s.eraser_pushed_undo = false;
+                    s.surface.last_pen_activity = Some(Instant::now());
                     s.commit_active_stroke(&self.journal);
+                } else if let Screen::App(a) = &mut self.screen {
+                    a.surface.last_pen_activity = Some(Instant::now());
+                    if let Some(stroke) = a.surface.finish_stroke() {
+                        a.unsent_strokes.push(stroke);
+                    }
                 }
             }
             InputEvent::AltEraserDown { x, y } | InputEvent::AltEraserMove { x, y } => {
                 let is_down = matches!(ev, InputEvent::AltEraserDown { .. });
                 if let Screen::Sketchpad(s) = &mut self.screen {
                     if is_down {
-                        s.eraser_pushed_undo = false;
+                        s.surface.eraser_pushed_undo = false;
                     }
                     let vp = s.viewport();
+                    let (cam_x, cam_y, zoom) = (s.cam_x, s.cam_y, s.zoom);
                     let (wx, wy) = s.screen_to_world(x, y);
-                    if let Some(screen_patch) = erase_sketch_near(s, wx, wy) {
-                        mark_sketch_dirty(s, &self.journal);
-                        let clamped = clamp_rect_to(screen_patch, vp);
-                        if !clamped.is_empty() {
-                            draw_infinite_dot_grid(
-                                &mut self.canvas,
-                                clamped,
-                                s.cam_x,
-                                s.cam_y,
-                                s.zoom,
-                            );
-                            for st in &s.strokes {
-                                replay_sketch_stroke(
-                                    &mut self.canvas,
-                                    st,
-                                    s.cam_x,
-                                    s.cam_y,
-                                    s.zoom,
-                                    Some(clamped),
-                                );
-                            }
-                            self.canvas.take_dirty();
-                            let _ = backend.present(&self.canvas, clamped, RefreshMode::FastUi);
-                        }
+                    if let Some(screen_patch) = s.surface.erase_at(wx, wy, cam_x, cam_y, zoom) {
+                        repaint_sketch_erase(
+                            &mut self.canvas,
+                            backend,
+                            s,
+                            &self.journal,
+                            screen_patch,
+                            vp,
+                        );
+                    }
+                } else if let Screen::App(a) = &mut self.screen {
+                    if is_down {
+                        a.surface.eraser_pushed_undo = false;
+                    }
+                    let vp = a.viewport();
+                    if let Some(screen_patch) = a.surface.erase_at(x, y, 0.0, 0.0, 1.0) {
+                        repaint_app_erase(&mut self.canvas, backend, a, screen_patch, vp);
                     }
                 } else if let Screen::Reader(r) = &mut self.screen {
                     let vp = r.viewport();
@@ -2840,21 +2996,27 @@ impl App {
                                 }
                             }
                             self.canvas.take_dirty();
+                            // Best-effort fast partial repaint of erased Reader region.
                             let _ = backend.present(&self.canvas, clamped, RefreshMode::FastUi);
                         }
                     }
                 }
             }
-            InputEvent::AltEraserUp => {
-                if let Screen::Reader(r) = &mut self.screen {
+            InputEvent::AltEraserUp => match &mut self.screen {
+                Screen::Reader(r) => {
                     if !r.erased_batch.is_empty() {
                         let removed = std::mem::take(&mut r.erased_batch);
                         r.push_undo(UndoOp::RemoveStrokes(removed));
                     }
-                } else if let Screen::Sketchpad(s) = &mut self.screen {
-                    s.eraser_pushed_undo = false;
                 }
-            }
+                Screen::Sketchpad(s) => {
+                    s.surface.eraser_pushed_undo = false;
+                }
+                Screen::App(a) => {
+                    a.surface.eraser_pushed_undo = false;
+                }
+                Screen::Inbox => {}
+            },
             InputEvent::Quit => {}
         }
         Ok(ink_dirty)
@@ -2893,6 +3055,10 @@ impl App {
             (Screen::Sketchpad(_), PhysicalButton::Home) => {
                 self.trigger_action(UiAction::CloseSketchpad, backend)
             }
+            (Screen::App(_), PhysicalButton::Home) => {
+                self.trigger_action(UiAction::CloseApp, backend)
+            }
+            (Screen::App(_), PhysicalButton::Left | PhysicalButton::Right) => Ok(()),
             (_, PhysicalButton::Power) => {
                 if self
                     .last_wake
@@ -2956,15 +3122,45 @@ impl App {
             UiAction::NewSketchpad => {
                 self.create_and_open_sketchpad();
             }
+            UiAction::OpenExtensionApp { id, name } => {
+                self.open_extension_app(id, name);
+            }
+            UiAction::CloseApp => {
+                self.filter = InboxFilter::Apps;
+                self.screen = Screen::Inbox;
+                self.status_msg = None;
+                self.trigger_async_inbox_sync();
+                self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+            }
+            UiAction::ResetExtensionApp => {
+                if let Screen::App(a) = &mut self.screen {
+                    a.ink_rx = None;
+                    a.unsent_strokes.clear();
+                    a.surface.active_stroke = None;
+                    match self.client.reset_app(&a.id) {
+                        Ok(resp) => {
+                            self.online = true;
+                            a.surface = InkSurface::new(resp.strokes);
+                            a.status = resp.status;
+                            self.status_msg = None;
+                        }
+                        Err(e) => {
+                            self.online = false;
+                            a.status = format!("RESET ERR: {e}");
+                        }
+                    }
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                }
+            }
             UiAction::CloseSketchpad => {
                 self.close_sketchpad();
             }
             UiAction::ClearSketchpad => {
                 if let Screen::Sketchpad(s) = &mut self.screen {
                     s.commit_active_stroke(&self.journal);
-                    if !s.strokes.is_empty() {
-                        s.push_undo_snapshot();
-                        s.strokes.clear();
+                    if !s.surface.strokes.is_empty() {
+                        s.surface.push_undo_snapshot();
+                        s.surface.strokes.clear();
                         mark_sketch_dirty(s, &self.journal);
                     }
                     s.comment_view = CommentView::Closed;
@@ -2982,7 +3178,7 @@ impl App {
                         doc_id: s.doc_id.clone(),
                         title: s.title.clone(),
                         is_sketch: true,
-                        strokes: s.strokes.clone(),
+                        strokes: s.surface.strokes.clone(),
                         stamps: Vec::new(),
                         updated_at_ms: ts,
                         synced: false,
@@ -2997,7 +3193,7 @@ impl App {
                     if !s.doc_id.starts_with("local_") {
                         let req = AutosaveRequest {
                             doc_id: s.doc_id.clone(),
-                            strokes: s.strokes.clone(),
+                            strokes: s.surface.strokes.clone(),
                             stamps: Vec::new(),
                             updated_at_ms: ts,
                         };
@@ -3045,6 +3241,7 @@ impl App {
                 self.flush_dirty_on_shutdown();
                 self.status_msg = Some("SWITCHING TO RM OS... (HOLD LEFT+RIGHT TO RETURN)".into());
                 self.render_screen(backend.battery_percent());
+                // Best-effort status toast flush right before handing display over to xochitl.
                 let _ = backend.present(
                     &self.canvas,
                     Rect::new(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT),
@@ -3052,6 +3249,7 @@ impl App {
                 );
                 #[cfg(target_os = "linux")]
                 {
+                    // Best-effort systemctl handoff to stock reMarkable OS.
                     let _ = std::process::Command::new("systemctl")
                         .args(["start", "--no-block", "xochitl.service"])
                         .status();
@@ -3066,6 +3264,9 @@ impl App {
                 self.filter = tab;
                 self.inbox_page = 0;
                 self.status_msg = None;
+                if tab == InboxFilter::Apps {
+                    self.trigger_async_apps_sync();
+                }
                 self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
             }
             UiAction::InboxArchive(doc_id) => {
@@ -3142,7 +3343,7 @@ impl App {
                         is_doc_archived(&r.manifest.summary),
                     )),
                     Screen::Sketchpad(s) => Some((s.doc_id.clone(), s.archived)),
-                    Screen::Inbox => None,
+                    Screen::App(_) | Screen::Inbox => None,
                 };
                 if let Some((doc_id, currently_archived)) = target {
                     match self.client.archive_doc(&doc_id, !currently_archived) {
@@ -3180,6 +3381,7 @@ impl App {
                     let r = btn.rect;
                     self.canvas.fill_rect(Rect::new(r.x, r.y, 10, r.h), 15);
                     self.canvas.take_dirty();
+                    // Best-effort instant tactile selection bar flash before document load.
                     let _ = backend.present(&self.canvas, r, RefreshMode::FastInk);
                 }
                 self.open_document(idx);
@@ -3191,7 +3393,7 @@ impl App {
                 }
             }
             UiAction::InboxNext => {
-                let count = self.filtered_doc_indices().len();
+                let count = self.inbox_item_count();
                 let max_p = count.saturating_sub(1) / INBOX_ROWS_PER_PAGE;
                 if self.inbox_page < max_p {
                     self.inbox_page += 1;
@@ -3209,7 +3411,7 @@ impl App {
                     self.status_msg = None;
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
                 }
-                Screen::Inbox => {}
+                Screen::App(_) | Screen::Inbox => {}
             },
             UiAction::ResetZoom => {
                 if let Screen::Reader(r) = &mut self.screen {
@@ -3239,7 +3441,7 @@ impl App {
                     self.status_msg = None;
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                 }
-                Screen::Inbox => {}
+                Screen::App(_) | Screen::Inbox => {}
             },
             UiAction::OpenComment(idx) => match &mut self.screen {
                 Screen::Reader(r) => {
@@ -3277,7 +3479,7 @@ impl App {
                     self.status_msg = None;
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                 }
-                Screen::Inbox => {}
+                Screen::App(_) | Screen::Inbox => {}
             },
             UiAction::CloseComments => match &mut self.screen {
                 Screen::Reader(r) => {
@@ -3292,7 +3494,7 @@ impl App {
                     self.status_msg = None;
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                 }
-                Screen::Inbox => {}
+                Screen::App(_) | Screen::Inbox => {}
             },
             UiAction::BackToInbox => {
                 self.flush_active_document_async();
@@ -3362,13 +3564,18 @@ impl App {
                     });
                 }
                 Screen::Sketchpad(s) => {
-                    s.mode = ActiveMode::Tool(t);
+                    s.surface.mode = ActiveMode::Tool(t);
                     self.status_msg = None;
                     self.pending_refresh = Some(if s.rail_open {
                         RefreshScope::LeftRailFast
                     } else {
                         RefreshScope::Full(RefreshMode::FastUi)
                     });
+                }
+                Screen::App(a) => {
+                    a.surface.mode = ActiveMode::Tool(t);
+                    self.status_msg = None;
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
                 }
                 Screen::Inbox => {}
             },
@@ -3418,14 +3625,15 @@ impl App {
                     }
                 }
                 Screen::Sketchpad(s) => {
-                    s.active_stroke = None;
-                    s.eraser_active = false;
-                    s.eraser_pushed_undo = false;
-                    if let Some(prev_strokes) = s.undo_stack.pop() {
-                        s.strokes = prev_strokes;
-                        s.last_pen_activity = Some(Instant::now());
+                    if s.surface.undo() {
                         mark_sketch_dirty(s, &self.journal);
                         self.status_msg = Some("Undid last action".into());
+                        self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Regal));
+                    }
+                }
+                Screen::App(a) => {
+                    if a.surface.undo() {
+                        a.sync_unsent_with_surface();
                         self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Regal));
                     }
                 }
@@ -3566,6 +3774,7 @@ impl App {
             Screen::Inbox => self.render_inbox_swiss(battery),
             Screen::Reader(_) => self.render_reader_swiss(battery),
             Screen::Sketchpad(_) => self.render_sketchpad_swiss(battery),
+            Screen::App(_) => self.render_app_swiss(),
         }
     }
 
@@ -3692,9 +3901,9 @@ impl App {
             UiAction::SyncInbox,
         );
 
-        // 2. Precision 4-Column Segmented Tab Grid (96..170): ALL · READING · PLANS · ARCHIVE
+        // 2. Precision 5-Column Segmented Tab Grid (96..170): ALL · READING · PLANS · APPS · ARCHIVE
         let tab_y = INBOX_TOP_H;
-        let col_w = DISPLAY_WIDTH / 4; // 351px each
+        let col_w = DISPLAY_WIDTH / 5; // 280px each (last column 284px)
         let counts = [
             self.docs
                 .iter()
@@ -3708,6 +3917,7 @@ impl App {
                 .iter()
                 .filter(|d| InboxFilter::Plans.matches(d))
                 .count(),
+            1 + self.apps.len(),
             self.docs
                 .iter()
                 .filter(|d| InboxFilter::Archive.matches(d))
@@ -3717,7 +3927,8 @@ impl App {
             (InboxFilter::All, format!("ALL [{:02}]", counts[0])),
             (InboxFilter::Reading, format!("READING [{:02}]", counts[1])),
             (InboxFilter::Plans, format!("PLANS [{:02}]", counts[2])),
-            (InboxFilter::Archive, format!("ARCHIVE [{:02}]", counts[3])),
+            (InboxFilter::Apps, format!("APPS [{:02}]", counts[3])),
+            (InboxFilter::Archive, format!("ARCHIVE [{:02}]", counts[4])),
         ];
         for (i, (tab, label)) in tabs.iter().enumerate() {
             let x = i as u32 * col_w;
@@ -3732,12 +3943,12 @@ impl App {
             if i > 0 {
                 self.canvas.draw_vline(x, tab_y, INBOX_TAB_H, 2, 18);
             }
-            let sz = 19.5;
+            let sz = 18.0;
             let tw = self.text.measure_width(label, sz, FontStyle::Mono);
             self.text.draw_text(
                 &mut self.canvas,
                 (r.x as f32 + (r.w as f32 - tw) * 0.5).round() as i32,
-                (r.y + 26) as i32,
+                (r.y + 27) as i32,
                 label,
                 sz,
                 if active { 255 } else { 25 },
@@ -3770,184 +3981,288 @@ impl App {
             y += 54;
         }
 
-        // 3. Architectural Indexed Document List
-        let indices = self.filtered_doc_indices();
-        if indices.is_empty() {
-            let (empty_hdr, empty_sub) = if self.filter == InboxFilter::Archive {
-                (
-                    "00 // ARCHIVE EMPTY",
-                    "Tap ARCHIVE on any Inbox row or open document to file it here non-destructively.",
-                )
-            } else {
-                (
-                    "00 // QUEUE EMPTY",
-                    "Tap REFRESH to run the reader, or push docs via kainote-daemon push",
-                )
-            };
-            self.text.draw_text(
-                &mut self.canvas,
-                44,
-                (y + 64) as i32,
-                empty_hdr,
-                30.0,
-                60,
-                FontStyle::Mono,
-                None,
-            );
-            self.text.draw_text(
-                &mut self.canvas,
-                44,
-                (y + 120) as i32,
-                empty_sub,
-                23.0,
-                95,
-                FontStyle::Sans,
-                None,
-            );
-        } else {
+        // 3. APPS 2-Column Swiss Tile Grid OR Architectural Indexed Document List
+        if self.filter == InboxFilter::Apps {
+            let mut tiles: Vec<(String, &'static str, UiAction)> =
+                Vec::with_capacity(1 + self.apps.len());
+            tiles.push((
+                "SKETCHPAD".to_string(),
+                "BUILT-IN · INFINITE CANVAS",
+                UiAction::NewSketchpad,
+            ));
+            for app in &self.apps {
+                tiles.push((
+                    app.name.clone(),
+                    "EXTENSION",
+                    UiAction::OpenExtensionApp {
+                        id: app.id.clone(),
+                        name: app.name.clone(),
+                    },
+                ));
+            }
             let start = self.inbox_page * INBOX_ROWS_PER_PAGE;
-            let end = (start + INBOX_ROWS_PER_PAGE).min(indices.len());
-            let row_h = 128u32;
-            let in_archive_tab = self.filter == InboxFilter::Archive;
+            let end = (start + INBOX_ROWS_PER_PAGE).min(tiles.len());
+            let tile_w = 652u32;
+            let tile_h = 204u32;
+            let gap_x = 28u32;
+            let gap_y = 24u32;
+            let grid_y = y + 8;
 
-            for (pos, &doc_idx) in indices[start..end].iter().enumerate() {
-                if y + row_h > INBOX_BOTTOM_Y {
+            for (pos, (title, subtitle, action)) in tiles[start..end].iter().enumerate() {
+                let col = (pos % 2) as u32;
+                let row_idx = (pos / 2) as u32;
+                let tx = 36 + col * (tile_w + gap_x);
+                let ty = grid_y + row_idx * (tile_h + gap_y);
+                if ty + tile_h > INBOX_BOTTOM_Y {
                     break;
                 }
-                let doc = self.docs[doc_idx].clone();
-                let row = Rect::new(36, y, DISPLAY_WIDTH - 72, row_h);
+                let tile = Rect::new(tx, ty, tile_w, tile_h);
+                self.canvas
+                    .fill_rect(Rect::new(tx + 5, ty + 5, tile_w, tile_h), 210);
+                self.canvas.fill_rect(tile, 255);
+                self.canvas.stroke_rect(tile, 3, 18);
 
-                // Oversized Swiss monospaced index numeral (01, 02, 03...)
                 let num_str = format!("{:02}", start + pos + 1);
                 self.text.draw_text(
                     &mut self.canvas,
-                    44,
-                    (y + 34) as i32,
+                    (tx + 24) as i32,
+                    (ty + 22) as i32,
                     &num_str,
-                    46.0,
+                    34.0,
                     115,
                     FontStyle::Mono,
-                    Some(row),
+                    Some(tile),
                 );
 
-                // Compact solid source/category pill + monospaced telemetry line
-                let badge_label = doc_row_badge(&doc);
-                let bw_text = self
+                let sub_w = self
                     .text
-                    .measure_width(badge_label, 16.5, FontStyle::Mono)
+                    .measure_width(subtitle, 16.0, FontStyle::Mono)
                     .ceil() as u32;
-                let badge = Rect::new(140, y + 20, bw_text + 22, 28);
+                let badge = Rect::new(tx + 92, ty + 25, sub_w + 22, 28);
                 self.canvas.fill_rect(badge, 22);
                 self.text.draw_text(
                     &mut self.canvas,
                     (badge.x + 11) as i32,
                     (badge.y + 6) as i32,
-                    badge_label,
-                    16.5,
+                    subtitle,
+                    16.0,
                     255,
                     FontStyle::Mono,
                     Some(badge),
                 );
 
-                let author_part = doc
-                    .author
-                    .as_deref()
-                    .map(|a| format!("{}  ·  ", a.to_ascii_uppercase()))
-                    .unwrap_or_default();
-                let reply_part = if doc.reply_count > 0 {
-                    format!(
-                        "  ·  {} AI REPL{}",
-                        doc.reply_count,
-                        if doc.reply_count == 1 { "Y" } else { "IES" }
-                    )
-                } else {
-                    String::new()
-                };
-                let status_lbl = if is_doc_archived(&doc) {
-                    "ARCHIVED"
-                } else {
-                    doc.status.label()
-                };
-                let meta = format!(
-                    "{}{}P  ·  {}{}",
-                    author_part, doc.page_count, status_lbl, reply_part
-                );
-                let meta_x = badge.right() + 14;
-                let meta_clip = Rect::new(meta_x, y + 16, 1076u32.saturating_sub(meta_x), 34);
-                self.text.draw_text(
-                    &mut self.canvas,
-                    meta_x as i32,
-                    (y + 24) as i32,
-                    &meta,
-                    18.0,
-                    95,
-                    FontStyle::Mono,
-                    Some(meta_clip),
-                );
+                self.canvas
+                    .draw_hline(tx + 24, ty + 72, tile_w - 48, 1, 195);
 
-                // Crisp bold document title (clamped cleanly left of dot bar & row triage buttons)
-                let title_fit = self
-                    .text
-                    .fit_text(&doc.title, 28.0, FontStyle::SansBold, 920.0);
+                let title_fit =
+                    self.text
+                        .fit_text(title, 30.0, FontStyle::SansBold, (tile_w - 48) as f32);
                 self.text.draw_text(
                     &mut self.canvas,
-                    140,
-                    (y + 60) as i32,
+                    (tx + 24) as i32,
+                    (ty + 100) as i32,
                     &title_fit,
-                    28.0,
+                    30.0,
                     14,
                     FontStyle::SansBold,
-                    Some(row),
+                    Some(tile),
                 );
 
-                // Right-side 1-tap non-destructive triage buttons (with non-overlapping OpenDoc rect!)
-                let open_rect = if !in_archive_tab {
-                    let filled_dots = if doc.reply_count > 0 {
-                        (doc.reply_count + 1).min(doc.page_count).max(1)
-                    } else if doc.status == DocStatus::Unread {
-                        0
-                    } else {
-                        1
-                    };
-                    draw_dot_bar(&mut self.canvas, 1090, y + 64, filled_dots, doc.page_count);
-                    let arch_btn = Rect::new(1224, y + 41, 136, 46);
-                    self.draw_swiss_pill_opt(
-                        arch_btn,
-                        "ARCHIVE",
-                        false,
-                        UiAction::InboxArchive(doc.id.clone()),
-                        true,
-                    );
-                    Rect::new(36, y, 1206 - 36, row_h)
-                } else {
-                    let restore_btn = Rect::new(1096, y + 41, 132, 46);
-                    let delete_btn = Rect::new(1240, y + 41, 120, 46);
-                    self.draw_swiss_pill_opt(
-                        restore_btn,
-                        "RESTORE",
-                        false,
-                        UiAction::InboxRestore(doc.id.clone()),
-                        true,
-                    );
-                    self.draw_swiss_pill_opt(
-                        delete_btn,
-                        "DELETE",
-                        true,
-                        UiAction::InboxDelete(doc.id.clone()),
-                        true,
-                    );
-                    Rect::new(36, y, 1078 - 36, row_h)
-                };
-
-                // Clean Swiss architectural hairline rule
-                self.canvas
-                    .draw_hline(36, y + row_h - 2, DISPLAY_WIDTH - 72, 2, 185);
+                self.text.draw_text(
+                    &mut self.canvas,
+                    (tx + tile_w - 104) as i32,
+                    (ty + tile_h - 36) as i32,
+                    "OPEN >",
+                    17.5,
+                    70,
+                    FontStyle::Mono,
+                    Some(tile),
+                );
 
                 self.buttons.push(UiButton {
-                    rect: open_rect,
-                    action: UiAction::OpenDoc(doc_idx),
+                    rect: tile,
+                    action: action.clone(),
                 });
-                y += row_h;
+            }
+        } else {
+            let indices = self.filtered_doc_indices();
+            if indices.is_empty() {
+                let (empty_hdr, empty_sub) = if self.filter == InboxFilter::Archive {
+                    (
+                        "00 // ARCHIVE EMPTY",
+                        "Tap ARCHIVE on any Inbox row or open document to file it here non-destructively.",
+                    )
+                } else {
+                    (
+                        "00 // QUEUE EMPTY",
+                        "Tap REFRESH to run the reader, or push docs via kainote-daemon push",
+                    )
+                };
+                self.text.draw_text(
+                    &mut self.canvas,
+                    44,
+                    (y + 64) as i32,
+                    empty_hdr,
+                    30.0,
+                    60,
+                    FontStyle::Mono,
+                    None,
+                );
+                self.text.draw_text(
+                    &mut self.canvas,
+                    44,
+                    (y + 120) as i32,
+                    empty_sub,
+                    23.0,
+                    95,
+                    FontStyle::Sans,
+                    None,
+                );
+            } else {
+                let start = self.inbox_page * INBOX_ROWS_PER_PAGE;
+                let end = (start + INBOX_ROWS_PER_PAGE).min(indices.len());
+                let row_h = 128u32;
+                let in_archive_tab = self.filter == InboxFilter::Archive;
+
+                for (pos, &doc_idx) in indices[start..end].iter().enumerate() {
+                    if y + row_h > INBOX_BOTTOM_Y {
+                        break;
+                    }
+                    let doc = self.docs[doc_idx].clone();
+                    let row = Rect::new(36, y, DISPLAY_WIDTH - 72, row_h);
+
+                    // Oversized Swiss monospaced index numeral (01, 02, 03...)
+                    let num_str = format!("{:02}", start + pos + 1);
+                    self.text.draw_text(
+                        &mut self.canvas,
+                        44,
+                        (y + 34) as i32,
+                        &num_str,
+                        46.0,
+                        115,
+                        FontStyle::Mono,
+                        Some(row),
+                    );
+
+                    // Compact solid source/category pill + monospaced telemetry line
+                    let badge_label = doc_row_badge(&doc);
+                    let bw_text = self
+                        .text
+                        .measure_width(badge_label, 16.5, FontStyle::Mono)
+                        .ceil() as u32;
+                    let badge = Rect::new(140, y + 20, bw_text + 22, 28);
+                    self.canvas.fill_rect(badge, 22);
+                    self.text.draw_text(
+                        &mut self.canvas,
+                        (badge.x + 11) as i32,
+                        (badge.y + 6) as i32,
+                        badge_label,
+                        16.5,
+                        255,
+                        FontStyle::Mono,
+                        Some(badge),
+                    );
+
+                    let author_part = doc
+                        .author
+                        .as_deref()
+                        .map(|a| format!("{}  ·  ", a.to_ascii_uppercase()))
+                        .unwrap_or_default();
+                    let reply_part = if doc.reply_count > 0 {
+                        format!(
+                            "  ·  {} AI REPL{}",
+                            doc.reply_count,
+                            if doc.reply_count == 1 { "Y" } else { "IES" }
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let status_lbl = if is_doc_archived(&doc) {
+                        "ARCHIVED"
+                    } else {
+                        doc.status.label()
+                    };
+                    let meta = format!(
+                        "{}{}P  ·  {}{}",
+                        author_part, doc.page_count, status_lbl, reply_part
+                    );
+                    let meta_x = badge.right() + 14;
+                    let meta_clip = Rect::new(meta_x, y + 16, 1076u32.saturating_sub(meta_x), 34);
+                    self.text.draw_text(
+                        &mut self.canvas,
+                        meta_x as i32,
+                        (y + 24) as i32,
+                        &meta,
+                        18.0,
+                        95,
+                        FontStyle::Mono,
+                        Some(meta_clip),
+                    );
+
+                    // Crisp bold document title (clamped cleanly left of dot bar & row triage buttons)
+                    let title_fit =
+                        self.text
+                            .fit_text(&doc.title, 28.0, FontStyle::SansBold, 920.0);
+                    self.text.draw_text(
+                        &mut self.canvas,
+                        140,
+                        (y + 60) as i32,
+                        &title_fit,
+                        28.0,
+                        14,
+                        FontStyle::SansBold,
+                        Some(row),
+                    );
+
+                    // Right-side 1-tap non-destructive triage buttons (with non-overlapping OpenDoc rect!)
+                    let open_rect = if !in_archive_tab {
+                        let filled_dots = if doc.reply_count > 0 {
+                            (doc.reply_count + 1).min(doc.page_count).max(1)
+                        } else if doc.status == DocStatus::Unread {
+                            0
+                        } else {
+                            1
+                        };
+                        draw_dot_bar(&mut self.canvas, 1090, y + 64, filled_dots, doc.page_count);
+                        let arch_btn = Rect::new(1224, y + 41, 136, 46);
+                        self.draw_swiss_pill_opt(
+                            arch_btn,
+                            "ARCHIVE",
+                            false,
+                            UiAction::InboxArchive(doc.id.clone()),
+                            true,
+                        );
+                        Rect::new(36, y, 1206 - 36, row_h)
+                    } else {
+                        let restore_btn = Rect::new(1096, y + 41, 132, 46);
+                        let delete_btn = Rect::new(1240, y + 41, 120, 46);
+                        self.draw_swiss_pill_opt(
+                            restore_btn,
+                            "RESTORE",
+                            false,
+                            UiAction::InboxRestore(doc.id.clone()),
+                            true,
+                        );
+                        self.draw_swiss_pill_opt(
+                            delete_btn,
+                            "DELETE",
+                            true,
+                            UiAction::InboxDelete(doc.id.clone()),
+                            true,
+                        );
+                        Rect::new(36, y, 1078 - 36, row_h)
+                    };
+
+                    // Clean Swiss architectural hairline rule
+                    self.canvas
+                        .draw_hline(36, y + row_h - 2, DISPLAY_WIDTH - 72, 2, 185);
+
+                    self.buttons.push(UiButton {
+                        rect: open_rect,
+                        action: UiAction::OpenDoc(doc_idx),
+                    });
+                    y += row_h;
+                }
             }
         }
 
@@ -3958,7 +4273,7 @@ impl App {
             .draw_hline(0, INBOX_BOTTOM_Y, DISPLAY_WIDTH, 3, 18);
 
         let third = DISPLAY_WIDTH / 3;
-        let max_p = (indices.len().saturating_sub(1) / INBOX_ROWS_PER_PAGE) + 1;
+        let max_p = (self.inbox_item_count().saturating_sub(1) / INBOX_ROWS_PER_PAGE) + 1;
         let labels = [
             "[ ◄ ]  PREV",
             &format!(
@@ -4500,11 +4815,120 @@ impl App {
             }
             Screen::Sketchpad(s) => {
                 if s.rail_open {
-                    self.draw_sketchpad_left_rail(s.mode, false);
+                    self.draw_sketchpad_left_rail(s.surface.mode, false);
                 }
             }
-            Screen::Inbox => {}
+            Screen::App(_) | Screen::Inbox => {}
         }
+    }
+
+    /// Fixed `1404 x 1872` extension app screen (`Screen::App`) with no dot grid or pan/zoom,
+    /// reusing `InkSurface` stroke rasterization + crisp Swiss top bar (`BACK`, `name`, `status`, `PEN`, `ERASER`, `UNDO`, `NEW`).
+    fn render_app_swiss(&mut self) {
+        self.canvas.clear(255);
+        let (name, status, mode) = {
+            let Screen::App(a) = &self.screen else {
+                return;
+            };
+            a.surface
+                .render_strokes(&mut self.canvas, 0.0, 0.0, 1.0, Some(a.viewport()));
+            (a.name.clone(), a.status.clone(), a.surface.mode)
+        };
+
+        // Top header bar (0..READER_TOP_H)
+        self.canvas
+            .fill_rect(Rect::new(0, 0, DISPLAY_WIDTH, READER_TOP_H), 255);
+        self.canvas
+            .draw_hline(0, READER_TOP_H - 2, DISPLAY_WIDTH, 2, 18);
+
+        self.draw_swiss_icon_label_btn_opt(
+            Rect::new(12, 12, 112, 40),
+            Icon::Back,
+            "BACK",
+            false,
+            UiAction::CloseApp,
+            true,
+        );
+        self.canvas.draw_vline(136, 12, 40, 2, 185);
+
+        let status_trimmed = status.trim();
+        let max_name_w = if status_trimmed.is_empty() {
+            750.0
+        } else {
+            280.0
+        };
+        let name_fit = self.text.fit_text(
+            &name.to_ascii_uppercase(),
+            20.0,
+            FontStyle::Mono,
+            max_name_w,
+        );
+        self.text.draw_text(
+            &mut self.canvas,
+            150,
+            21,
+            &name_fit,
+            20.0,
+            18,
+            FontStyle::Mono,
+            None,
+        );
+
+        if !status_trimmed.is_empty() {
+            let name_w = self
+                .text
+                .measure_width(&name_fit, 20.0, FontStyle::Mono)
+                .ceil() as u32;
+            let div_x = (150 + name_w + 16).min(450);
+            self.canvas.draw_vline(div_x, 16, 32, 1, 185);
+            let status_x = div_x + 14;
+            let status_max_w = 922u32.saturating_sub(status_x) as f32;
+            let status_fit =
+                self.text
+                    .fit_text(status_trimmed, 19.0, FontStyle::Sans, status_max_w);
+            self.text.draw_text(
+                &mut self.canvas,
+                status_x as i32,
+                21,
+                &status_fit,
+                19.0,
+                35,
+                FontStyle::Sans,
+                Some(Rect::new(status_x, 8, 922u32.saturating_sub(status_x), 48)),
+            );
+        }
+
+        self.draw_swiss_icon_label_btn_opt(
+            Rect::new(934, 12, 100, 40),
+            Icon::Pen,
+            "PEN",
+            mode == ActiveMode::Tool(ToolKind::Pen),
+            UiAction::SelectTool(ToolKind::Pen),
+            true,
+        );
+        self.draw_swiss_icon_label_btn_opt(
+            Rect::new(1042, 12, 134, 40),
+            Icon::Eraser,
+            "ERASER",
+            mode == ActiveMode::Tool(ToolKind::Eraser),
+            UiAction::SelectTool(ToolKind::Eraser),
+            true,
+        );
+        self.draw_swiss_icon_label_btn_opt(
+            Rect::new(1184, 12, 108, 40),
+            Icon::Undo,
+            "UNDO",
+            false,
+            UiAction::Undo,
+            true,
+        );
+        self.draw_swiss_pill_opt(
+            Rect::new(1300, 12, 92, 40),
+            "NEW",
+            false,
+            UiAction::ResetExtensionApp,
+            true,
+        );
     }
 
     /// Unlimited 2D Dot-Grid AI Sketchpad renderer (supports both direct AI canvas drawing AND collapsible overlay replies!).
@@ -4529,14 +4953,14 @@ impl App {
             (
                 s.title.clone(),
                 s.archived,
-                s.mode,
+                s.surface.mode,
                 s.rail_open,
                 s.cam_x,
                 s.cam_y,
                 s.zoom,
                 s.is_ai_working(),
                 s.comment_view.clone(),
-                s.strokes.clone(),
+                s.surface.strokes.clone(),
                 s.replies.clone(),
                 s.viewport(),
             )
@@ -4551,14 +4975,9 @@ impl App {
             zoom,
         );
 
-        for st in strokes.iter().filter(|s| s.tool == ToolKind::Highlighter) {
-            replay_sketch_stroke(&mut self.canvas, st, cam_x, cam_y, zoom, Some(vp));
-        }
-        for st in strokes
-            .iter()
-            .filter(|s| matches!(s.tool, ToolKind::Pen | ToolKind::Pencil))
-        {
-            replay_sketch_stroke(&mut self.canvas, st, cam_x, cam_y, zoom, Some(vp));
+        if let Screen::Sketchpad(s) = &self.screen {
+            s.surface
+                .render_strokes(&mut self.canvas, cam_x, cam_y, zoom, Some(vp));
         }
 
         if rail_open {
@@ -5979,6 +6398,45 @@ fn rects_intersect(a: Rect, b: Rect) -> bool {
         && a.bottom() > b.y
 }
 
+fn repaint_sketch_erase(
+    canvas: &mut Canvas,
+    backend: &mut dyn PlatformBackend,
+    s: &mut SketchpadState,
+    journal: &LocalJournal,
+    screen_patch: Rect,
+    vp: Rect,
+) {
+    mark_sketch_dirty(s, journal);
+    let clamped = clamp_rect_to(screen_patch, vp);
+    if !clamped.is_empty() {
+        draw_infinite_dot_grid(canvas, clamped, s.cam_x, s.cam_y, s.zoom);
+        s.surface
+            .render_strokes(canvas, s.cam_x, s.cam_y, s.zoom, Some(clamped));
+        canvas.take_dirty();
+        // Best-effort fast partial repaint of erased Sketchpad region.
+        let _ = backend.present(canvas, clamped, RefreshMode::FastUi);
+    }
+}
+
+fn repaint_app_erase(
+    canvas: &mut Canvas,
+    backend: &mut dyn PlatformBackend,
+    a: &mut AppState,
+    screen_patch: Rect,
+    vp: Rect,
+) {
+    a.sync_unsent_with_surface();
+    let clamped = clamp_rect_to(screen_patch, vp);
+    if !clamped.is_empty() {
+        canvas.fill_rect(clamped, 255);
+        a.surface
+            .render_strokes(canvas, 0.0, 0.0, 1.0, Some(clamped));
+        canvas.take_dirty();
+        // Best-effort fast partial repaint of erased App region.
+        let _ = backend.present(canvas, clamped, RefreshMode::FastUi);
+    }
+}
+
 fn clamp_rect_to(a: Rect, bounds: Rect) -> Rect {
     let x1 = a.x.max(bounds.x);
     let y1 = a.y.max(bounds.y);
@@ -6034,11 +6492,6 @@ fn erase_near(r: &mut ReaderState, x: f32, y: f32) -> Option<Rect> {
     }
 }
 
-#[inline]
-fn pan_or_cam(cam_y: f32, sy: f32, zoom: f32) -> f32 {
-    cam_y + sy / zoom
-}
-
 /// Renders an unbounded 2D architectural dot-grid (`48px` world spacing, adaptive when zoomed out)
 /// inside `rect` for the Unlimited Sketchpad.
 fn draw_infinite_dot_grid(canvas: &mut Canvas, rect: Rect, cam_x: f32, cam_y: f32, zoom: f32) {
@@ -6087,75 +6540,7 @@ fn draw_infinite_dot_grid(canvas: &mut Canvas, rect: Rect, cam_x: f32, cam_y: f3
     canvas.mark_dirty(r);
 }
 
-/// Erases any user or AI stroke on the Unlimited Sketchpad within `28px / zoom` of `(wx, wy)`
-/// and returns the dirty screen rectangle to refresh.
-fn erase_sketch_near(s: &mut SketchpadState, wx: f32, wy: f32) -> Option<Rect> {
-    let world_rad = 28.0 / s.zoom.max(0.35);
-    let rad_sq = world_rad * world_rad;
-    let any_hit = s.strokes.iter().any(|st| {
-        st.points.iter().any(|p| {
-            let dx = p.x - wx;
-            let dy = p.y - wy;
-            dx * dx + dy * dy <= rad_sq
-        })
-    });
-    if !any_hit {
-        return None;
-    }
-    if !s.eraser_pushed_undo {
-        s.push_undo_snapshot();
-        s.eraser_pushed_undo = true;
-    }
-
-    let mut dirty = Rect::new(0, 0, 0, 0);
-    let mut kept = Vec::with_capacity(s.strokes.len());
-
-    let cam_x = s.cam_x;
-    let cam_y = s.cam_y;
-    let zoom = s.zoom;
-    let map_wb = |wb: (f32, f32, f32, f32), pad_px: u32| -> Option<Rect> {
-        let sx0 = (wb.0 - cam_x) * zoom;
-        let sy0 = (wb.1 - cam_y) * zoom;
-        let sx1 = (wb.2 - cam_x) * zoom;
-        let sy1 = (wb.3 - cam_y) * zoom;
-        if sx1 < 0.0 || sy1 < 0.0 || sx0 >= DISPLAY_WIDTH as f32 || sy0 >= DISPLAY_HEIGHT as f32 {
-            return None;
-        }
-        let x0 = sx0.floor().clamp(0.0, DISPLAY_WIDTH as f32) as u32;
-        let y0 = sy0.floor().clamp(0.0, DISPLAY_HEIGHT as f32) as u32;
-        let x1 = sx1.ceil().clamp(0.0, DISPLAY_WIDTH as f32) as u32;
-        let y1 = sy1.ceil().clamp(0.0, DISPLAY_HEIGHT as f32) as u32;
-        let r = Rect::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0));
-        Some(r.expand(pad_px, DISPLAY_WIDTH, DISPLAY_HEIGHT))
-    };
-
-    for st in s.strokes.drain(..) {
-        let hit = st.points.iter().any(|p| {
-            let dx = p.x - wx;
-            let dy = p.y - wy;
-            dx * dx + dy * dy <= rad_sq
-        });
-        if hit {
-            if let Some(wb) = st.world_bounds() {
-                let pad = ((st.width * zoom).ceil() as u32).max(10) + 6;
-                if let Some(sr) = map_wb(wb, pad) {
-                    dirty = dirty.union(&sr);
-                }
-            }
-        } else {
-            kept.push(st);
-        }
-    }
-    s.strokes = kept;
-
-    if dirty.is_empty() {
-        None
-    } else {
-        Some(dirty)
-    }
-}
-
-/// Renders an unbounded world-space `Stroke` onto the Sketchpad screen viewport and returns its dirty screen `Rect`.
+/// Renders an unbounded world-space `Stroke` onto the Sketchpad or App screen viewport and returns its dirty screen `Rect`.
 fn replay_sketch_stroke(
     canvas: &mut Canvas,
     stroke: &Stroke,
@@ -6243,12 +6628,63 @@ fn mark_sketch_dirty(s: &mut SketchpadState, journal: &LocalJournal) {
         doc_id: s.doc_id.clone(),
         title: s.title.clone(),
         is_sketch: true,
-        strokes: s.strokes.clone(),
+        strokes: s.surface.strokes.clone(),
         stamps: Vec::new(),
         updated_at_ms: ts,
         synced: false,
     };
     journal.save_async(entry);
+}
+
+fn spawn_journal_replay(
+    unsynced: Vec<JournalEntry>,
+    client: &DaemonClient,
+    journal: &LocalJournal,
+) -> Receiver<Vec<(String, String, u64)>> {
+    let client = client.clone();
+    let journal = journal.clone();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut synced_out: Vec<(String, String, u64)> = Vec::new();
+        for entry in unsynced {
+            let old_id = entry.doc_id.clone();
+            let mut target_id = old_id.clone();
+            if entry.is_sketch && target_id.starts_with("local_") {
+                match client.create_sketchpad(&entry.title) {
+                    Ok(resp) => {
+                        journal.remap_doc_id(&old_id, &resp.id);
+                        target_id = resp.id;
+                    }
+                    Err(err) => {
+                        if !err.to_string().contains("returned HTTP") {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let req = AutosaveRequest {
+                doc_id: target_id.clone(),
+                strokes: entry.strokes,
+                stamps: entry.stamps,
+                updated_at_ms: entry.updated_at_ms,
+            };
+            match client.autosave_doc(&target_id, &req) {
+                Ok(()) => {
+                    journal.mark_synced(&target_id, entry.updated_at_ms);
+                    synced_out.push((old_id, target_id, entry.updated_at_ms));
+                }
+                Err(err) => {
+                    if !err.to_string().contains("returned HTTP") {
+                        break;
+                    }
+                }
+            }
+        }
+        // Receiver only drops if App shuts down while offline journal replay is in flight.
+        let _ = tx.send(synced_out);
+    });
+    rx
 }
 
 fn spawn_reader_autosave(r: &mut ReaderState, client: &DaemonClient, journal: &LocalJournal) {
@@ -6275,6 +6711,7 @@ fn spawn_reader_autosave(r: &mut ReaderState, client: &DaemonClient, journal: &L
         if res.is_ok() {
             journal.mark_synced(&doc_id, updated_at_ms);
         }
+        // Receiver only drops if Reader closes while autosave is in flight.
         let _ = tx.send((rev, updated_at_ms, res));
     });
     r.autosave_rx = Some(rx);
@@ -6291,7 +6728,7 @@ fn spawn_sketch_autosave(s: &mut SketchpadState, client: &DaemonClient, journal:
     s.autosave_inflight_rev = rev;
     let doc_id = s.doc_id.clone();
     let title = s.title.clone();
-    let strokes = s.strokes.clone();
+    let strokes = s.surface.strokes.clone();
     let client = client.clone();
     let journal = journal.clone();
     let (tx, rx) = mpsc::channel();
@@ -6306,6 +6743,7 @@ fn spawn_sketch_autosave(s: &mut SketchpadState, client: &DaemonClient, journal:
                     created_new_id = Some(resp.id);
                 }
                 Err(e) => {
+                    // Receiver only drops if Sketchpad closes while autosave is in flight.
                     let _ = tx.send((rev, updated_at_ms, None, Err(e)));
                     return;
                 }
@@ -6321,6 +6759,7 @@ fn spawn_sketch_autosave(s: &mut SketchpadState, client: &DaemonClient, journal:
         if res.is_ok() {
             journal.mark_synced(&target_id, updated_at_ms);
         }
+        // Receiver only drops if Sketchpad closes while autosave is in flight.
         let _ = tx.send((rev, updated_at_ms, created_new_id, res));
     });
     s.autosave_rx = Some(rx);
@@ -6499,16 +6938,10 @@ mod tests {
             last_mutation: None,
             autosave_rx: None,
             last_autosave_err: None,
-            strokes: Vec::new(),
-            undo_stack: Vec::new(),
-            eraser_pushed_undo: false,
+            surface: InkSurface::new(Vec::new()),
             replies: Vec::new(),
             comment_view: CommentView::Closed,
             comments_overlay_rect: None,
-            active_stroke: None,
-            eraser_active: false,
-            mode: ActiveMode::Tool(ToolKind::Pen),
-            stroke_size: StrokeSize::Medium,
             rail_open: true,
             cam_x: 0.0,
             cam_y: 0.0,
@@ -6517,7 +6950,6 @@ mod tests {
             zoom_dirty: false,
             last_gesture_event: Instant::now(),
             last_hud_flush: Instant::now(),
-            last_pen_activity: None,
             pending_ask_rx: None,
             active_task_id: None,
             task_poll_rx: None,
@@ -6557,6 +6989,7 @@ mod tests {
             vec![1, 2]
         );
         assert_eq!(filtered_doc_indices_for(&docs, InboxFilter::Plans), vec![0]);
+        assert!(filtered_doc_indices_for(&docs, InboxFilter::Apps).is_empty());
         assert_eq!(
             filtered_doc_indices_for(&docs, InboxFilter::Archive),
             vec![4, 5]
@@ -6576,43 +7009,54 @@ mod tests {
 
         // 1. Commit 3 pen strokes via commit_active_stroke
         for (id, x) in [("s1", 100.0), ("s2", 200.0), ("s3", 300.0)] {
-            s.active_stroke = Some(make_stroke(id, x, 200.0));
+            s.surface.active_stroke = Some(make_stroke(id, x, 200.0));
             s.commit_active_stroke(&journal);
         }
-        assert_eq!(s.strokes.len(), 3);
-        assert_eq!(s.undo_stack.len(), 3);
+        assert_eq!(s.surface.strokes.len(), 3);
+        assert_eq!(s.surface.undo_stack.len(), 3);
 
         // 2. Swiping eraser over empty space pushes ZERO undo snapshots
-        s.eraser_pushed_undo = false;
-        assert!(erase_sketch_near(&mut s, 900.0, 900.0).is_none());
-        assert_eq!(s.undo_stack.len(), 3);
-        assert!(!s.eraser_pushed_undo);
+        s.surface.eraser_pushed_undo = false;
+        assert!(s
+            .surface
+            .erase_at(900.0, 900.0, s.cam_x, s.cam_y, s.zoom)
+            .is_none());
+        assert_eq!(s.surface.undo_stack.len(), 3);
+        assert!(!s.surface.eraser_pushed_undo);
 
         // 3. Dragging eraser across 2 strokes in a single gesture pushes ONLY 1 snapshot
-        assert!(erase_sketch_near(&mut s, 105.0, 202.0).is_some());
-        assert!(s.eraser_pushed_undo);
-        assert!(erase_sketch_near(&mut s, 205.0, 202.0).is_some());
-        assert_eq!(s.strokes.len(), 1);
-        assert_eq!(s.undo_stack.len(), 4);
+        assert!(s
+            .surface
+            .erase_at(105.0, 202.0, s.cam_x, s.cam_y, s.zoom)
+            .is_some());
+        assert!(s.surface.eraser_pushed_undo);
+        assert!(s
+            .surface
+            .erase_at(205.0, 202.0, s.cam_x, s.cam_y, s.zoom)
+            .is_some());
+        assert_eq!(s.surface.strokes.len(), 1);
+        assert_eq!(s.surface.undo_stack.len(), 4);
 
         // Single undo restores BOTH erased strokes!
-        s.strokes = s.undo_stack.pop().unwrap();
-        assert_eq!(s.strokes.len(), 3);
+        assert!(s.surface.undo());
+        assert_eq!(s.surface.strokes.len(), 3);
 
         // 4. [CLEAR] pushes snapshot before clearing so 1-tap undo restores all strokes
-        s.push_undo_snapshot();
-        s.strokes.clear();
-        assert!(s.strokes.is_empty());
-        s.strokes = s.undo_stack.pop().unwrap();
-        assert_eq!(s.strokes.len(), 3);
+        s.surface.push_undo_snapshot();
+        s.surface.strokes.clear();
+        assert!(s.surface.strokes.is_empty());
+        assert!(s.surface.undo());
+        assert_eq!(s.surface.strokes.len(), 3);
 
         // 5. Undo stack caps cleanly at 32 snapshots
         for i in 0..40 {
-            s.active_stroke = Some(make_stroke(&format!("extra_{i}"), 120.0, 120.0));
+            s.surface.active_stroke = Some(make_stroke(&format!("extra_{i}"), 120.0, 120.0));
             s.commit_active_stroke(&journal);
         }
-        assert_eq!(s.undo_stack.len(), MAX_UNDO_STEPS);
+        assert_eq!(s.surface.undo_stack.len(), MAX_UNDO_STEPS);
 
+        drop(journal);
+        // Best-effort cleanup of test temp directory.
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
@@ -6630,7 +7074,7 @@ mod tests {
             make_doc("d2", DocCategory::Reading, DocStatus::Archived, true),
         ];
 
-        // Verify Inbox tab order (ALL · READING · PLANS · ARCHIVE) & zero button overlap
+        // Verify Inbox tab order (ALL · READING · PLANS · APPS · ARCHIVE) & zero button overlap
         app.render_screen(Some(90));
         let tab_actions: Vec<InboxFilter> = app
             .buttons
@@ -6646,6 +7090,7 @@ mod tests {
                 InboxFilter::All,
                 InboxFilter::Reading,
                 InboxFilter::Plans,
+                InboxFilter::Apps,
                 InboxFilter::Archive,
             ]
         );
@@ -6747,6 +7192,512 @@ mod tests {
         app.handle_event(InputEvent::TouchTap { x: 700, y: 900 }, &mut backend)
             .unwrap();
         assert!(!app.sim_sleeping);
+        drop(app);
+        // Best-effort cleanup of test temp directory.
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn apps_tab_renders_sketchpad_first_plus_extension_tiles_with_clean_hit_testing() {
+        use kainote_hal::headless::HeadlessBackend;
+
+        let tmp_dir = std::env::temp_dir().join(format!("kainote_apps_ui_test_{}", Uuid::new_v4()));
+        let client = DaemonClient::new("http://127.0.0.1:9", None);
+        let mut app = App::new(client);
+        app.journal = LocalJournal::open_at(tmp_dir.clone());
+        app.apps = vec![
+            AppSummary {
+                id: "tictactoe".into(),
+                name: "Tic-Tac-Toe".into(),
+            },
+            AppSummary {
+                id: "dots".into(),
+                name: "Dots & Boxes".into(),
+            },
+        ];
+
+        let mut backend = HeadlessBackend::default();
+        app.render_screen(Some(95));
+
+        // Tap the APPS tab in the 5-column Inbox tab bar
+        let apps_tab_btn = app
+            .buttons
+            .iter()
+            .find(|b| b.action == UiAction::SelectTab(InboxFilter::Apps))
+            .expect("APPS tab button must exist")
+            .rect;
+        app.handle_event(
+            InputEvent::TouchTap {
+                x: apps_tab_btn.x + apps_tab_btn.w / 2,
+                y: apps_tab_btn.y + apps_tab_btn.h / 2,
+            },
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(app.filter, InboxFilter::Apps);
+        app.render_screen(Some(95));
+
+        // Every button on the APPS tab must be strictly non-overlapping
+        for i in 0..app.buttons.len() {
+            for j in (i + 1)..app.buttons.len() {
+                assert!(
+                    !app.buttons[i].rect.intersects(&app.buttons[j].rect),
+                    "APPS tab buttons {i} ({:?}) and {j} ({:?}) overlap!",
+                    app.buttons[i].rect,
+                    app.buttons[j].rect
+                );
+            }
+        }
+
+        // Tile 0 (first in grid) MUST be built-in Sketchpad; tiles 1..2 MUST be the extensions in order!
+        let grid_tiles: Vec<&UiButton> = app
+            .buttons
+            .iter()
+            .filter(|b| b.rect.y > INBOX_TOP_H + INBOX_TAB_H && b.rect.bottom() <= INBOX_BOTTOM_Y)
+            .collect();
+        assert_eq!(grid_tiles.len(), 3);
+        assert!(grid_tiles[0].action == UiAction::NewSketchpad);
+        assert!(
+            grid_tiles[1].action
+                == UiAction::OpenExtensionApp {
+                    id: "tictactoe".into(),
+                    name: "Tic-Tac-Toe".into(),
+                }
+        );
+        assert!(
+            grid_tiles[2].action
+                == UiAction::OpenExtensionApp {
+                    id: "dots".into(),
+                    name: "Dots & Boxes".into(),
+                }
+        );
+        assert!(
+            grid_tiles[0].rect.x < grid_tiles[1].rect.x
+                && grid_tiles[0].rect.y == grid_tiles[1].rect.y,
+            "2-column grid must place Sketchpad in col 0 and first extension in col 1"
+        );
+
+        // Hit-testing each tile center resolves to its exact UiAction
+        assert!(
+            app.hit_button(
+                grid_tiles[0].rect.x + grid_tiles[0].rect.w / 2,
+                grid_tiles[0].rect.y + grid_tiles[0].rect.h / 2,
+            ) == Some(UiAction::NewSketchpad)
+        );
+        assert!(
+            app.hit_button(
+                grid_tiles[1].rect.x + grid_tiles[1].rect.w / 2,
+                grid_tiles[1].rect.y + grid_tiles[1].rect.h / 2,
+            ) == Some(UiAction::OpenExtensionApp {
+                id: "tictactoe".into(),
+                name: "Tic-Tac-Toe".into(),
+            })
+        );
+
+        // Tapping Tile 0 opens built-in Sketchpad
+        let t0 = grid_tiles[0].rect;
+        app.handle_event(
+            InputEvent::TouchTap {
+                x: t0.x + t0.w / 2,
+                y: t0.y + t0.h / 2,
+            },
+            &mut backend,
+        )
+        .unwrap();
+        assert!(matches!(app.screen, Screen::Sketchpad(_)));
+
+        // Verify Screen::App top-bar buttons have zero overlap and clean pen/undo/inflight-clear behavior
+        let (tx, rx) = mpsc::channel();
+        app.screen = Screen::App(Box::new(AppState {
+            id: "tictactoe".into(),
+            name: "Tic-Tac-Toe".into(),
+            status: "Your move".into(),
+            surface: InkSurface::new(vec![make_stroke("board_line", 300.0, 400.0)]),
+            unsent_strokes: Vec::new(),
+            ink_rx: Some(rx),
+        }));
+        app.render_screen(Some(95));
+        for i in 0..app.buttons.len() {
+            for j in (i + 1)..app.buttons.len() {
+                assert!(
+                    !app.buttons[i].rect.intersects(&app.buttons[j].rect),
+                    "Screen::App buttons {i} ({:?}) and {j} ({:?}) overlap!",
+                    app.buttons[i].rect,
+                    app.buttons[j].rect
+                );
+            }
+        }
+        // Verify fixed white background (no Sketchpad dot grid at world origin (0, 96)!)
+        assert_eq!(
+            app.canvas.pixels[(96 * DISPLAY_WIDTH) as usize],
+            255,
+            "Screen::App must be a plain white fixed page with no Sketchpad dot grid"
+        );
+
+        // Draw a new stroke while /ink is in flight, then receive clear=true response:
+        // brand-new stroke drawn during flight MUST be preserved alongside strokes_to_add!
+        app.handle_event(
+            InputEvent::PenDown {
+                x: 500.0,
+                y: 500.0,
+                pressure: 0.8,
+            },
+            &mut backend,
+        )
+        .unwrap();
+        app.handle_event(
+            InputEvent::PenMove {
+                x: 530.0,
+                y: 520.0,
+                pressure: 0.8,
+            },
+            &mut backend,
+        )
+        .unwrap();
+        app.handle_event(InputEvent::PenUp, &mut backend).unwrap();
+
+        let mut ai_stroke = make_stroke("ai_o", 700.0, 700.0);
+        ai_stroke.author_is_ai = true;
+        tx.send(Ok(AppInkResponse {
+            strokes_to_add: vec![ai_stroke],
+            clear: true,
+            status: "AI played center".into(),
+        }))
+        .unwrap();
+        app.tick_background(&mut backend).unwrap();
+
+        let Screen::App(a) = &app.screen else {
+            panic!("expected Screen::App");
+        };
+        assert_eq!(a.status, "AI played center");
+        assert_eq!(
+            a.surface.strokes.len(),
+            2,
+            "clear=true must drop old board_line, keep brand-new inflight user stroke, and append strokes_to_add"
+        );
+        assert_eq!(a.unsent_strokes.len(), 1);
+        assert!(a.surface.strokes.iter().any(|s| s.id == "ai_o"));
+        assert!(!a.surface.strokes.iter().any(|s| s.id == "board_line"));
+
+        drop(app);
+        // Best-effort cleanup of test temp directory.
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn extension_app_open_pen_quiet_ink_and_reset_roundtrip_over_http() {
+        use kainote_hal::headless::HeadlessBackend;
+        use kainote_protocol::{AppInkRequest, AppSessionResponse};
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let open_hits = Arc::new(AtomicUsize::new(0));
+        let ink_hits = Arc::new(AtomicUsize::new(0));
+        let reset_hits = Arc::new(AtomicUsize::new(0));
+        let recorded_ink_batches: Arc<Mutex<Vec<Vec<Stroke>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let open_srv = Arc::clone(&open_hits);
+        let ink_srv = Arc::clone(&ink_hits);
+        let reset_srv = Arc::clone(&reset_hits);
+        let batches_srv = Arc::clone(&recorded_ink_batches);
+
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                let open_c = Arc::clone(&open_srv);
+                let ink_c = Arc::clone(&ink_srv);
+                let reset_c = Arc::clone(&reset_srv);
+                let batches_c = Arc::clone(&batches_srv);
+                thread::spawn(move || {
+                    // Best-effort read timeout on test mock HTTP socket.
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let req_line = req_line.trim_end();
+                        if req_line.is_empty() {
+                            continue;
+                        }
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("").to_string();
+                        let path = parts.next().unwrap_or("").to_string();
+                        let mut content_len = 0usize;
+                        loop {
+                            let mut hdr = String::new();
+                            if reader.read_line(&mut hdr).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let trimmed = hdr.trim_end();
+                            if trimmed.is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = trimmed.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        let mut body = vec![0u8; content_len];
+                        if content_len > 0 {
+                            reader.read_exact(&mut body).unwrap();
+                        }
+
+                        let resp_json = match (method.as_str(), path.as_str()) {
+                            ("GET", "/docs") => "[]".to_string(),
+                            ("GET", "/apps") => serde_json::to_string(&vec![AppSummary {
+                                id: "tictactoe".into(),
+                                name: "Tic-Tac-Toe".into(),
+                            }])
+                            .unwrap(),
+                            ("POST", "/apps/tictactoe/open") => {
+                                open_c.fetch_add(1, Ordering::Relaxed);
+                                let mut grid = make_stroke("grid_h1", 200.0, 300.0);
+                                grid.author_is_ai = true;
+                                serde_json::to_string(&AppSessionResponse {
+                                    strokes: vec![grid],
+                                    status: "Your move".into(),
+                                })
+                                .unwrap()
+                            }
+                            ("POST", "/apps/tictactoe/ink") => {
+                                ink_c.fetch_add(1, Ordering::Relaxed);
+                                let parsed: AppInkRequest = serde_json::from_slice(&body).unwrap();
+                                batches_c.lock().unwrap().push(parsed.strokes);
+                                let mut ai_mark = make_stroke("ai_reply_o", 600.0, 600.0);
+                                ai_mark.author_is_ai = true;
+                                serde_json::to_string(&AppInkResponse {
+                                    strokes_to_add: vec![ai_mark],
+                                    clear: false,
+                                    status: "Your turn again".into(),
+                                })
+                                .unwrap()
+                            }
+                            ("POST", "/apps/tictactoe/reset") => {
+                                reset_c.fetch_add(1, Ordering::Relaxed);
+                                let mut fresh = make_stroke("fresh_grid", 250.0, 350.0);
+                                fresh.author_is_ai = true;
+                                serde_json::to_string(&AppSessionResponse {
+                                    strokes: vec![fresh],
+                                    status: "New game · Your move".into(),
+                                })
+                                .unwrap()
+                            }
+                            _ => "{}".to_string(),
+                        };
+
+                        let http = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                            resp_json.len(),
+                            resp_json
+                        );
+                        if stream.write_all(http.as_bytes()).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("kainote_apps_http_test_{}", Uuid::new_v4()));
+        let client = DaemonClient::new(&format!("http://{addr}"), None);
+        let mut app = App::new(client);
+        app.journal = LocalJournal::open_at(tmp_dir.clone());
+        let mut backend = HeadlessBackend::default();
+
+        // 1. Initialize Inbox & select APPS tab -> wait for async GET /apps to populate extension tile
+        app.init(&mut backend).unwrap();
+        let apps_tab = app
+            .buttons
+            .iter()
+            .find(|b| b.action == UiAction::SelectTab(InboxFilter::Apps))
+            .unwrap()
+            .rect;
+        app.handle_event(
+            InputEvent::TouchTap {
+                x: apps_tab.x + 20,
+                y: apps_tab.y + 20,
+            },
+            &mut backend,
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.apps.is_empty() && Instant::now() < deadline {
+            app.tick_background(&mut backend).unwrap();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.apps.len(), 1);
+        app.render_screen(Some(100));
+
+        // 2. Tap the "Tic-Tac-Toe" extension tile -> opens Screen::App via POST /apps/tictactoe/open
+        let ext_tile = app
+            .buttons
+            .iter()
+            .find(|b| {
+                b.action
+                    == UiAction::OpenExtensionApp {
+                        id: "tictactoe".into(),
+                        name: "Tic-Tac-Toe".into(),
+                    }
+            })
+            .expect("Tic-Tac-Toe tile must be rendered")
+            .rect;
+        app.handle_event(
+            InputEvent::TouchTap {
+                x: ext_tile.x + ext_tile.w / 2,
+                y: ext_tile.y + ext_tile.h / 2,
+            },
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(open_hits.load(Ordering::Relaxed), 1);
+        app.render_screen(Some(100));
+        app.flush_canvas(&mut backend, RefreshMode::Crisp).unwrap();
+
+        {
+            let Screen::App(a) = &app.screen else {
+                panic!("expected Screen::App after tapping extension tile");
+            };
+            assert_eq!(a.status, "Your move");
+            assert_eq!(a.surface.strokes.len(), 1);
+        }
+        // Verify initial board stroke (200, 300) was rasterized onto the canvas!
+        assert!(
+            app.canvas.pixels[(300 * DISPLAY_WIDTH + 200) as usize] < 60,
+            "initial board stroke from POST /apps/<id>/open must be drawn onto canvas"
+        );
+
+        // 3. Draw a pen stroke on Screen::App (`PenDown` -> `PenMove` -> `PenUp`)
+        let d0 = app
+            .handle_event(
+                InputEvent::PenDown {
+                    x: 400.0,
+                    y: 450.0,
+                    pressure: 0.85,
+                },
+                &mut backend,
+            )
+            .unwrap();
+        let d1 = app
+            .handle_event(
+                InputEvent::PenMove {
+                    x: 440.0,
+                    y: 470.0,
+                    pressure: 0.85,
+                },
+                &mut backend,
+            )
+            .unwrap();
+        app.handle_event(InputEvent::PenUp, &mut backend).unwrap();
+        assert!(!d0.is_empty() && !d1.is_empty());
+
+        // Before 750ms pen-quiet elapses, tick_background must NOT send /ink yet!
+        app.tick_background(&mut backend).unwrap();
+        assert_eq!(ink_hits.load(Ordering::Relaxed), 0);
+
+        // Advance past the 750ms pen-quiet window -> sends POST /apps/tictactoe/ink and draws strokes_to_add!
+        if let Screen::App(a) = &mut app.screen {
+            a.surface.last_pen_activity = Some(Instant::now() - Duration::from_millis(800));
+        }
+        app.tick_background(&mut backend).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            app.tick_background(&mut backend).unwrap();
+            if let Screen::App(a) = &app.screen {
+                if a.ink_rx.is_none() && a.status == "Your turn again" {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(ink_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(recorded_ink_batches.lock().unwrap()[0].len(), 1);
+
+        assert_eq!(
+            app.pending_refresh.take(),
+            Some(RefreshScope::Full(RefreshMode::Crisp))
+        );
+        app.render_screen(Some(100));
+        app.flush_canvas(&mut backend, RefreshMode::Crisp).unwrap();
+
+        {
+            let Screen::App(a) = &app.screen else {
+                panic!("expected Screen::App");
+            };
+            assert_eq!(a.surface.strokes.len(), 3);
+            assert_eq!(a.status, "Your turn again");
+        }
+        // Verify returned AI stroke `ai_reply_o` at (600, 600) was drawn onto the canvas!
+        assert!(
+            app.canvas.pixels[(600 * DISPLAY_WIDTH + 600) as usize] < 60,
+            "AI strokes_to_add from POST /apps/<id>/ink must be drawn onto canvas"
+        );
+
+        // 4. Tap NEW -> calls POST /apps/tictactoe/reset, replaces strokes & status!
+        let new_btn = app
+            .buttons
+            .iter()
+            .find(|b| b.action == UiAction::ResetExtensionApp)
+            .expect("NEW button must exist in Screen::App top bar")
+            .rect;
+        app.handle_event(
+            InputEvent::TouchTap {
+                x: new_btn.x + new_btn.w / 2,
+                y: new_btn.y + new_btn.h / 2,
+            },
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(reset_hits.load(Ordering::Relaxed), 1);
+        {
+            let Screen::App(a) = &app.screen else {
+                panic!("expected Screen::App");
+            };
+            assert_eq!(a.surface.strokes.len(), 1);
+            assert_eq!(a.surface.strokes[0].id, "fresh_grid");
+            assert_eq!(a.status, "New game · Your move");
+        }
+
+        // 5. Tap BACK -> returns to Inbox on APPS tab!
+        app.render_screen(Some(100));
+        let back_btn = app
+            .buttons
+            .iter()
+            .find(|b| b.action == UiAction::CloseApp)
+            .expect("BACK button must exist in Screen::App top bar")
+            .rect;
+        app.handle_event(
+            InputEvent::TouchTap {
+                x: back_btn.x + back_btn.w / 2,
+                y: back_btn.y + back_btn.h / 2,
+            },
+            &mut backend,
+        )
+        .unwrap();
+        assert!(matches!(app.screen, Screen::Inbox));
+        assert_eq!(app.filter, InboxFilter::Apps);
+
+        stop.store(true, Ordering::Relaxed);
+        // Wake accept() cleanly so mock server thread exits promptly.
+        let _ = std::net::TcpStream::connect(addr);
+        // Best-effort join of stopped mock HTTP server thread.
+        let _ = srv.join();
         drop(app);
         // Best-effort cleanup of test temp directory.
         let _ = std::fs::remove_dir_all(&tmp_dir);

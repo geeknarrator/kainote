@@ -7,9 +7,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use kainote_protocol::auth::{sign_request, HEADER_SIGNATURE, HEADER_TIMESTAMP};
 use kainote_protocol::{
-    ArchiveDocRequest, AskInlineRequest, AskInlineResponse, AutosaveRequest, DocCategory, DocKind,
-    DocManifest, DocSummary, HealthResponse, InlineReply, PushDocRequest, PushDocResponse,
-    ReviewExport, ReviewSubmission, SketchAskRequest, SketchAskResponse, SketchTaskStatus, Stroke,
+    AppInkRequest, AppInkResponse, AppSessionResponse, AppSummary, ArchiveDocRequest,
+    AskInlineRequest, AskInlineResponse, AutosaveRequest, DocCategory, DocKind, DocManifest,
+    DocSummary, HealthResponse, InlineReply, PushDocRequest, PushDocResponse, ReviewExport,
+    ReviewSubmission, SketchAskRequest, SketchAskResponse, SketchTaskStatus, Stroke,
     DISPLAY_HEIGHT, DISPLAY_WIDTH,
 };
 
@@ -523,6 +524,51 @@ impl DaemonClient {
         let (status, body) = self.request("GET", &format!("/sketch-tasks/{task_id}"), None, 8)?;
         if status != 200 {
             bail!("GET /sketch-tasks/{task_id} returned HTTP {status}");
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    pub fn list_apps(&self) -> Result<Vec<AppSummary>> {
+        let (status, body) = self.request("GET", "/apps", None, 10)?;
+        if status != 200 {
+            bail!("GET /apps returned HTTP {status}");
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    pub fn open_app(&self, id: &str) -> Result<AppSessionResponse> {
+        let (status, body) = self.request("POST", &format!("/apps/{id}/open"), Some(b"{}"), 15)?;
+        if status != 200 {
+            bail!(
+                "POST /apps/{id}/open returned HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    pub fn send_app_ink(&self, id: &str, strokes: &[Stroke]) -> Result<AppInkResponse> {
+        let payload = serde_json::to_vec(&AppInkRequest {
+            strokes: strokes.to_vec(),
+        })?;
+        let (status, body) =
+            self.request("POST", &format!("/apps/{id}/ink"), Some(&payload), 15)?;
+        if status != 200 {
+            bail!(
+                "POST /apps/{id}/ink returned HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    pub fn reset_app(&self, id: &str) -> Result<AppSessionResponse> {
+        let (status, body) = self.request("POST", &format!("/apps/{id}/reset"), Some(b"{}"), 15)?;
+        if status != 200 {
+            bail!(
+                "POST /apps/{id}/reset returned HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
         }
         Ok(serde_json::from_slice(&body)?)
     }

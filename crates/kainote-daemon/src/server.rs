@@ -13,11 +13,12 @@ use kainote_protocol::auth::{
     HEADER_TIMESTAMP, MAX_TIMESTAMP_SKEW_SECS,
 };
 use kainote_protocol::{
-    AgentReplyRequest, ArchiveDocRequest, AskInlineRequest, AutosaveRequest, HealthResponse,
-    PushDocRequest, ReviewSubmission, SketchAskRequest, Stroke,
+    AgentReplyRequest, AppInkRequest, ArchiveDocRequest, AskInlineRequest, AutosaveRequest,
+    HealthResponse, PushDocRequest, ReviewSubmission, SketchAskRequest, Stroke,
 };
 
 use crate::config::AppConfig;
+use crate::extensions::ExtensionRunner;
 use crate::reader::ReaderRunner;
 use crate::store::Store;
 
@@ -114,6 +115,7 @@ pub(crate) struct ServerState {
     pub heavy_sem: Arc<HeavySemaphore>,
     pub heavy_wait_timeout: Duration,
     pub reader: Arc<ReaderRunner>,
+    pub extensions: ExtensionRunner,
 }
 
 impl ServerState {
@@ -124,6 +126,7 @@ impl ServerState {
             store.root().to_path_buf(),
             Arc::clone(&heavy_sem),
         );
+        let extensions = ExtensionRunner::new(store.root());
         Self {
             store,
             config,
@@ -131,6 +134,7 @@ impl ServerState {
             heavy_sem,
             heavy_wait_timeout: HEAVY_OP_WAIT_TIMEOUT,
             reader,
+            extensions,
         }
     }
 }
@@ -405,6 +409,8 @@ fn validate_route_ids(segments: &[&str]) -> bool {
     }
     match segments {
         ["docs", id, ..] => is_safe_id(id),
+        ["apps"] => true,
+        ["apps", id, ..] => is_safe_id(id),
         ["questions", "pending"] => true,
         ["questions", qid, ..] => is_safe_id(qid),
         ["sketch-tasks", tid, ..] => is_safe_id(tid),
@@ -889,6 +895,76 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                 &serde_json::json!({ "error": e.to_string() }),
             ),
         },
+        ("GET", ["apps"]) => {
+            let disabled = AppConfig::load_or_create(store.root())
+                .map(|c| c.extensions.disabled)
+                .unwrap_or_else(|_| cfg.extensions.disabled.clone());
+            match state.extensions.list_apps(&disabled) {
+                Ok(apps) => write_json(&mut stream, 200, &apps),
+                Err(e) => write_json(
+                    &mut stream,
+                    500,
+                    &serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        ("POST", ["apps", id, "open"]) => {
+            let disabled = AppConfig::load_or_create(store.root())
+                .map(|c| c.extensions.disabled)
+                .unwrap_or_else(|_| cfg.extensions.disabled.clone());
+            match state.extensions.open(id, &disabled) {
+                Ok(resp) => write_json(&mut stream, 200, &resp),
+                Err(e) => write_json(
+                    &mut stream,
+                    404,
+                    &serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        ("POST", ["apps", id, "ink"]) => {
+            let payload: AppInkRequest = match serde_json::from_slice(&req.body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        &serde_json::json!({ "error": format!("invalid app-ink json: {e}") }),
+                    );
+                }
+            };
+            let _interactive_wait = state.reader.begin_interactive_wait();
+            let Some(_permit) = state.heavy_sem.try_acquire(state.heavy_wait_timeout) else {
+                return write_json(
+                    &mut stream,
+                    429,
+                    &serde_json::json!({ "error": "too many concurrent requests" }),
+                );
+            };
+            let disabled = AppConfig::load_or_create(store.root())
+                .map(|c| c.extensions.disabled)
+                .unwrap_or_else(|_| cfg.extensions.disabled.clone());
+            match state.extensions.ink(id, payload.strokes, &disabled) {
+                Ok(resp) => write_json(&mut stream, 200, &resp),
+                Err(e) => write_json(
+                    &mut stream,
+                    404,
+                    &serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        ("POST", ["apps", id, "reset"]) => {
+            let disabled = AppConfig::load_or_create(store.root())
+                .map(|c| c.extensions.disabled)
+                .unwrap_or_else(|_| cfg.extensions.disabled.clone());
+            match state.extensions.reset(id, &disabled) {
+                Ok(resp) => write_json(&mut stream, 200, &resp),
+                Err(e) => write_json(
+                    &mut stream,
+                    404,
+                    &serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
         _ => write_json(
             &mut stream,
             404,
@@ -1271,6 +1347,115 @@ mod tests {
             &format!("GET /docs HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Big: {huge_val}\r\n\r\n"),
         );
         assert_eq!(code, 400);
+
+        // Best-effort cleanup of temporary test directory.
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn apps_endpoints_list_open_ink_and_reset_extension_session() {
+        let tmp = std::env::temp_dir().join(format!("kainote_apps_srv_{}", Uuid::new_v4()));
+        let data_dir = tmp.join("data");
+        let ext_dir = data_dir.join("extensions").join("echo-extension");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let fixture_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/echo-extension");
+        std::fs::copy(
+            fixture_dir.join("extension.toml"),
+            ext_dir.join("extension.toml"),
+        )
+        .unwrap();
+        std::fs::copy(fixture_dir.join("echo-ext"), ext_dir.join("echo-ext")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                ext_dir.join("echo-ext"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+
+        let store = Arc::new(Store::open(data_dir.clone()).unwrap());
+        let mut cfg = AppConfig::load_or_create(&data_dir).unwrap();
+        cfg.reader.sources.clear();
+        cfg.save(&data_dir).unwrap();
+        let secret = cfg.auth_token.clone().unwrap();
+        let auth_hdr = format!("Bearer {secret}");
+        let state = ServerState::new(store, cfg);
+
+        let (code, body) =
+            send_raw_http(&state, "GET", "/apps", &[("Authorization", &auth_hdr)], b"");
+        assert_eq!(code, 200);
+        let apps: Vec<kainote_protocol::AppSummary> = serde_json::from_str(&body).unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].id, "echo-extension");
+
+        let (code, body) = send_raw_http(
+            &state,
+            "POST",
+            "/apps/echo-extension/open",
+            &[("Authorization", &auth_hdr)],
+            b"",
+        );
+        assert_eq!(code, 200);
+        let opened: kainote_protocol::AppSessionResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(opened.status, "ready:0");
+        assert!(!opened.strokes.is_empty());
+
+        let ink_body = serde_json::to_vec(&AppInkRequest {
+            strokes: vec![Stroke {
+                id: "s1".into(),
+                page: 0,
+                tool: ToolKind::Pen,
+                width: 3.0,
+                points: vec![
+                    StrokePoint {
+                        x: 200.0,
+                        y: 300.0,
+                        pressure: 0.7,
+                    },
+                    StrokePoint {
+                        x: 240.0,
+                        y: 340.0,
+                        pressure: 0.7,
+                    },
+                ],
+                timestamp_ms: 1,
+                author_is_ai: false,
+            }],
+        })
+        .unwrap();
+        let (code, body) = send_raw_http(
+            &state,
+            "POST",
+            "/apps/echo-extension/ink",
+            &[("Authorization", &auth_hdr)],
+            &ink_body,
+        );
+        assert_eq!(code, 200);
+        let inked: kainote_protocol::AppInkResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(inked.status, "turn:1");
+
+        let (code, body) = send_raw_http(
+            &state,
+            "POST",
+            "/apps/echo-extension/reset",
+            &[("Authorization", &auth_hdr)],
+            b"",
+        );
+        assert_eq!(code, 200);
+        let reset: kainote_protocol::AppSessionResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(reset.status, "reset:0");
+
+        let (code, _) = send_raw_http(
+            &state,
+            "POST",
+            "/apps/unknown-ext/open",
+            &[("Authorization", &auth_hdr)],
+            b"",
+        );
+        assert_eq!(code, 404);
 
         // Best-effort cleanup of temporary test directory.
         let _ = std::fs::remove_dir_all(&tmp);

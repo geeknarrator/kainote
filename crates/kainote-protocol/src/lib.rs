@@ -539,6 +539,34 @@ pub struct HealthResponse {
     pub protocol_version: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSummary {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSessionResponse {
+    pub strokes: Vec<Stroke>,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppInkRequest {
+    pub strokes: Vec<Stroke>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppInkResponse {
+    #[serde(default)]
+    pub strokes_to_add: Vec<Stroke>,
+    #[serde(default)]
+    pub clear: bool,
+    #[serde(default)]
+    pub status: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,6 +651,29 @@ mod tests {
         let roundtripped: DocSummary = serde_json::from_str(&encoded).unwrap();
         assert_eq!(roundtripped.category, DocCategory::Reading);
         assert_eq!(roundtripped.source.as_deref(), Some("X BOOKMARK"));
+    }
+
+    #[test]
+    fn app_extension_wire_types_roundtrip_and_default_fields() {
+        let summary = AppSummary {
+            id: "tictactoe".into(),
+            name: "Tic-Tac-Toe".into(),
+        };
+        let encoded = serde_json::to_string(&summary).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AppSummary>(&encoded).unwrap(),
+            summary
+        );
+
+        let minimal_session: AppSessionResponse =
+            serde_json::from_str(r#"{"strokes":[]}"#).unwrap();
+        assert!(minimal_session.strokes.is_empty());
+        assert_eq!(minimal_session.status, "");
+
+        let minimal_ink: AppInkResponse = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(minimal_ink.strokes_to_add.is_empty());
+        assert!(!minimal_ink.clear);
+        assert_eq!(minimal_ink.status, "");
     }
 
     #[test]
