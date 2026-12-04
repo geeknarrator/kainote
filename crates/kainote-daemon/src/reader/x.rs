@@ -374,12 +374,18 @@ pub fn ensure_default_x_sources(cfg: &mut AppConfig) -> bool {
     added
 }
 
+pub const DEFAULT_X_CALLBACK_PORT: u16 = 8788;
+
 // Official X API v2 OAuth 2.0 PKCE, token endpoint, and /2/users/me docs:
 // https://docs.x.com/fundamentals/authentication/oauth-2-0/authorization-code
 pub fn x_login(data_dir: &Path, cfg: &mut AppConfig) -> Result<XTokenFile> {
     let cid = resolve_x_client_id(cfg.reader.x_client_id.as_deref())?;
-    let listener =
-        TcpListener::bind("127.0.0.1:0").context("failed binding loopback OAuth listener")?;
+    let port = std::env::var("KAINOTE_X_CALLBACK_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(DEFAULT_X_CALLBACK_PORT);
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .with_context(|| format!("failed binding loopback OAuth listener on 127.0.0.1:{port}"))?;
     let redirect = format!(
         "http://127.0.0.1:{}/callback",
         listener.local_addr()?.port()
