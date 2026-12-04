@@ -29,15 +29,17 @@ pub fn fill_dither_light(canvas: &mut Canvas, rect: Rect, bg: u8, dot: u8) {
 }
 
 /// Draws a crisp straight line of given thickness between integer coordinates.
-pub fn draw_line(canvas: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32, thickness: f32, color: u8) {
+pub fn draw_line(
+    canvas: &mut Canvas,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    thickness: f32,
+    color: u8,
+) {
     canvas.draw_pen_segment(
-        x0 as f32,
-        y0 as f32,
-        x1 as f32,
-        y1 as f32,
-        thickness,
-        color,
-        None,
+        x0 as f32, y0 as f32, x1 as f32, y1 as f32, thickness, color, None,
     );
 }
 
@@ -91,33 +93,129 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, rect: Rect, fg: u8) {
         }
         Icon::Pen => {
             // Angled fountain/ballpoint pen nib
-            draw_line(canvas, cx - s + 6, cy + s - 6, cx + s - 7, cy - s + 7, 3.0, fg);
-            draw_line(canvas, cx - s + 6, cy + s - 6, cx - s + 12, cy + s - 9, 2.6, fg);
-            draw_line(canvas, cx - s + 6, cy + s - 6, cx - s + 9, cy + s - 12, 2.6, fg);
+            draw_line(
+                canvas,
+                cx - s + 6,
+                cy + s - 6,
+                cx + s - 7,
+                cy - s + 7,
+                3.0,
+                fg,
+            );
+            draw_line(
+                canvas,
+                cx - s + 6,
+                cy + s - 6,
+                cx - s + 12,
+                cy + s - 9,
+                2.6,
+                fg,
+            );
+            draw_line(
+                canvas,
+                cx - s + 6,
+                cy + s - 6,
+                cx - s + 9,
+                cy + s - 12,
+                2.6,
+                fg,
+            );
             draw_line(canvas, cx + 2, cy - 9, cx + 9, cy - 2, 2.8, fg);
             draw_line(canvas, cx - 6, cy + 1, cx + 1, cy + 8, 2.2, fg);
             canvas.fill_circle(cx, cy, 2, fg);
         }
         Icon::Pencil => {
             // Classic hexagonal pencil with sharpened tip
-            draw_line(canvas, cx - s + 7, cy + s - 7, cx + s - 7, cy - s + 7, 2.6, fg);
-            draw_line(canvas, cx - s + 11, cy + s - 3, cx + s - 3, cy - s + 11, 2.6, fg);
-            draw_line(canvas, cx + s - 7, cy - s + 7, cx + s - 3, cy - s + 11, 2.6, fg);
+            draw_line(
+                canvas,
+                cx - s + 7,
+                cy + s - 7,
+                cx + s - 7,
+                cy - s + 7,
+                2.6,
+                fg,
+            );
+            draw_line(
+                canvas,
+                cx - s + 11,
+                cy + s - 3,
+                cx + s - 3,
+                cy - s + 11,
+                2.6,
+                fg,
+            );
+            draw_line(
+                canvas,
+                cx + s - 7,
+                cy - s + 7,
+                cx + s - 3,
+                cy - s + 11,
+                2.6,
+                fg,
+            );
             // Tip triangle
-            draw_line(canvas, cx - s + 7, cy + s - 7, cx - s + 4, cy + s - 4, 2.8, fg);
-            draw_line(canvas, cx - s + 11, cy + s - 3, cx - s + 4, cy + s - 4, 2.6, fg);
+            draw_line(
+                canvas,
+                cx - s + 7,
+                cy + s - 7,
+                cx - s + 4,
+                cy + s - 4,
+                2.8,
+                fg,
+            );
+            draw_line(
+                canvas,
+                cx - s + 11,
+                cy + s - 3,
+                cx - s + 4,
+                cy + s - 4,
+                2.6,
+                fg,
+            );
             // Eraser collar line
-            draw_line(canvas, cx + s - 11, cy - s + 11, cx + s - 7, cy - s + 15, 2.4, fg);
+            draw_line(
+                canvas,
+                cx + s - 11,
+                cy - s + 11,
+                cx + s - 7,
+                cy - s + 15,
+                2.4,
+                fg,
+            );
         }
         Icon::Highlighter => {
             // Broad chisel-tip marker
-            draw_line(canvas, cx - s + 8, cy + s - 8, cx + s - 6, cy - s + 6, 4.8, fg);
+            draw_line(
+                canvas,
+                cx - s + 8,
+                cy + s - 8,
+                cx + s - 6,
+                cy - s + 6,
+                4.8,
+                fg,
+            );
             draw_line(canvas, cx - s + 5, cy + s - 4, cx + 4, cy + s - 4, 3.2, fg);
-            draw_line(canvas, cx - s + 5, cy + s - 4, cx - s + 8, cy + s - 9, 2.4, fg);
+            draw_line(
+                canvas,
+                cx - s + 5,
+                cy + s - 4,
+                cx - s + 8,
+                cy + s - 9,
+                2.4,
+                fg,
+            );
         }
         Icon::Eraser => {
             // Angled eraser block + desk baseline
-            draw_line(canvas, cx - s + 5, cy + s - 5, cx + s - 5, cy + s - 5, 2.6, fg);
+            draw_line(
+                canvas,
+                cx - s + 5,
+                cy + s - 5,
+                cx + s - 5,
+                cy + s - 5,
+                2.6,
+                fg,
+            );
             draw_line(canvas, cx - 8, cy + 4, cx + 3, cy - 7, 2.8, fg);
             draw_line(canvas, cx + 3, cy - 7, cx + 10, cy, 2.8, fg);
             draw_line(canvas, cx + 10, cy, cx - 1, cy + 11, 2.8, fg);
@@ -143,7 +241,15 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, rect: Rect, fg: u8) {
                 );
             }
             // Knot tail at bottom-left
-            draw_line(canvas, cx - 3, cy + (ry as i32) - 2, cx - 6, cy + s - 4, 2.6, fg);
+            draw_line(
+                canvas,
+                cx - 3,
+                cy + (ry as i32) - 2,
+                cx - 6,
+                cy + s - 4,
+                2.6,
+                fg,
+            );
             draw_line(canvas, cx - 6, cy + s - 4, cx + 1, cy + s - 4, 2.6, fg);
         }
         Icon::Undo => {
@@ -227,9 +333,18 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, rect: Rect, fg: u8) {
         Icon::Archive => {
             // Bankers box lid + body + slot
             let w = (s - 4) as u32 * 2;
-            canvas.stroke_rect(Rect::new((cx - s + 4) as u32, (cy - s + 6) as u32, w, 6), 2, fg);
             canvas.stroke_rect(
-                Rect::new((cx - s + 6) as u32, (cy - s + 12) as u32, w.saturating_sub(4), (s + 2) as u32),
+                Rect::new((cx - s + 4) as u32, (cy - s + 6) as u32, w, 6),
+                2,
+                fg,
+            );
+            canvas.stroke_rect(
+                Rect::new(
+                    (cx - s + 6) as u32,
+                    (cy - s + 12) as u32,
+                    w.saturating_sub(4),
+                    (s + 2) as u32,
+                ),
                 2,
                 fg,
             );
@@ -237,7 +352,15 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, rect: Rect, fg: u8) {
         }
         Icon::Trash => {
             // Crisp minimal trash bin
-            draw_line(canvas, cx - s + 5, cy - s + 8, cx + s - 5, cy - s + 8, 2.6, fg);
+            draw_line(
+                canvas,
+                cx - s + 5,
+                cy - s + 8,
+                cx + s - 5,
+                cy - s + 8,
+                2.6,
+                fg,
+            );
             draw_line(canvas, cx - 4, cy - s + 5, cx + 4, cy - s + 5, 2.6, fg);
             let bw = (s - 6) as u32 * 2;
             canvas.stroke_rect(

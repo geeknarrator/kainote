@@ -3,7 +3,9 @@ mod backup;
 mod config;
 mod exporter;
 mod feeds;
+mod net;
 mod paginator;
+mod proc;
 mod server;
 mod service;
 mod sketch_ai;
@@ -348,7 +350,10 @@ fn main() -> Result<()> {
             } else if qs.is_empty() {
                 println!("No pending handwritten questions.");
             } else {
-                println!("{:<10} {:<10} {:<4} {:<30} CROP_PNG", "QID", "DOC_ID", "PG", "TITLE");
+                println!(
+                    "{:<10} {:<10} {:<4} {:<30} CROP_PNG",
+                    "QID", "DOC_ID", "PG", "TITLE"
+                );
                 for q in qs {
                     println!(
                         "{:<10} {:<10} {:<4} {:<30} {}",
@@ -490,7 +495,10 @@ fn main() -> Result<()> {
                 vault_dir.display()
             );
             let snapshot = backup::create_rolling_snapshot(&data_dir, cfg.backup_retention_days)?;
-            println!("[backup] created rolling snapshot -> {}", snapshot.display());
+            println!(
+                "[backup] created rolling snapshot -> {}",
+                snapshot.display()
+            );
             Ok(())
         }
         Command::Demo => {
@@ -516,8 +524,7 @@ fn spawn_maintenance_worker(store: Store, data_dir: PathBuf, initial_cfg: AppCon
         let twenty_hours = Duration::from_secs(20 * 3600);
 
         loop {
-            let cfg =
-                AppConfig::load_or_create(&data_dir).unwrap_or_else(|_| initial_cfg.clone());
+            let cfg = AppConfig::load_or_create(&data_dir).unwrap_or_else(|_| initial_cfg.clone());
             if cfg.backups_enabled {
                 if let Err(e) = store.prune_transient_artifacts(cfg.backup_retention_days) {
                     eprintln!("[maintenance] prune error: {e:#}");

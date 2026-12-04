@@ -179,7 +179,12 @@ impl Canvas {
                 }
             }
         }
-        self.mark_dirty(Rect::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)));
+        self.mark_dirty(Rect::new(
+            x0,
+            y0,
+            x1.saturating_sub(x0),
+            y1.saturating_sub(y0),
+        ));
     }
 
     pub fn stroke_circle(&mut self, cx: i32, cy: i32, radius: i32, thickness: i32, color: u8) {
@@ -204,7 +209,12 @@ impl Canvas {
                 }
             }
         }
-        self.mark_dirty(Rect::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)));
+        self.mark_dirty(Rect::new(
+            x0,
+            y0,
+            x1.saturating_sub(x0),
+            y1.saturating_sub(y0),
+        ));
     }
 
     /// Draws a smooth thick pen segment between `(x0, y0)` and `(x1, y1)` and returns its dirty rect.
@@ -230,7 +240,12 @@ impl Canvas {
         let min_y = (y0.min(y1) - radius - 1.0).max(0.0) as u32;
         let max_x = (x0.max(x1) + radius + 2.0).min(self.width as f32) as u32;
         let max_y = (y0.max(y1) + radius + 2.0).min(self.height as f32) as u32;
-        let mut dirty = Rect::new(min_x, min_y, max_x.saturating_sub(min_x), max_y.saturating_sub(min_y));
+        let mut dirty = Rect::new(
+            min_x,
+            min_y,
+            max_x.saturating_sub(min_x),
+            max_y.saturating_sub(min_y),
+        );
         if let Some(c) = clip {
             let cx1 = dirty.x.max(c.x);
             let cy1 = dirty.y.max(c.y);
@@ -339,7 +354,7 @@ impl Canvas {
                         // Deterministic paper-grain hash for realistic pencil texture.
                         let h = ((px as u32).wrapping_mul(374_761_393)
                             ^ (py as u32).wrapping_mul(668_265_263))
-                            .wrapping_mul(1_274_126_177);
+                        .wrapping_mul(1_274_126_177);
                         let noise = ((h >> 16) & 0xFF) as f32 / 255.0;
                         let edge_falloff = 1.0 - (d2 / r2.max(1.0)) * 0.35;
                         if noise < grain_threshold * edge_falloff {
@@ -379,7 +394,12 @@ impl Canvas {
         let min_y = (y0.min(y1) - radius - 1.0).max(0.0) as u32;
         let max_x = (x0.max(x1) + radius + 2.0).min(self.width as f32) as u32;
         let max_y = (y0.max(y1) + radius + 2.0).min(self.height as f32) as u32;
-        let mut dirty = Rect::new(min_x, min_y, max_x.saturating_sub(min_x), max_y.saturating_sub(min_y));
+        let mut dirty = Rect::new(
+            min_x,
+            min_y,
+            max_x.saturating_sub(min_x),
+            max_y.saturating_sub(min_y),
+        );
         if let Some(c) = clip {
             let cx1 = dirty.x.max(c.x);
             let cy1 = dirty.y.max(c.y);
@@ -494,10 +514,8 @@ impl Canvas {
 
         if !bilinear {
             let step_fp = ((65536.0 / zoom).round() as usize).max(1);
-            let base_x_fp =
-                ((pan_x.max(0.0) * 65536.0).round() as usize) + r.x as usize * step_fp;
-            let mut sy_fp =
-                ((pan_y.max(0.0) * 65536.0).round() as usize) + r.y as usize * step_fp;
+            let base_x_fp = ((pan_x.max(0.0) * 65536.0).round() as usize) + r.x as usize * step_fp;
+            let mut sy_fp = ((pan_y.max(0.0) * 65536.0).round() as usize) + r.y as usize * step_fp;
 
             for dy in r.y as usize..r.bottom() as usize {
                 let sy = (sy_fp >> 16).min(max_y);

@@ -995,7 +995,11 @@ impl PlatformBackend for Rm1Backend {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
 
-        // 2. Drain any pending input events before entering sleep.
+        // 2. Wait up to 500ms for Power key release so releasing it mid-suspend cannot trigger
+        //    a gpio-keys wakeup interrupt (EBUSY / instant wake), then drain pending evdev events.
+        if let Some(b) = &self.buttons {
+            wait_for_power_release(b, 500);
+        }
         if let Some(w) = &self.wacom {
             drain_evdev_fd(w.file.as_raw_fd());
         }
@@ -1015,9 +1019,12 @@ impl PlatformBackend for Rm1Backend {
         std::fs::write("/sys/power/state", b"mem\n")
             .context("failed to write mem to /sys/power/state")?;
 
-        // 5. Upon wake: let the Power key-up settle, drain evdev fds, and reset all input state
-        //    so the wake Power press cannot re-trigger sleep and no phantom touch/pen state remains.
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        // 5. Upon wake: wait up to 400ms until Power is released + settle, drain evdev fds, and reset
+        //    all input state so the wake Power press cannot re-trigger sleep and no phantom state remains.
+        if let Some(b) = &self.buttons {
+            wait_for_power_release(b, 400);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
         if let Some(b) = &self.buttons {
             drain_evdev_fd(b.as_raw_fd());
         }
@@ -1050,6 +1057,27 @@ impl PlatformBackend for Rm1Backend {
         self.ev_buf.clear();
 
         Ok(true)
+    }
+}
+
+fn wait_for_power_release(buttons: &File, max_wait_ms: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
+    loop {
+        let mut key_bits = [0u8; 96];
+        let rc = unsafe {
+            libc::ioctl(
+                buttons.as_raw_fd(),
+                eviocgkey(key_bits.len()),
+                key_bits.as_mut_ptr(),
+            )
+        };
+        if rc < 0 || !test_key_bit(&key_bits, KEY_POWER) {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 

@@ -223,7 +223,12 @@ fn render_full(
     canvas.draw_hline(0, FOOTER_Y, DISPLAY_WIDTH, 3, 18);
     fill_dither_light(
         canvas,
-        Rect::new(0, FOOTER_Y + 3, DISPLAY_WIDTH, DISPLAY_HEIGHT - FOOTER_Y - 3),
+        Rect::new(
+            0,
+            FOOTER_Y + 3,
+            DISPLAY_WIDTH,
+            DISPLAY_HEIGHT - FOOTER_Y - 3,
+        ),
         248,
         208,
     );

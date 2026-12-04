@@ -706,6 +706,7 @@ dependencies = [
  "clap",
  "kainote-hal",
  "kainote-protocol",
+ "libc",
  "png",
  "pulldown-cmark",
  "roxmltree",

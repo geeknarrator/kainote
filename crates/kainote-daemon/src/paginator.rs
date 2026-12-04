@@ -177,9 +177,12 @@ impl<'a> PageBuilder<'a> {
             // Oversized editorial headline
             let title_size = 48.0;
             let title_lh = 58u32;
-            let title_lines =
-                self.text
-                    .wrap_text(&self.title, title_size, FontStyle::SansBold, CONTENT_WIDTH as f32);
+            let title_lines = self.text.wrap_text(
+                &self.title,
+                title_size,
+                FontStyle::SansBold,
+                CONTENT_WIDTH as f32,
+            );
             for line in title_lines.iter().take(3) {
                 self.text.draw_text(
                     &mut self.canvas,
@@ -231,7 +234,8 @@ impl<'a> PageBuilder<'a> {
                 FontStyle::Mono,
                 None,
             );
-            self.canvas.draw_hline(CONTENT_LEFT, 96, CONTENT_WIDTH, 1, 205);
+            self.canvas
+                .draw_hline(CONTENT_LEFT, 96, CONTENT_WIDTH, 1, 205);
             self.cursor_y = CONTENT_TOP + 12;
         }
     }
@@ -443,11 +447,12 @@ impl<'a> PageBuilder<'a> {
 
     fn measure_word(&self, word: &StyledWord, base_size: f32) -> f32 {
         match word.style {
-            SpanStyle::Normal => self.text.measure_width(&word.text, base_size, FontStyle::Serif),
-            SpanStyle::Bold => {
-                self.text
-                    .measure_width(&word.text, base_size, FontStyle::SerifBold)
-            }
+            SpanStyle::Normal => self
+                .text
+                .measure_width(&word.text, base_size, FontStyle::Serif),
+            SpanStyle::Bold => self
+                .text
+                .measure_width(&word.text, base_size, FontStyle::SerifBold),
             SpanStyle::Italic => {
                 self.text
                     .measure_width(&word.text, base_size, FontStyle::SerifItalic)
@@ -471,7 +476,8 @@ impl<'a> PageBuilder<'a> {
                     tokens.push(StyledWord {
                         text: t.to_string(),
                         style: SpanStyle::Code,
-                        space_before: !tokens.is_empty() && (pending_space || span.text.starts_with(char::is_whitespace)),
+                        space_before: !tokens.is_empty()
+                            && (pending_space || span.text.starts_with(char::is_whitespace)),
                     });
                     pending_space = span.text.ends_with(char::is_whitespace);
                 }
@@ -507,7 +513,10 @@ impl<'a> PageBuilder<'a> {
             return Vec::new();
         }
 
-        let space_w = self.text.measure_width(" ", base_size, FontStyle::Serif).max(6.5);
+        let space_w = self
+            .text
+            .measure_width(" ", base_size, FontStyle::Serif)
+            .max(6.5);
         let mut lines: Vec<Vec<StyledWord>> = Vec::new();
         let mut current: Vec<StyledWord> = Vec::new();
         let mut cur_w = 0.0f32;
@@ -560,7 +569,10 @@ impl<'a> PageBuilder<'a> {
 
         let size = if quote { 27.5 } else { 29.0 };
         let line_h = if quote { 42u32 } else { 45u32 };
-        let space_w = self.text.measure_width(" ", size, FontStyle::Serif).max(6.5);
+        let space_w = self
+            .text
+            .measure_width(" ", size, FontStyle::Serif)
+            .max(6.5);
 
         let indent = if quote {
             34u32
@@ -583,9 +595,9 @@ impl<'a> PageBuilder<'a> {
         let mut idx = 0usize;
         while idx < lines.len() {
             let vpad = if quote { 28 } else { 0 };
-            let max_lines_here =
-                ((CONTENT_BOTTOM.saturating_sub(self.cursor_y + vpad + 8)) / line_h).max(1)
-                    as usize;
+            let max_lines_here = ((CONTENT_BOTTOM.saturating_sub(self.cursor_y + vpad + 8))
+                / line_h)
+                .max(1) as usize;
             if self.cursor_y + line_h + vpad + 8 > CONTENT_BOTTOM {
                 self.flush_page()?;
                 self.init_page_chrome();
@@ -682,12 +694,8 @@ impl<'a> PageBuilder<'a> {
                             let c_size = size - 5.5;
                             let tw = self.text.measure_width(&word.text, c_size, FontStyle::Mono);
                             let pill_w = tw.ceil() as u32 + 12;
-                            let pill = Rect::new(
-                                pen_x.round() as u32,
-                                self.cursor_y + 4,
-                                pill_w,
-                                29,
-                            );
+                            let pill =
+                                Rect::new(pen_x.round() as u32, self.cursor_y + 4, pill_w, 29);
                             self.canvas.fill_rect(pill, 240);
                             self.canvas.stroke_rect(pill, 1, 200);
                             self.text.draw_text(
@@ -799,7 +807,9 @@ impl<'a> PageBuilder<'a> {
                 self.init_page_chrome();
                 continue;
             }
-            let take = ((avail_h / line_h) as usize).max(1).min(wrapped.len() - idx);
+            let take = ((avail_h / line_h) as usize)
+                .max(1)
+                .min(wrapped.len() - idx);
             let chunk = &wrapped[idx..idx + take];
             let y_start = self.cursor_y;
             let box_h = chunk.len() as u32 * line_h + pad_y * 2;
@@ -850,13 +860,26 @@ impl<'a> PageBuilder<'a> {
         self.cursor_y += 14;
         // Centered editorial section break (•  •  • flanked by subtle hairlines)
         let mid = CONTENT_LEFT + CONTENT_WIDTH / 2;
+        self.canvas.draw_hline(
+            CONTENT_LEFT + 180,
+            self.cursor_y + 4,
+            mid - CONTENT_LEFT - 230,
+            1,
+            190,
+        );
         self.canvas
-            .draw_hline(CONTENT_LEFT + 180, self.cursor_y + 4, mid - CONTENT_LEFT - 230, 1, 190);
-        self.canvas.fill_circle(mid as i32 - 22, self.cursor_y as i32 + 4, 3, 95);
-        self.canvas.fill_circle(mid as i32, self.cursor_y as i32 + 4, 3, 95);
-        self.canvas.fill_circle(mid as i32 + 22, self.cursor_y as i32 + 4, 3, 95);
+            .fill_circle(mid as i32 - 22, self.cursor_y as i32 + 4, 3, 95);
         self.canvas
-            .draw_hline(mid + 50, self.cursor_y + 4, CONTENT_RIGHT - 180 - (mid + 50), 1, 190);
+            .fill_circle(mid as i32, self.cursor_y as i32 + 4, 3, 95);
+        self.canvas
+            .fill_circle(mid as i32 + 22, self.cursor_y as i32 + 4, 3, 95);
+        self.canvas.draw_hline(
+            mid + 50,
+            self.cursor_y + 4,
+            CONTENT_RIGHT - 180 - (mid + 50),
+            1,
+            190,
+        );
         self.cursor_y += 24;
         Ok(())
     }
@@ -1125,6 +1148,9 @@ mod tests {
         assert_eq!(pages.len(), 1);
         assert!(pages[0].meta.blocks.len() >= 4);
         assert!(!pages[0].png_bytes.is_empty());
-        assert_eq!(pages[0].meta.blocks[0].source_file.as_deref(), Some("plan.md"));
+        assert_eq!(
+            pages[0].meta.blocks[0].source_file.as_deref(),
+            Some("plan.md")
+        );
     }
 }

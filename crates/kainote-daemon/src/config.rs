@@ -222,8 +222,7 @@ pub fn generate_secret_hex() -> String {
 #[cfg(unix)]
 fn tighten_permissions_0600(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let meta = fs::metadata(path)
-        .with_context(|| format!("failed to stat {}", path.display()))?;
+    let meta = fs::metadata(path).with_context(|| format!("failed to stat {}", path.display()))?;
     if meta.permissions().mode() & 0o777 != 0o600 {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
             .with_context(|| format!("failed to set 0600 permissions on {}", path.display()))?;
@@ -298,8 +297,8 @@ impl AppConfig {
         tighten_permissions_0600(&path)?;
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let mut cfg: Self = toml::from_str(&raw)
-            .with_context(|| format!("failed to parse {}", path.display()))?;
+        let mut cfg: Self =
+            toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
 
         let missing_secret = cfg
             .auth_token
@@ -379,7 +378,10 @@ mod tests {
     fn generates_0600_secret_and_migrates_legacy_config() {
         let tmp = std::env::temp_dir().join(format!("kainote_cfg_test_{}", Uuid::new_v4()));
         let cfg = AppConfig::load_or_create(&tmp).unwrap();
-        let tok = cfg.auth_token.as_deref().expect("auth_token must be generated");
+        let tok = cfg
+            .auth_token
+            .as_deref()
+            .expect("auth_token must be generated");
         assert_eq!(tok.len(), 64);
         assert!(tok.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(cfg.backups_enabled);

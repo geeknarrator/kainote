@@ -11,27 +11,8 @@ use kainote_protocol::{DocCategory, DocKind, FeedRefreshResult, PushDocRequest};
 
 use crate::ai::fetch_grok_x_digest;
 use crate::config::AppConfig;
+use crate::net::{fetch_text, FetchLimits};
 use crate::store::Store;
-
-fn http_agent() -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(25)))
-        .build();
-    ureq::Agent::new_with_config(config)
-}
-
-fn fetch_text_url(url: &str) -> Result<String> {
-    let mut resp = http_agent()
-        .get(url)
-        .header("User-Agent", "kainote-daemon/0.2 (reMarkable e-ink reader)")
-        .call()
-        .with_context(|| format!("GET {url} failed"))?;
-    let body = resp
-        .body_mut()
-        .read_to_string()
-        .with_context(|| format!("failed reading body from {url}"))?;
-    Ok(body)
-}
 
 /// Fetches a web article, blog post, or arXiv page and converts it into clean Markdown.
 pub fn fetch_url_as_markdown(url: &str) -> Result<(String, String)> {
@@ -44,12 +25,10 @@ pub fn fetch_url_as_markdown(url: &str) -> Result<(String, String)> {
         }
     }
 
-    let html = fetch_text_url(url)?;
+    let html = fetch_text(url, FetchLimits::default())?;
     let title = extract_html_title(&html).unwrap_or_else(|| url.to_string());
     let md = html_to_markdown(&html);
-    let full = format!(
-        "# {title}\n\n> Source: {url}\n\n{md}"
-    );
+    let full = format!("# {title}\n\n> Source: {url}\n\n{md}");
     Ok((title, full))
 }
 
@@ -71,7 +50,10 @@ fn extract_arxiv_id(url: &str) -> Option<String> {
 }
 
 fn fetch_single_arxiv_paper(id: &str) -> Result<(String, String)> {
-    let xml = fetch_text_url(&format!("https://export.arxiv.org/api/query?id_list={id}"))?;
+    let xml = fetch_text(
+        &format!("https://export.arxiv.org/api/query?id_list={id}"),
+        FetchLimits::default(),
+    )?;
     let doc = roxmltree::Document::parse(&xml)?;
     let entry = doc
         .descendants()
@@ -92,10 +74,13 @@ fn fetch_single_arxiv_paper(id: &str) -> Result<(String, String)> {
     let date = published.get(..10).unwrap_or(&published);
 
     // Try full arXiv HTML rendering first (https://arxiv.org/html/<id>) for the complete paper text.
-    let full_body = fetch_text_url(&format!("https://arxiv.org/html/{id}"))
-        .ok()
-        .map(|html| html_to_markdown(&html))
-        .filter(|md| md.len() > summary.len() + 600);
+    let full_body = fetch_text(
+        &format!("https://arxiv.org/html/{id}"),
+        FetchLimits::default(),
+    )
+    .ok()
+    .map(|html| html_to_markdown(&html))
+    .filter(|md| md.len() > summary.len() + 600);
 
     let md = if let Some(body) = full_body {
         format!(
@@ -167,7 +152,9 @@ pub fn refresh_all_feeds(
                 res.messages
                     .push(format!("arXiv: pushed `{title}` ({count} new papers)"));
             }
-            Ok(None) => res.messages.push("arXiv: no new papers since last sync".into()),
+            Ok(None) => res
+                .messages
+                .push("arXiv: no new papers since last sync".into()),
             Err(e) => res.messages.push(format!("arXiv error: {e}")),
         }
     }
@@ -175,7 +162,12 @@ pub fn refresh_all_feeds(
     // 3. Curated RSS / Atom engineering blogs
     if !only_x && cfg.papers_and_blogs.enabled {
         for source in &cfg.papers_and_blogs.rss_feeds {
-            match fetch_rss_source(&source.name, &source.url, cfg.papers_and_blogs.max_items_per_feed, &mut seen) {
+            match fetch_rss_source(
+                &source.name,
+                &source.url,
+                cfg.papers_and_blogs.max_items_per_feed,
+                &mut seen,
+            ) {
                 Ok(posts) => {
                     for (title, url, md) in posts {
                         store.push_doc(PushDocRequest {
@@ -218,7 +210,7 @@ fn fetch_arxiv_digest(
         "https://export.arxiv.org/api/query?search_query={query}&sortBy=submittedDate&sortOrder=descending&max_results={max}"
     );
 
-    let xml = fetch_text_url(&url)?;
+    let xml = fetch_text(&url, FetchLimits::default())?;
     let doc = roxmltree::Document::parse(&xml).context("invalid arXiv Atom XML")?;
 
     let mut sections = Vec::new();
@@ -272,7 +264,7 @@ fn fetch_rss_source(
     max_items: usize,
     seen: &mut HashSet<String>,
 ) -> Result<Vec<(String, String, String)>> {
-    let xml = fetch_text_url(feed_url)?;
+    let xml = fetch_text(feed_url, FetchLimits::default())?;
     let doc = roxmltree::Document::parse(&xml).context("invalid RSS/Atom XML")?;
     let mut results = Vec::new();
 
@@ -315,7 +307,8 @@ fn fetch_rss_source(
         // Prefer full <content:encoded> / <content>, and ALWAYS fetch the full article page when
         // the feed only ships a summary/teaser (<description>/<summary>) or short excerpt (< 4000 chars).
         let full_feed_html = child_text(&node, "encoded").or_else(|| child_text(&node, "content"));
-        let summary_html = child_text(&node, "description").or_else(|| child_text(&node, "summary"));
+        let summary_html =
+            child_text(&node, "description").or_else(|| child_text(&node, "summary"));
         let has_full_tag = full_feed_html.is_some();
         let raw_html = full_feed_html.or(summary_html).unwrap_or_default();
 
@@ -325,7 +318,7 @@ fn fetch_rss_source(
             || body_md.trim_end().ends_with("...")
             || body_md.trim_end().ends_with("…");
         if looks_truncated && link.starts_with("http") {
-            if let Ok(full_html) = fetch_text_url(&link) {
+            if let Ok(full_html) = fetch_text(&link, FetchLimits::default()) {
                 let extracted = html_to_markdown(&full_html);
                 if extracted.len() > body_md.len().saturating_add(120) {
                     body_md = extracted;
@@ -337,9 +330,7 @@ fn fetch_rss_source(
         }
 
         seen.insert(dedup_key);
-        let md = format!(
-            "# {title}\n\n> **{source_name}**  |  {link}\n\n{body_md}"
-        );
+        let md = format!("# {title}\n\n> **{source_name}**  |  {link}\n\n{body_md}");
         results.push((format!("{source_name}: {title}"), link, md));
     }
 
@@ -642,7 +633,14 @@ pub fn html_to_markdown(html: &str) -> String {
                 } else if !is_close
                     && matches!(
                         name.as_str(),
-                        "script" | "style" | "nav" | "footer" | "aside" | "svg" | "noscript" | "form"
+                        "script"
+                            | "style"
+                            | "nav"
+                            | "footer"
+                            | "aside"
+                            | "svg"
+                            | "noscript"
+                            | "form"
                     )
                 {
                     if !tag_trim.ends_with('/') {
@@ -810,7 +808,10 @@ mod tests {
         );
 
         // 6. Unclosed comment or bare `<` at EOF
-        assert_eq!(html_to_markdown("before <!-- unclosed"), "before <!-- unclosed");
+        assert_eq!(
+            html_to_markdown("before <!-- unclosed"),
+            "before <!-- unclosed"
+        );
         assert_eq!(html_to_markdown("<"), "<");
     }
 

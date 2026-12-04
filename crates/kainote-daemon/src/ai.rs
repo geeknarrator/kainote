@@ -1,9 +1,6 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use base64::Engine;
@@ -29,122 +26,10 @@ const VIEWPORT_BOTTOM: u32 = 1780;
 pub struct AsyncCliJob {
     pub command: String,
     pub badge: String,
-    pub crop_path: std::path::PathBuf,
+    pub crop_path: PathBuf,
     pub png_bytes: Vec<u8>,
-    pub fast_claude: Option<(String, String)>,
     pub prompt: String,
     pub context: String,
-}
-
-struct WarmClaudeWorker {
-    bin: String,
-    model: String,
-    spawned_at: Instant,
-    child: Child,
-}
-
-static WARM_CLAUDE: OnceLock<Mutex<Option<WarmClaudeWorker>>> = OnceLock::new();
-
-fn warm_pool() -> &'static Mutex<Option<WarmClaudeWorker>> {
-    WARM_CLAUDE.get_or_init(|| Mutex::new(None))
-}
-
-fn spawn_warm_claude(bin: &str, model: &str) -> Result<WarmClaudeWorker> {
-    let empty_dir = std::env::temp_dir().join("kainote_cli_empty");
-    let _ = fs::create_dir_all(&empty_dir);
-    let child = Command::new(bin)
-        .current_dir(&empty_dir)
-        .args([
-            "-p",
-            "--verbose",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--safe-mode",
-            "--no-session-persistence",
-            "--tools",
-            "",
-            "--disallowedTools",
-            "Bash,Read,Edit,Write,Glob,Grep,WebFetch,WebSearch",
-            "--effort",
-            "low",
-            "--model",
-            model,
-            "--system-prompt",
-            "You are Kainote, an ultra-fast e-ink reading and sketching assistant. Follow the requested output format strictly and concisely.",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("failed to spawn warm claude worker `{bin}`"))?;
-    Ok(WarmClaudeWorker {
-        bin: bin.to_string(),
-        model: model.to_string(),
-        spawned_at: Instant::now(),
-        child,
-    })
-}
-
-fn replenish_warm_claude_async(bin: String, model: String) {
-    std::thread::spawn(move || {
-        let needs_spawn = {
-            let mut guard = warm_pool().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(w) = guard.as_mut() {
-                let dead = w.child.try_wait().ok().flatten().is_some();
-                let stale = w.spawned_at.elapsed() >= Duration::from_secs(210);
-                if dead || stale || w.bin != bin || w.model != model {
-                    if let Some(mut old) = guard.take() {
-                        let _ = old.child.kill();
-                        let _ = old.child.wait();
-                    }
-                    true
-                } else {
-                    false
-                }
-            } else {
-                true
-            }
-        };
-        if needs_spawn {
-            if let Ok(worker) = spawn_warm_claude(&bin, &model) {
-                let mut guard = warm_pool().lock().unwrap_or_else(|e| e.into_inner());
-                if guard.is_none() {
-                    *guard = Some(worker);
-                } else {
-                    let mut extra = worker;
-                    let _ = extra.child.kill();
-                    let _ = extra.child.wait();
-                }
-            }
-        }
-    });
-}
-
-/// Pre-spawns an authenticated single-turn `stream-json` Claude worker at daemon startup
-/// so the very first `[ASK AI]` tap skips ~0.8s of CLI startup & keychain initialization.
-pub fn prewarm_cli_pool(cfg: &AppConfig) {
-    let pref = cfg.reply.provider.to_ascii_lowercase();
-    let uses_claude_cli = pref == "claude-cli"
-        || (pref == "auto"
-            && cfg.reply.command.is_none()
-            && cfg.claude_key().is_none()
-            && cfg.gemini_key().is_none());
-    if !uses_claude_cli {
-        return;
-    }
-    if let Some(bin) = find_binary(&["/opt/homebrew/bin/claude", "/usr/local/bin/claude"]) {
-        let model = cfg
-            .reply
-            .cli_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .unwrap_or("sonnet")
-            .to_string();
-        replenish_warm_claude_async(bin, model);
-    }
 }
 
 pub enum InlineOutcome {
@@ -238,9 +123,8 @@ pub fn handle_inline_ask(
         || (pref == "auto" && (cfg.claude_key().is_some() || cfg.gemini_key().is_some()))
     {
         let png_b64 = base64::engine::general_purpose::STANDARD.encode(&crop_png_bytes);
-        if let Some((badge, txt)) = try_direct_api_reply(cfg, &pref, &prompt, &png_b64) {
-            let (q_summary, clean) =
-                parse_qa_reply(&txt, anchor.map(|a| a.text_excerpt.as_str()));
+        if let Some((badge, txt)) = try_direct_api_reply(cfg, &pref, &prompt, &png_b64)? {
+            let (q_summary, clean) = parse_qa_reply(&txt, anchor.map(|a| a.text_excerpt.as_str()));
             let placement = compute_reply_placement(new_bounds, &clean, &req.existing_replies);
             return Ok(InlineOutcome::Immediate(InlineReply {
                 id: qid,
@@ -368,7 +252,6 @@ pub(crate) fn resolve_cli_job(
     context: &str,
 ) -> Option<AsyncCliJob> {
     let model = cfg.reply.cli_model.as_deref();
-    let mut fast_claude: Option<(String, String)> = None;
     let (badge, command): (String, String) = match pref {
         "command" => (cfg.reply.command_badge.clone(), cfg.reply.command.clone()?),
         "claude-cli" => {
@@ -382,7 +265,6 @@ pub(crate) fn resolve_cli_job(
                 .map(|m| format!("CLAUDE {}", m.to_ascii_uppercase()))
                 .unwrap_or_else(|| "CLAUDE".into());
             let cmd = build_claude_cli_cmd(&bin, Some(&eff_model));
-            fast_claude = Some((bin, eff_model));
             (badge, cmd)
         }
         "gemini-cli" => {
@@ -414,7 +296,6 @@ pub(crate) fn resolve_cli_job(
                     .map(|m| format!("CLAUDE {}", m.to_ascii_uppercase()))
                     .unwrap_or_else(|| "CLAUDE".into());
                 let cmd = build_claude_cli_cmd(&bin, Some(&eff_model));
-                fast_claude = Some((bin, eff_model));
                 (badge, cmd)
             } else if let Some(bin) =
                 find_binary(&["/opt/homebrew/bin/gemini", "/usr/local/bin/gemini"])
@@ -436,7 +317,6 @@ pub(crate) fn resolve_cli_job(
         badge,
         crop_path: crop_path.to_path_buf(),
         png_bytes,
-        fast_claude,
         prompt: prompt.to_string(),
         context: context.to_string(),
     })
@@ -499,31 +379,6 @@ pub fn parse_qa_reply(raw: &str, fallback_anchor: Option<&str>) -> (Option<Strin
 }
 
 pub fn run_cli_job(job: &AsyncCliJob) -> Result<String> {
-    if let Some((bin, model)) = &job.fast_claude {
-        let bytes_buf;
-        let png_bytes: &[u8] = if !job.png_bytes.is_empty() {
-            &job.png_bytes
-        } else {
-            bytes_buf = fs::read(&job.crop_path)
-                .with_context(|| format!("failed reading crop image {}", job.crop_path.display()))?;
-            &bytes_buf
-        };
-        return match run_fast_claude_stream_vision(bin, model, png_bytes, &job.prompt) {
-            Ok(txt) => Ok(txt),
-            Err(first_err) => {
-                eprintln!(
-                    "[cli-agent] fast stream-json attempt failed ({first_err:#}), retrying with fresh isolated worker"
-                );
-                if let Some(mut stale) =
-                    warm_pool().lock().unwrap_or_else(|e| e.into_inner()).take()
-                {
-                    let _ = stale.child.kill();
-                    let _ = stale.child.wait();
-                }
-                run_fast_claude_stream_vision(bin, model, png_bytes, &job.prompt)
-            }
-        };
-    }
     run_cli_reply_command_isolated(
         &job.command,
         &job.png_bytes,
@@ -533,155 +388,11 @@ pub fn run_cli_job(job: &AsyncCliJob) -> Result<String> {
     )
 }
 
-fn run_fast_claude_stream_vision(
-    bin: &str,
-    model: &str,
-    png_bytes: &[u8],
-    prompt: &str,
-) -> Result<String> {
-    let t0 = Instant::now();
-    let mut worker = {
-        let mut guard = warm_pool().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut w) = guard.take() {
-            let alive = w.bin == bin
-                && w.model == model
-                && w.spawned_at.elapsed() < Duration::from_secs(210)
-                && w.child.try_wait().ok().flatten().is_none();
-            if alive {
-                w
-            } else {
-                let _ = w.child.kill();
-                let _ = w.child.wait();
-                drop(guard);
-                spawn_warm_claude(bin, model)?
-            }
-        } else {
-            drop(guard);
-            spawn_warm_claude(bin, model)?
-        }
-    };
-
-    // Immediately pre-spawn the next hot worker in the background!
-    replenish_warm_claude_async(bin.to_string(), model.to_string());
-
-    let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
-    let payload = serde_json::to_string(&json!({
-        "type": "user",
-        "message": {
-            "role": "user",
-            "content": [
-                {
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": "image/png",
-                        "data": b64,
-                    }
-                },
-                {
-                    "type": "text",
-                    "text": prompt,
-                }
-            ]
-        }
-    }))?;
-
-    {
-        let mut stdin = worker
-            .child
-            .stdin
-            .take()
-            .context("warm claude worker missing stdin")?;
-        stdin.write_all(payload.as_bytes())?;
-        stdin.write_all(b"\n")?;
-        stdin.flush()?;
-    }
-
-    let stdout = worker
-        .child
-        .stdout
-        .take()
-        .context("warm claude worker missing stdout")?;
-    let reader = BufReader::new(stdout);
-
-    let mut answer_text: Option<String> = None;
-    let mut is_err = false;
-    let mut api_ms: Option<u64> = None;
-
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            break;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
-        };
-        if val.get("type").and_then(|v| v.as_str()) == Some("assistant") {
-            if let Some(arr) = val
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_array())
-            {
-                let mut chunks = Vec::new();
-                for blk in arr {
-                    if blk.get("type").and_then(|t| t.as_str()) == Some("text") {
-                        if let Some(txt) = blk.get("text").and_then(|t| t.as_str()) {
-                            chunks.push(txt);
-                        }
-                    }
-                }
-                if !chunks.is_empty() {
-                    answer_text = Some(chunks.join("\n"));
-                }
-            }
-        } else if val.get("type").and_then(|v| v.as_str()) == Some("result")
-            || val.get("duration_api_ms").is_some()
-        {
-            is_err = val
-                .get("is_error")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            api_ms = val.get("duration_api_ms").and_then(|v| v.as_u64());
-            if answer_text.is_none() {
-                if let Some(r) = val.get("result").and_then(|v| v.as_str()) {
-                    answer_text = Some(r.to_string());
-                }
-            }
-            break;
-        }
-    }
-
-    // Reap CLI process teardown asynchronously so we save ~500-800ms of exit telemetry flush!
-    let mut child = worker.child;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-
-    if is_err {
-        bail!(
-            "claude stream-json returned error: {}",
-            answer_text.unwrap_or_else(|| "unknown error".into())
-        );
-    }
-    let out = answer_text
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .context("claude stream-json produced empty text")?;
-    println!(
-        "[perf] claude stream-json completed in {}ms (api={}ms)",
-        t0.elapsed().as_millis(),
-        api_ms.unwrap_or(0)
-    );
-    Ok(out)
-}
-
 struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
+        // Best-effort cleanup of ephemeral crop jail directory on scope exit.
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -717,18 +428,30 @@ fn run_cli_reply_command_isolated(
         })?;
     }
 
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(&jail_dir)
-        .env("KAINOTE_CROP_PATH", &isolated_crop)
-        .env("KAINOTE_PROMPT", prompt)
-        .env("KAINOTE_CONTEXT", context)
-        .output()
+    let isolated_crop_str = isolated_crop
+        .to_str()
+        .context("isolated crop path is not valid UTF-8")?;
+    let env = [
+        ("KAINOTE_CROP_PATH", isolated_crop_str),
+        ("KAINOTE_PROMPT", prompt),
+        ("KAINOTE_CONTEXT", context),
+    ];
+    let spec = crate::proc::ProcSpec {
+        program: "sh",
+        args: &["-c", cmd],
+        cwd: Some(&jail_dir),
+        clear_env: false,
+        env: &env,
+    };
+    let out = crate::proc::run(&spec, &[], Duration::from_secs(120), 1024 * 1024)
         .with_context(|| format!("failed to execute reply command `{cmd}`"))?;
-    if !out.status.success() {
+    if !out.success {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("command exited with {}: {}", out.status, stderr.trim());
+        let status_desc = out
+            .code
+            .map(|c| format!("exit code {c}"))
+            .unwrap_or_else(|| "signal".into());
+        bail!("command exited with {status_desc}: {}", stderr.trim());
     }
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if stdout.is_empty() {
@@ -790,34 +513,46 @@ fn try_direct_api_reply(
     pref: &str,
     prompt: &str,
     png_b64: &str,
-) -> Option<(String, String)> {
+) -> Result<Option<(String, String)>> {
     match pref {
         "claude" => {
-            let key = cfg.claude_key()?;
-            match call_claude_vision(&key, &cfg.reply.claude_model, prompt, png_b64) {
-                Ok(txt) => Some(("CLAUDE".into(), txt)),
-                Err(e) => Some(("CLAUDE ERR".into(), format!("Claude API error: {e}"))),
-            }
+            let key = cfg.claude_key().context(
+                "provider `claude` selected but ANTHROPIC_API_KEY / claude_api_key is not configured",
+            )?;
+            let txt = call_claude_vision(&key, &cfg.reply.claude_model, prompt, png_b64)
+                .context("direct Claude API vision reply failed")?;
+            Ok(Some(("CLAUDE".into(), txt)))
         }
         "gemini" => {
-            let key = cfg.gemini_key()?;
-            match call_gemini_vision(&key, &cfg.reply.gemini_model, prompt, png_b64) {
-                Ok(txt) => Some(("GEMINI".into(), txt)),
-                Err(e) => Some(("GEMINI ERR".into(), format!("Gemini API error: {e}"))),
-            }
+            let key = cfg.gemini_key().context(
+                "provider `gemini` selected but GEMINI_API_KEY / gemini_api_key is not configured",
+            )?;
+            let txt = call_gemini_vision(&key, &cfg.reply.gemini_model, prompt, png_b64)
+                .context("direct Gemini API vision reply failed")?;
+            Ok(Some(("GEMINI".into(), txt)))
         }
         _ => {
+            let mut last_err = None;
             if let Some(key) = cfg.claude_key() {
-                if let Ok(txt) = call_claude_vision(&key, &cfg.reply.claude_model, prompt, png_b64) {
-                    return Some(("CLAUDE".into(), txt));
+                match call_claude_vision(&key, &cfg.reply.claude_model, prompt, png_b64) {
+                    Ok(txt) => return Ok(Some(("CLAUDE".into(), txt))),
+                    Err(err) => {
+                        last_err = Some(err.context("direct Claude API vision reply failed"))
+                    }
                 }
             }
             if let Some(key) = cfg.gemini_key() {
-                if let Ok(txt) = call_gemini_vision(&key, &cfg.reply.gemini_model, prompt, png_b64) {
-                    return Some(("GEMINI".into(), txt));
+                match call_gemini_vision(&key, &cfg.reply.gemini_model, prompt, png_b64) {
+                    Ok(txt) => return Ok(Some(("GEMINI".into(), txt))),
+                    Err(err) => {
+                        last_err = Some(err.context("direct Gemini API vision reply failed"))
+                    }
                 }
             }
-            None
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+            Ok(None)
         }
     }
 }
@@ -909,9 +644,9 @@ fn call_gemini_vision(api_key: &str, model: &str, prompt: &str, png_b64: &str) -
 
 /// Optional built-in Grok X briefing fetcher (only used if XAI_API_KEY is set; otherwise agents push X briefings directly).
 pub fn fetch_grok_x_digest(cfg: &AppConfig) -> Result<(String, String)> {
-    let api_key = cfg
-        .xai_key()
-        .context("XAI_API_KEY not set (or let your Grok agent push directly to ~/.kainote/inbox/x_feed/)")?;
+    let api_key = cfg.xai_key().context(
+        "XAI_API_KEY not set (or let your Grok agent push directly to ~/.kainote/inbox/x_feed/)",
+    )?;
 
     let today = Utc::now().format("%b %d, %Y").to_string();
     let topics = if cfg.x_feed.topics.is_empty() {
@@ -1034,7 +769,10 @@ pub fn compute_reply_placement(
 ) -> Rect {
     let inner_w = (REPLY_MARGIN_W.saturating_sub(26)) as f32;
     let line_count = THREAD_TEXT
-        .with(|text| text.wrap_text(reply_text, 20.0, FontStyle::Sans, inner_w).len())
+        .with(|text| {
+            text.wrap_text(reply_text, 20.0, FontStyle::Sans, inner_w)
+                .len()
+        })
         .clamp(1, 14) as u32;
     let card_h = 34 + line_count * 26 + 14;
 
@@ -1080,7 +818,8 @@ mod tests {
     fn agent_queue_roundtrip_without_api_keys() {
         let tmp = std::env::temp_dir().join(format!("kainote_agent_q_{}", Uuid::new_v4()));
         let store = Store::open(tmp.clone()).unwrap();
-        let cfg = AppConfig::default(); // provider = "agent" (zero API keys!)
+        let mut cfg = AppConfig::default();
+        cfg.reply.provider = "agent".into();
 
         let pushed = store
             .push_doc(PushDocRequest {
@@ -1139,16 +878,19 @@ mod tests {
         assert!(Path::new(&pending[0].crop_image_path).exists());
 
         // 3. Independent agent posts reply -> persisted & placed right below stroke1!
-        let reply1 = store
-            .answer_question(
-                &qid,
-                AgentReplyRequest {
-                    reply_text: "RocksDB uses leveled compaction by default to keep space amp ~1.1x.".into(),
-                    agent: Some("Claude".into()),
-                    handwriting_summary: Some("Compare with RocksDB?".into()),
-                },
-            )
-            .unwrap();
+        let reply1 =
+            store
+                .answer_question(
+                    &qid,
+                    AgentReplyRequest {
+                        reply_text:
+                            "RocksDB uses leveled compaction by default to keep space amp ~1.1x."
+                                .into(),
+                        agent: Some("Claude".into()),
+                        handwriting_summary: Some("Compare with RocksDB?".into()),
+                    },
+                )
+                .unwrap();
         assert_eq!(reply1.provider, "CLAUDE");
         assert!(reply1.placement.y >= 295);
         assert!(store.list_pending_questions().unwrap().is_empty());
@@ -1197,7 +939,8 @@ mod tests {
             .answer_question(
                 &qid2,
                 AgentReplyRequest {
-                    reply_text: "Universal compaction trades more space for lower write amp.".into(),
+                    reply_text: "Universal compaction trades more space for lower write amp."
+                        .into(),
                     agent: Some("Gemini".into()),
                     handwriting_summary: None,
                 },
@@ -1232,7 +975,10 @@ mod tests {
         assert_eq!(lines[1], "crop.png");
         assert_eq!(lines[2], "PNG_CROP_BYTES");
         assert!(!out.contains("secret.txt"));
-        assert!(!Path::new(jail_pwd).exists(), "jail dir must be removed on return");
+        assert!(
+            !Path::new(jail_pwd).exists(),
+            "jail dir must be removed on return"
+        );
 
         let err = run_cli_reply_command("pwd >&2; exit 1", &orig_crop, "p", "c").unwrap_err();
         let msg = err.to_string();
@@ -1246,6 +992,136 @@ mod tests {
             "jail dir must be removed even on error"
         );
 
+        // Best-effort cleanup of temporary test directory.
         let _ = fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn mock_provider_returns_immediate_inline_reply_without_spawning_cli() {
+        let tmp = std::env::temp_dir().join(format!("kainote_mock_q_{}", Uuid::new_v4()));
+        let store = Store::open(tmp.clone()).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.reply.provider = "mock".into();
+
+        let pushed = store
+            .push_doc(PushDocRequest {
+                title: "Mock Inline Reply Test".into(),
+                category: DocCategory::Article,
+                kind: DocKind::Markdown,
+                content: "# B-Trees\n\nWrite-ahead logging guarantees durability.\n".into(),
+                source_path: None,
+                source_url: None,
+                author: None,
+            })
+            .unwrap();
+
+        let stroke = Stroke {
+            id: "s_mock".into(),
+            page: 0,
+            tool: ToolKind::Pen,
+            width: 3.4,
+            points: vec![
+                StrokePoint {
+                    x: 1000.0,
+                    y: 240.0,
+                    pressure: 0.8,
+                },
+                StrokePoint {
+                    x: 1150.0,
+                    y: 265.0,
+                    pressure: 0.8,
+                },
+            ],
+            timestamp_ms: 500,
+            author_is_ai: false,
+        };
+
+        let ask_resp = store
+            .ask_inline(
+                &pushed.id,
+                &cfg,
+                AskInlineRequest {
+                    doc_id: pushed.id.clone(),
+                    page: 0,
+                    new_strokes: vec![stroke.clone()],
+                    all_page_strokes: vec![stroke],
+                    existing_replies: vec![],
+                },
+            )
+            .unwrap();
+
+        assert!(ask_resp.pending_question_id.is_none());
+        let reply = ask_resp
+            .reply
+            .expect("mock provider must return immediate reply");
+        assert_eq!(reply.provider, "LOCAL");
+        assert!(reply
+            .reply_text
+            .contains("Inline reply verified in local mock mode"));
+        assert!(store.list_pending_questions().unwrap().is_empty());
+
+        // Best-effort cleanup of temporary test directory.
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn direct_api_provider_without_key_returns_err_not_reply_text() {
+        let tmp = std::env::temp_dir().join(format!("kainote_err_q_{}", Uuid::new_v4()));
+        let store = Store::open(tmp.clone()).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.reply.provider = "claude".into();
+        cfg.reply.claude_api_key = None;
+
+        let pushed = store
+            .push_doc(PushDocRequest {
+                title: "API Error Propagation".into(),
+                category: DocCategory::Plan,
+                kind: DocKind::Markdown,
+                content: "# Test\n\nEnsure errors never masquerade as reply text.\n".into(),
+                source_path: None,
+                source_url: None,
+                author: None,
+            })
+            .unwrap();
+
+        let stroke = Stroke {
+            id: "s_err".into(),
+            page: 0,
+            tool: ToolKind::Pen,
+            width: 3.0,
+            points: vec![
+                StrokePoint {
+                    x: 1000.0,
+                    y: 220.0,
+                    pressure: 0.8,
+                },
+                StrokePoint {
+                    x: 1120.0,
+                    y: 240.0,
+                    pressure: 0.8,
+                },
+            ],
+            timestamp_ms: 1,
+            author_is_ai: false,
+        };
+
+        // Ensure env var does not satisfy key lookup if absent; only assert when no env key is set.
+        if cfg.claude_key().is_none() {
+            let res = store.ask_inline(
+                &pushed.id,
+                &cfg,
+                AskInlineRequest {
+                    doc_id: pushed.id.clone(),
+                    page: 0,
+                    new_strokes: vec![stroke.clone()],
+                    all_page_strokes: vec![stroke],
+                    existing_replies: vec![],
+                },
+            );
+            assert!(res.is_err(), "missing API key must propagate Err");
+        }
+
+        // Best-effort cleanup of temporary test directory.
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -17,8 +17,8 @@ use kainote_protocol::{
 use uuid::Uuid;
 
 use crate::ai::{
-    compute_reply_placement, handle_inline_ask, parse_qa_reply, run_cli_job,
-    sanitize_margin_reply, InlineOutcome,
+    compute_reply_placement, handle_inline_ask, parse_qa_reply, run_cli_job, sanitize_margin_reply,
+    InlineOutcome,
 };
 use crate::config::AppConfig;
 use crate::exporter::export_review;
@@ -421,13 +421,15 @@ impl Store {
             let mut manifest = self.load_manifest_unlocked(id)?;
             let doc_dir = self.doc_dir(id);
 
-            let mut sub = self.load_submission_unlocked(id)?.unwrap_or(ReviewSubmission {
-                doc_id: id.to_string(),
-                strokes: Vec::new(),
-                stamps: Vec::new(),
-                replies: Vec::new(),
-                submitted_at: Utc::now().to_rfc3339(),
-            });
+            let mut sub = self
+                .load_submission_unlocked(id)?
+                .unwrap_or(ReviewSubmission {
+                    doc_id: id.to_string(),
+                    strokes: Vec::new(),
+                    stamps: Vec::new(),
+                    replies: Vec::new(),
+                    submitted_at: Utc::now().to_rfc3339(),
+                });
             for s in &req.new_strokes {
                 if !sub.strokes.iter().any(|existing| existing.id == s.id) {
                     sub.strokes.push(s.clone());
@@ -481,7 +483,10 @@ impl Store {
                 if let Some(job) = async_cli {
                     if wait_cli {
                         let qid = question.id.clone();
-                        println!("[cli-agent] answering qid={qid} via {} (direct)...", job.badge);
+                        println!(
+                            "[cli-agent] answering qid={qid} via {} (direct)...",
+                            job.badge
+                        );
                         match run_cli_job(&job) {
                             Ok(raw_reply) => {
                                 let (q_summary, answer) =
@@ -539,7 +544,9 @@ impl Store {
                                         "[cli-agent] replied qid={qid_bg} [{}] -> {}",
                                         rep.provider, rep.reply_text
                                     ),
-                                    Err(e) => eprintln!("[cli-agent] save failed qid={qid_bg}: {e:#}"),
+                                    Err(e) => {
+                                        eprintln!("[cli-agent] save failed qid={qid_bg}: {e:#}")
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -695,7 +702,11 @@ impl Store {
         self.answer_question_unlocked(qid, q, &q_json, req)
     }
 
-    pub fn submit_review(&self, id: &str, mut submission: ReviewSubmission) -> Result<ReviewExport> {
+    pub fn submit_review(
+        &self,
+        id: &str,
+        mut submission: ReviewSubmission,
+    ) -> Result<ReviewExport> {
         let doc_lock = self.doc_mutex(id);
         let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -912,13 +923,15 @@ impl Store {
                         let doc_lock = self.doc_mutex(id);
                         let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
                         let mut manifest = self.load_manifest_unlocked(id)?;
-                        let mut sub = self.load_submission_unlocked(id)?.unwrap_or(ReviewSubmission {
-                            doc_id: id.to_string(),
-                            strokes: req.strokes.clone(),
-                            stamps: Vec::new(),
-                            replies: Vec::new(),
-                            submitted_at: Utc::now().to_rfc3339(),
-                        });
+                        let mut sub =
+                            self.load_submission_unlocked(id)?
+                                .unwrap_or(ReviewSubmission {
+                                    doc_id: id.to_string(),
+                                    strokes: req.strokes.clone(),
+                                    stamps: Vec::new(),
+                                    replies: Vec::new(),
+                                    submitted_at: Utc::now().to_rfc3339(),
+                                });
                         for s in &status.ai_strokes {
                             if !sub.strokes.iter().any(|ex| ex.id == s.id) {
                                 sub.strokes.push(s.clone());
@@ -980,9 +993,8 @@ impl Store {
                                 manifest.summary.status = DocStatus::Annotated;
                             }
                             manifest.summary.updated_at = Utc::now().to_rfc3339();
-                            let _ = store_bg.save_submission_and_manifest_unlocked(
-                                &doc_id_bg, &sub, &manifest,
-                            );
+                            let _ = store_bg
+                                .save_submission_and_manifest_unlocked(&doc_id_bg, &sub, &manifest);
                         }
                     }
                 });
@@ -1149,9 +1161,9 @@ Learned index models replace internal B-Tree fence pointers with piecewise-linea
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kainote_protocol::{Stamp, StampKind, StrokePoint, ToolKind};
     use std::sync::Barrier;
     use std::thread;
-    use kainote_protocol::{Stamp, StampKind, StrokePoint, ToolKind};
 
     fn make_margin_stroke(id: &str, y: f32, ts: u64) -> Stroke {
         Stroke {
@@ -1220,7 +1232,10 @@ mod tests {
                     },
                 )
                 .unwrap();
-            qids.push(resp.pending_question_id.expect("should queue pending question"));
+            qids.push(
+                resp.pending_question_id
+                    .expect("should queue pending question"),
+            );
         }
 
         // Synchronize 1 autosave thread + `reply_threads` concurrent reply writers + 1 reader thread.
@@ -1422,7 +1437,14 @@ mod tests {
         let old_tmp = tmp.join("docs/.tmp.manifest.json.1234");
         let fresh_tmp = tmp.join("docs/.tmp.manifest.json.5678");
 
-        for p in [&old_task, &fresh_task, &old_q, &fresh_q, &old_tmp, &fresh_tmp] {
+        for p in [
+            &old_task,
+            &fresh_task,
+            &old_q,
+            &fresh_q,
+            &old_tmp,
+            &fresh_tmp,
+        ] {
             fs::write(p, b"transient").unwrap();
         }
 

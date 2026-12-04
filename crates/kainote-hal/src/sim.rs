@@ -106,7 +106,9 @@ impl PlatformBackend for SimBackend {
             for px in &mut self.rgb_buf {
                 *px = 0x0024_2422;
             }
-            let _ = self.window.update_with_buffer(&self.rgb_buf, self.win_w, self.win_h);
+            let _ = self
+                .window
+                .update_with_buffer(&self.rgb_buf, self.win_w, self.win_h);
             std::thread::sleep(std::time::Duration::from_millis(35));
             self.blit_region(canvas, canvas.full_rect());
         } else {

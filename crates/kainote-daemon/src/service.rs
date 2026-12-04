@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
@@ -9,7 +9,9 @@ const LABEL: &str = "com.kainote.daemon";
 /// Installs a macOS LaunchAgent so `kainote-daemon serve` stays running automatically at login.
 pub fn install_launchd_service(bind: &str, data_dir: &Path) -> Result<()> {
     if !cfg!(target_os = "macos") {
-        bail!("install-service currently supports macOS launchd; on Linux use a systemd user service");
+        bail!(
+            "install-service currently supports macOS launchd; on Linux use a systemd user service"
+        );
     }
 
     let exe = std::env::current_exe().context("could not determine kainote-daemon binary path")?;
@@ -29,7 +31,12 @@ pub fn install_launchd_service(bind: &str, data_dir: &Path) -> Result<()> {
         xml_escape(&home),
         xml_escape(&home),
     );
-    for var in ["ANTHROPIC_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "KAINOTE_TOKEN"] {
+    for var in [
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "XAI_API_KEY",
+        "KAINOTE_TOKEN",
+    ] {
         if let Ok(val) = std::env::var(var) {
             if !val.trim().is_empty() {
                 env_xml.push_str(&format!(
@@ -83,16 +90,32 @@ pub fn install_launchd_service(bind: &str, data_dir: &Path) -> Result<()> {
     fs::write(&plist_path, plist)
         .with_context(|| format!("failed to write {}", plist_path.display()))?;
 
-    let _ = Command::new("launchctl")
-        .args(["unload", &plist_path.display().to_string()])
-        .output();
-    let status = Command::new("launchctl")
-        .args(["load", "-w", &plist_path.display().to_string()])
-        .status()
+    let plist_str = plist_path.display().to_string();
+    let unload_spec = crate::proc::ProcSpec {
+        program: "launchctl",
+        args: &["unload", &plist_str],
+        cwd: None,
+        clear_env: false,
+        env: &[],
+    };
+    // Service may not be loaded yet on a fresh install; ignore unload result.
+    let _ = crate::proc::run(&unload_spec, &[], Duration::from_secs(15), 64 * 1024);
+
+    let load_spec = crate::proc::ProcSpec {
+        program: "launchctl",
+        args: &["load", "-w", &plist_str],
+        cwd: None,
+        clear_env: false,
+        env: &[],
+    };
+    let load_out = crate::proc::run(&load_spec, &[], Duration::from_secs(15), 64 * 1024)
         .context("failed to run launchctl load")?;
 
-    if status.success() {
-        println!("Installed & started macOS LaunchAgent: {}", plist_path.display());
+    if load_out.success {
+        println!(
+            "Installed & started macOS LaunchAgent: {}",
+            plist_path.display()
+        );
         println!("Daemon is now running in the background at http://{bind}");
         println!("Logs: {}", stdout_log.display());
     } else {
@@ -111,9 +134,16 @@ pub fn uninstall_launchd_service() -> Result<()> {
         .join("Library/LaunchAgents")
         .join(format!("{LABEL}.plist"));
     if plist_path.exists() {
-        let _ = Command::new("launchctl")
-            .args(["unload", "-w", &plist_path.display().to_string()])
-            .status();
+        let plist_str = plist_path.display().to_string();
+        let unload_spec = crate::proc::ProcSpec {
+            program: "launchctl",
+            args: &["unload", "-w", &plist_str],
+            cwd: None,
+            clear_env: false,
+            env: &[],
+        };
+        // Service may already be unloaded; remove plist file regardless.
+        let _ = crate::proc::run(&unload_spec, &[], Duration::from_secs(15), 64 * 1024);
         fs::remove_file(&plist_path)?;
         println!("Stopped and removed LaunchAgent: {}", plist_path.display());
     } else {

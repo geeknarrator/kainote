@@ -1,7 +1,6 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
@@ -481,17 +480,26 @@ pub fn create_rolling_snapshot(data_dir: &Path, retention_days: u64) -> Result<P
         "tar"
     };
 
-    let output = Command::new(tar_bin)
-        .env("COPYFILE_DISABLE", "1")
-        .arg("-czf")
-        .arg(&tmp_path)
-        .arg("-C")
-        .arg(data_dir)
-        .args(&targets)
-        .output()
+    let tmp_path_str = tmp_path
+        .to_str()
+        .context("snapshot temporary path is not valid UTF-8")?;
+    let data_dir_str = data_dir
+        .to_str()
+        .context("backup data_dir path is not valid UTF-8")?;
+    let mut args = vec!["-czf", tmp_path_str, "-C", data_dir_str];
+    args.extend_from_slice(&targets);
+    let spec = crate::proc::ProcSpec {
+        program: tar_bin,
+        args: &args,
+        cwd: None,
+        clear_env: false,
+        env: &[("COPYFILE_DISABLE", "1")],
+    };
+    let output = crate::proc::run(&spec, &[], Duration::from_secs(120), 1024 * 1024)
         .with_context(|| format!("failed to invoke `{tar_bin}` for backup snapshot"))?;
 
-    if !output.status.success() {
+    if !output.success {
+        // Best-effort cleanup of incomplete temporary snapshot archive.
         let _ = fs::remove_file(&tmp_path);
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("tar snapshot failed: {}", stderr.trim());
@@ -602,9 +610,7 @@ pub fn rotate_logs(data_dir: &Path, max_bytes: u64) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kainote_protocol::{
-        AutosaveRequest, PushDocRequest, Rect, ReviewSubmission, StrokePoint,
-    };
+    use kainote_protocol::{AutosaveRequest, PushDocRequest, Rect, ReviewSubmission, StrokePoint};
 
     #[test]
     fn exports_sketchpad_svg_and_document_readme_idempotently() {
@@ -706,7 +712,9 @@ mod tests {
         };
         atomic_write(
             &store.doc_dir(&sketch.id).join("review_submission.json"),
-            serde_json::to_string_pretty(&sketch_sub).unwrap().as_bytes(),
+            serde_json::to_string_pretty(&sketch_sub)
+                .unwrap()
+                .as_bytes(),
         )
         .unwrap();
 
@@ -784,13 +792,11 @@ mod tests {
         assert!(readme.contains("https://arxiv.org/abs/2401.00001"));
         assert!(readme.contains("Snapshot isolation prevents lost updates"));
         assert!(readme.contains("## Annotations & AI Margin Replies"));
-        assert!(
-            readme_path
-                .parent()
-                .unwrap()
-                .join("review_crops/crop_01.png")
-                .exists()
-        );
+        assert!(readme_path
+            .parent()
+            .unwrap()
+            .join("review_crops/crop_01.png")
+            .exists());
 
         let synced = sync_vault(&store, &vault_dir).unwrap();
         assert_eq!(synced, 2);
@@ -822,7 +828,10 @@ mod tests {
 
         let snap_path = create_rolling_snapshot(&tmp, 7).unwrap();
         assert!(snap_path.exists());
-        assert!(!old_snap.exists(), "expired older snapshot should be pruned");
+        assert!(
+            !old_snap.exists(),
+            "expired older snapshot should be pruned"
+        );
 
         #[cfg(unix)]
         {
@@ -843,12 +852,17 @@ mod tests {
         } else {
             "tar"
         };
-        let list_out = Command::new(tar_bin)
-            .arg("-tzf")
-            .arg(&snap_path)
-            .output()
-            .unwrap();
-        assert!(list_out.status.success());
+        let snap_path_str = snap_path.to_str().unwrap();
+        let list_spec = crate::proc::ProcSpec {
+            program: tar_bin,
+            args: &["-tzf", snap_path_str],
+            cwd: None,
+            clear_env: false,
+            env: &[],
+        };
+        let list_out =
+            crate::proc::run(&list_spec, &[], Duration::from_secs(15), 1024 * 1024).unwrap();
+        assert!(list_out.success);
         let listing = String::from_utf8_lossy(&list_out.stdout);
         assert!(listing.contains("config.toml"));
         assert!(listing.contains("docs/"));
@@ -889,10 +903,7 @@ mod tests {
         // Open fd continues appending to the same truncated file!
         open_fd.write_all(b"post-rotate line\n").unwrap();
         open_fd.flush().unwrap();
-        assert_eq!(
-            fs::read_to_string(&log_path).unwrap(),
-            "post-rotate line\n"
-        );
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), "post-rotate line\n");
 
         let _ = fs::remove_dir_all(&tmp);
     }

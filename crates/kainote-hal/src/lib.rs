@@ -42,14 +42,31 @@ pub enum PhysicalButton {
 /// Unified input events produced by both the Mac simulator and reMarkable 1 evdev driver.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InputEvent {
-    PenDown { x: f32, y: f32, pressure: f32 },
-    PenMove { x: f32, y: f32, pressure: f32 },
+    PenDown {
+        x: f32,
+        y: f32,
+        pressure: f32,
+    },
+    PenMove {
+        x: f32,
+        y: f32,
+        pressure: f32,
+    },
     PenUp,
     /// Simulator convenience: right-click drag acts as a quick eraser.
-    AltEraserDown { x: f32, y: f32 },
-    AltEraserMove { x: f32, y: f32 },
+    AltEraserDown {
+        x: f32,
+        y: f32,
+    },
+    AltEraserMove {
+        x: f32,
+        y: f32,
+    },
     AltEraserUp,
-    TouchTap { x: u32, y: u32 },
+    TouchTap {
+        x: u32,
+        y: u32,
+    },
     /// Two-finger capacitive pinch/spread zoom around display `(center_x, center_y)`.
     PinchZoom {
         scale_ratio: f32,
@@ -57,7 +74,10 @@ pub enum InputEvent {
         center_y: f32,
     },
     /// Capacitive finger pan delta `(dx, dy)` in display pixels while zoomed in.
-    TouchPan { dx: f32, dy: f32 },
+    TouchPan {
+        dx: f32,
+        dy: f32,
+    },
     /// All fingers lifted after a pinch or pan gesture (triggers crisp grayscale settle).
     TouchGestureEnd,
     ButtonPress(PhysicalButton),

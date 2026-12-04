@@ -48,8 +48,10 @@ pub fn export_review(
         let page_png_path = doc_dir.join(format!("page_{page_idx:03}.png"));
         let (pw, ph, gray_pixels) = decode_grayscale_png(&page_png_path)?;
 
-        let mut by_anchor: BTreeMap<Option<String>, (Vec<&Stroke>, Vec<&Stamp>, Vec<&InlineReply>)> =
-            BTreeMap::new();
+        let mut by_anchor: BTreeMap<
+            Option<String>,
+            (Vec<&Stroke>, Vec<&Stamp>, Vec<&InlineReply>),
+        > = BTreeMap::new();
         for s in page_strokes {
             let aid = match_stroke_to_anchor(s, page_meta).map(|a| a.id.clone());
             by_anchor.entry(aid).or_default().0.push(s);
@@ -114,8 +116,14 @@ pub fn export_review(
 
             let crop_rel = format!("crops/item_{item_index:02}_p{}.png", page_idx + 1);
             let crop_abs = review_dir.join(&crop_rel);
-            let png_bytes =
-                render_annotated_crop_png_bytes(pw, ph, &gray_pixels, crop_rect, &strokes, &stamps)?;
+            let png_bytes = render_annotated_crop_png_bytes(
+                pw,
+                ph,
+                &gray_pixels,
+                crop_rect,
+                &strokes,
+                &stamps,
+            )?;
             fs::write(&crop_abs, png_bytes)
                 .with_context(|| format!("failed to write {}", crop_abs.display()))?;
 
@@ -330,10 +338,14 @@ pub fn render_annotated_crop_png_for_ai(
 
     for oy in 0..out_h {
         let sy0 = ((oy as f32 * scale) as u32).min(ch - 1);
-        let sy1 = (((oy + 1) as f32 * scale).ceil() as u32).min(ch).max(sy0 + 1);
+        let sy1 = (((oy + 1) as f32 * scale).ceil() as u32)
+            .min(ch)
+            .max(sy0 + 1);
         for ox in 0..out_w {
             let sx0 = ((ox as f32 * scale) as u32).min(cw - 1);
-            let sx1 = (((ox + 1) as f32 * scale).ceil() as u32).min(cw).max(sx0 + 1);
+            let sx1 = (((ox + 1) as f32 * scale).ceil() as u32)
+                .min(cw)
+                .max(sx0 + 1);
             let mut r_sum = 0u32;
             let mut g_sum = 0u32;
             let mut b_sum = 0u32;
@@ -704,7 +716,8 @@ mod tests {
                 stroke_ids: vec!["s1".into()],
                 placement: Rect::new(970, 260, 400, 120),
                 handwriting_summary: None,
-                reply_text: "RocksDB uses leveled compaction by default to bound read & space amp.".into(),
+                reply_text: "RocksDB uses leveled compaction by default to bound read & space amp."
+                    .into(),
                 provider: "CLAUDE".into(),
                 created_at: "2026-11-29T12:01:00Z".into(),
             }],

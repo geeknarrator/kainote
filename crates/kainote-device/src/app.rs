@@ -458,6 +458,7 @@ pub struct App {
     offline_sync_rx: Option<Receiver<Vec<(String, String, u64)>>>,
     last_offline_retry: Instant,
     last_user_input: Instant,
+    last_wake: Option<Instant>,
     sim_sleeping: bool,
 }
 
@@ -481,10 +482,9 @@ impl App {
             last_inbox_poll: now,
             inbox_poll_rx: None,
             offline_sync_rx: None,
-            last_offline_retry: now
-                .checked_sub(Duration::from_secs(10))
-                .unwrap_or(now),
+            last_offline_retry: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
             last_user_input: now,
+            last_wake: None,
             sim_sleeping: false,
         }
     }
@@ -570,7 +570,12 @@ impl App {
                             self.canvas.take_dirty();
                             backend.present(
                                 &self.canvas,
-                                Rect::new(0, READER_TOP_H, RAIL_W + 2, DISPLAY_HEIGHT - READER_TOP_H),
+                                Rect::new(
+                                    0,
+                                    READER_TOP_H,
+                                    RAIL_W + 2,
+                                    DISPLAY_HEIGHT - READER_TOP_H,
+                                ),
                                 RefreshMode::FastUi,
                             )?;
                         }
@@ -999,11 +1004,13 @@ impl App {
                     }
                 }
                 let debounce_ready = r.flush_immediately
-                    || r.last_mutation
-                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(AUTOSAVE_DEBOUNCE_MS));
+                    || r.last_mutation.is_some_and(|t| {
+                        t.elapsed() >= Duration::from_millis(AUTOSAVE_DEBOUNCE_MS)
+                    });
                 let backoff_ready = r.flush_immediately
-                    || r.last_autosave_err
-                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(AUTOSAVE_ERR_BACKOFF_SECS));
+                    || r.last_autosave_err.is_none_or(|t| {
+                        t.elapsed() >= Duration::from_secs(AUTOSAVE_ERR_BACKOFF_SECS)
+                    });
                 if r.dirty_rev > r.synced_rev
                     && r.active_stroke.is_none()
                     && r.autosave_rx.is_none()
@@ -1046,8 +1053,9 @@ impl App {
                     && !s.is_ai_working()
                     && s.last_mutation
                         .is_some_and(|t| t.elapsed() >= Duration::from_millis(AUTOSAVE_DEBOUNCE_MS))
-                    && s.last_autosave_err
-                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(AUTOSAVE_ERR_BACKOFF_SECS))
+                    && s.last_autosave_err.is_none_or(|t| {
+                        t.elapsed() >= Duration::from_secs(AUTOSAVE_ERR_BACKOFF_SECS)
+                    })
                 {
                     spawn_sketch_autosave(s, &self.client, &self.journal);
                 }
@@ -1167,12 +1175,9 @@ impl App {
             self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
             return Ok(());
         }
-        let new_strokes =
-            explicit_strokes.unwrap_or_else(|| collect_recent_unasked_cluster(r));
+        let new_strokes = explicit_strokes.unwrap_or_else(|| collect_recent_unasked_cluster(r));
         if new_strokes.is_empty() {
-            self.status_msg = Some(
-                "WRITE A NOTE (OR LASSO OLD NOTES), THEN TAP [ASK AI]".into(),
-            );
+            self.status_msg = Some("WRITE A NOTE (OR LASSO OLD NOTES), THEN TAP [ASK AI]".into());
             self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
             return Ok(());
         }
@@ -1309,10 +1314,7 @@ impl App {
                     }
                 }
                 let doc_id = r.manifest.summary.id.clone();
-                let has_unsynced_journal = self
-                    .journal
-                    .load(&doc_id)
-                    .is_some_and(|j| !j.synced);
+                let has_unsynced_journal = self.journal.load(&doc_id).is_some_and(|j| !j.synced);
                 if r.dirty_rev > r.synced_rev || has_unsynced_journal {
                     let ts = now_ms();
                     r.last_dirty_ms = ts;
@@ -1344,12 +1346,10 @@ impl App {
                 s.commit_active_stroke(&self.journal);
                 let doc_id = s.doc_id.clone();
                 if s.newly_created && s.strokes.is_empty() {
+                    self.journal.flush();
                     return;
                 }
-                let has_unsynced_journal = self
-                    .journal
-                    .load(&doc_id)
-                    .is_some_and(|j| !j.synced);
+                let has_unsynced_journal = self.journal.load(&doc_id).is_some_and(|j| !j.synced);
                 if s.dirty_rev > s.synced_rev
                     || doc_id.starts_with("local_")
                     || has_unsynced_journal
@@ -1398,6 +1398,7 @@ impl App {
             }
             Screen::Inbox => {}
         }
+        self.journal.flush();
     }
 
     fn flush_journal_queue(&mut self, blocking: bool) {
@@ -1507,6 +1508,7 @@ impl App {
     fn enter_sleep(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
         self.flush_dirty_ink_on_navigation();
         self.flush_journal_queue(true);
+        self.journal.flush();
         self.pending_refresh = None;
 
         draw_sleep_screen(&mut self.canvas, &self.text);
@@ -1519,8 +1521,10 @@ impl App {
 
         match backend.suspend() {
             Ok(true) => {
+                let now = Instant::now();
                 self.sim_sleeping = false;
-                self.last_user_input = Instant::now();
+                self.last_user_input = now;
+                self.last_wake = Some(now);
                 self.render_screen(backend.battery_percent());
                 self.canvas.take_dirty();
                 backend.present(
@@ -1539,6 +1543,7 @@ impl App {
             }
             Err(e) => {
                 self.sim_sleeping = false;
+                self.last_user_input = Instant::now();
                 self.status_msg = Some(format!("Sleep failed: {e}"));
                 self.render_screen(backend.battery_percent());
                 self.canvas.take_dirty();
@@ -1653,7 +1658,7 @@ impl App {
                     updated_at_ms: r.last_dirty_ms,
                     synced: false,
                 };
-                self.journal.save(&entry);
+                self.journal.save_async(entry);
                 r.last_autosave_err = None;
                 if r.autosave_rx.is_none() {
                     spawn_reader_autosave(r, &self.client, &self.journal);
@@ -1691,7 +1696,7 @@ impl App {
                         updated_at_ms: ts,
                         synced: false,
                     };
-                    self.journal.save(&entry);
+                    self.journal.save_async(entry);
                     if r.dirty_rev > r.autosave_inflight_rev {
                         r.autosave_inflight_rev = r.dirty_rev;
                         let req = AutosaveRequest {
@@ -1718,14 +1723,13 @@ impl App {
                     if !doc_id.starts_with("local_") {
                         let client = self.client.clone();
                         thread::spawn(move || {
+                            // Best-effort cleanup of empty newly-created remote sketchpad.
                             let _ = client.delete_doc(&doc_id);
                         });
                     }
                 } else {
-                    let has_unsynced_journal = self
-                        .journal
-                        .load(&doc_id)
-                        .is_some_and(|j| !j.synced);
+                    let has_unsynced_journal =
+                        self.journal.load(&doc_id).is_some_and(|j| !j.synced);
                     if s.dirty_rev > s.synced_rev
                         || doc_id.starts_with("local_")
                         || has_unsynced_journal
@@ -1747,7 +1751,7 @@ impl App {
                             updated_at_ms: ts,
                             synced: false,
                         };
-                        self.journal.save(&entry);
+                        self.journal.save_async(entry);
                         if s.dirty_rev > s.autosave_inflight_rev
                             || doc_id.starts_with("local_")
                             || has_unsynced_journal
@@ -1795,10 +1799,7 @@ impl App {
                     }
                 }
                 let doc_id = r.manifest.summary.id.clone();
-                let has_unsynced_journal = self
-                    .journal
-                    .load(&doc_id)
-                    .is_some_and(|j| !j.synced);
+                let has_unsynced_journal = self.journal.load(&doc_id).is_some_and(|j| !j.synced);
                 if r.dirty_rev > r.synced_rev || has_unsynced_journal {
                     let ts = now_ms();
                     r.last_dirty_ms = ts;
@@ -1832,13 +1833,12 @@ impl App {
                 if s.newly_created && s.strokes.is_empty() {
                     self.journal.remove(&doc_id);
                     if !doc_id.starts_with("local_") {
+                        // Best-effort cleanup of empty newly-created remote sketchpad on shutdown.
                         let _ = self.client.delete_doc(&doc_id);
                     }
                 } else {
-                    let has_unsynced_journal = self
-                        .journal
-                        .load(&doc_id)
-                        .is_some_and(|j| !j.synced);
+                    let has_unsynced_journal =
+                        self.journal.load(&doc_id).is_some_and(|j| !j.synced);
                     if s.dirty_rev > s.synced_rev
                         || doc_id.starts_with("local_")
                         || has_unsynced_journal
@@ -1888,6 +1888,7 @@ impl App {
             }
             Screen::Inbox => {}
         }
+        self.journal.flush();
     }
 
     fn trigger_sketchpad_ask(&mut self) {
@@ -1942,14 +1943,9 @@ impl App {
                 .map(|sub| sub.replies.clone())
                 .unwrap_or_default();
             let local_journal = self.journal.load(&summary.id);
-            let (strokes, dirty_rev, synced_rev, last_dirty_ms, last_mutation) = match local_journal {
-                Some(j) if !j.synced => (
-                    j.strokes,
-                    1,
-                    0,
-                    j.updated_at_ms,
-                    Some(Instant::now()),
-                ),
+            let (strokes, dirty_rev, synced_rev, last_dirty_ms, last_mutation) = match local_journal
+            {
+                Some(j) if !j.synced => (j.strokes, 1, 0, j.updated_at_ms, Some(Instant::now())),
                 Some(j) if review_res.is_err() => (j.strokes, 0, 0, j.updated_at_ms, None),
                 _ => (
                     existing_sub.map(|sub| sub.strokes).unwrap_or_default(),
@@ -2010,8 +2006,12 @@ impl App {
             let h_page0 = s.spawn(|| client.get_page_gray(doc_id, 0));
             let h_review = s.spawn(|| client.get_review(doc_id));
             (
-                h_manifest.join().unwrap_or_else(|_| Err(anyhow::anyhow!("manifest thread panicked"))),
-                h_page0.join().unwrap_or_else(|_| Err(anyhow::anyhow!("page0 thread panicked"))),
+                h_manifest
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("manifest thread panicked"))),
+                h_page0
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("page0 thread panicked"))),
                 h_review.join().unwrap_or(Ok(None)),
             )
         });
@@ -2095,7 +2095,10 @@ impl App {
                 }));
                 self.prefetch_nearby_pages();
                 self.status_msg = None;
-                eprintln!("[perf] open_document({doc_id}) loaded in {}ms", t0.elapsed().as_millis());
+                eprintln!(
+                    "[perf] open_document({doc_id}) loaded in {}ms",
+                    t0.elapsed().as_millis()
+                );
                 self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
             }
             Err(e) => {
@@ -2111,16 +2114,9 @@ impl App {
         };
         let total = r.manifest.pages.len();
         let doc_id = r.manifest.summary.id.clone();
-        let candidates = [
-            r.page_idx + 1,
-            r.page_idx + 2,
-            r.page_idx.saturating_sub(1),
-        ];
+        let candidates = [r.page_idx + 1, r.page_idx + 2, r.page_idx.saturating_sub(1)];
         for p in candidates {
-            if p < total
-                && !r.page_cache.contains_key(&p)
-                && !r.prefetch_inflight.contains(&p)
-            {
+            if p < total && !r.page_cache.contains_key(&p) && !r.prefetch_inflight.contains(&p) {
                 r.prefetch_inflight.insert(p);
                 let client = self.client.clone();
                 let doc_id_c = doc_id.clone();
@@ -2311,8 +2307,7 @@ impl App {
                                 return Ok(ink_dirty);
                             } else {
                                 r.selection = None;
-                                self.pending_refresh =
-                                    Some(RefreshScope::Full(RefreshMode::Crisp));
+                                self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                             }
                         }
 
@@ -2333,8 +2328,7 @@ impl App {
                                 r.stamps.push(st.clone());
                                 r.push_undo(UndoOp::AddStamp(st));
                                 mark_reader_dirty(r, &self.journal);
-                                self.pending_refresh =
-                                    Some(RefreshScope::Full(RefreshMode::Crisp));
+                                self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                             }
                             ActiveMode::Tool(ToolKind::Eraser) => {
                                 r.eraser_active = true;
@@ -2348,12 +2342,7 @@ impl App {
                                     if !clamped.is_empty() {
                                         if let Some(bg) = r.page_cache.get(&pidx) {
                                             self.canvas.blit_zoomed_region(
-                                                bg,
-                                                clamped,
-                                                r.zoom,
-                                                r.pan_x,
-                                                r.pan_y,
-                                                true,
+                                                bg, clamped, r.zoom, r.pan_x, r.pan_y, true,
                                             );
                                         } else {
                                             self.canvas.fill_rect(clamped, 255);
@@ -2373,7 +2362,11 @@ impl App {
                                             }
                                         }
                                         self.canvas.take_dirty();
-                                        let _ = backend.present(&self.canvas, clamped, RefreshMode::FastUi);
+                                        let _ = backend.present(
+                                            &self.canvas,
+                                            clamped,
+                                            RefreshMode::FastUi,
+                                        );
                                     }
                                 }
                             }
@@ -2511,8 +2504,10 @@ impl App {
                                 for s in &mut r.strokes {
                                     if sel.stroke_ids.contains(&s.id) {
                                         for pt in &mut s.points {
-                                            pt.x = (pt.x + dx)
-                                                .clamp((vp.x + 4) as f32, (DISPLAY_WIDTH - 4) as f32);
+                                            pt.x = (pt.x + dx).clamp(
+                                                (vp.x + 4) as f32,
+                                                (DISPLAY_WIDTH - 4) as f32,
+                                            );
                                             pt.y = (pt.y + dy).clamp(
                                                 (vp.y + 4) as f32,
                                                 (DISPLAY_HEIGHT - 4) as f32,
@@ -2520,7 +2515,8 @@ impl App {
                                         }
                                     }
                                 }
-                                if let Some(nb) = compute_strokes_bounds(&r.strokes, &sel.stroke_ids)
+                                if let Some(nb) =
+                                    compute_strokes_bounds(&r.strokes, &sel.stroke_ids)
                                 {
                                     sel.bounds = nb;
                                 }
@@ -2563,12 +2559,7 @@ impl App {
                             if !clamped.is_empty() {
                                 if let Some(bg) = r.page_cache.get(&pidx) {
                                     self.canvas.blit_zoomed_region(
-                                        bg,
-                                        clamped,
-                                        r.zoom,
-                                        r.pan_x,
-                                        r.pan_y,
-                                        true,
+                                        bg, clamped, r.zoom, r.pan_x, r.pan_y, true,
                                     );
                                 } else {
                                     self.canvas.fill_rect(clamped, 255);
@@ -2826,12 +2817,7 @@ impl App {
                         if !clamped.is_empty() {
                             if let Some(bg) = r.page_cache.get(&pidx) {
                                 self.canvas.blit_zoomed_region(
-                                    bg,
-                                    clamped,
-                                    r.zoom,
-                                    r.pan_x,
-                                    r.pan_y,
-                                    true,
+                                    bg, clamped, r.zoom, r.pan_x, r.pan_y, true,
                                 );
                             } else {
                                 self.canvas.fill_rect(clamped, 255);
@@ -2904,7 +2890,15 @@ impl App {
             (Screen::Sketchpad(_), PhysicalButton::Home) => {
                 self.trigger_action(UiAction::CloseSketchpad, backend)
             }
-            (_, PhysicalButton::Power) => self.enter_sleep(backend),
+            (_, PhysicalButton::Power) => {
+                if self
+                    .last_wake
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(1200))
+                {
+                    return Ok(());
+                }
+                self.enter_sleep(backend)
+            }
         }
     }
 
@@ -3174,7 +3168,10 @@ impl App {
                 }
             }
             UiAction::OpenDoc(idx) => {
-                if let Some(btn) = self.buttons.iter().find(|b| b.action == UiAction::OpenDoc(idx))
+                if let Some(btn) = self
+                    .buttons
+                    .iter()
+                    .find(|b| b.action == UiAction::OpenDoc(idx))
                 {
                     let r = btn.rect;
                     self.canvas.fill_rect(Rect::new(r.x, r.y, 10, r.h), 15);
@@ -3695,7 +3692,10 @@ impl App {
         let tab_y = INBOX_TOP_H;
         let col_w = DISPLAY_WIDTH / 5; // 280px each
         let counts = [
-            self.docs.iter().filter(|d| InboxFilter::All.matches(d)).count(),
+            self.docs
+                .iter()
+                .filter(|d| InboxFilter::All.matches(d))
+                .count(),
             self.docs
                 .iter()
                 .filter(|d| InboxFilter::Plans.matches(d))
@@ -3958,14 +3958,17 @@ impl App {
         let max_p = (indices.len().saturating_sub(1) / INBOX_ROWS_PER_PAGE) + 1;
         let labels = [
             "[ ◄ ]  PREV",
-            &format!("[ ■ ]  PAGE {:02}/{:02}  ·  SYNC", self.inbox_page + 1, max_p),
+            &format!(
+                "[ ■ ]  PAGE {:02}/{:02}  ·  SYNC",
+                self.inbox_page + 1,
+                max_p
+            ),
             "NEXT  [ ► ]",
         ];
         for (i, txt) in labels.iter().enumerate() {
             let x = i as u32 * third;
             if i > 0 {
-                self.canvas
-                    .draw_vline(x, INBOX_BOTTOM_Y + 14, 46, 2, 185);
+                self.canvas.draw_vline(x, INBOX_BOTTOM_Y + 14, 46, 2, 185);
             }
             let tw = self.text.measure_width(txt, 19.0, FontStyle::Mono);
             self.text.draw_text(
@@ -4011,7 +4014,8 @@ impl App {
                         true,
                     );
                 } else {
-                    self.canvas.blit_gray(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, bg);
+                    self.canvas
+                        .blit_gray(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, bg);
                 }
             } else {
                 self.canvas.clear(255);
@@ -4173,7 +4177,12 @@ impl App {
             self.draw_reader_left_rail(mode, stroke_size, true);
 
             if let Some(msg) = &self.status_msg {
-                let toast = Rect::new(RAIL_W + 16, READER_TOP_H + 8, DISPLAY_WIDTH - RAIL_W - 84, 38);
+                let toast = Rect::new(
+                    RAIL_W + 16,
+                    READER_TOP_H + 8,
+                    DISPLAY_WIDTH - RAIL_W - 84,
+                    38,
+                );
                 self.canvas.fill_rect(toast, 18);
                 self.text.draw_text(
                     &mut self.canvas,
@@ -4393,12 +4402,8 @@ impl App {
         }
 
         // 2. Update ONLY the 66px right gutter with `C..` / `C1` pins + refresh their hitboxes!
-        self.buttons.retain(|b| {
-            !matches!(
-                b.action,
-                UiAction::OpenComment(_)
-            )
-        });
+        self.buttons
+            .retain(|b| !matches!(b.action, UiAction::OpenComment(_)));
         let pin_buttons = draw_gutter_comment_pins(
             &mut self.canvas,
             &self.text,
@@ -4687,7 +4692,17 @@ impl App {
     }
 
     fn render_sketch_top_bar_only(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
-        let (title, is_archived, rail_open, cam_x, cam_y, zoom, reply_count, comments_open, is_loading) = {
+        let (
+            title,
+            is_archived,
+            rail_open,
+            cam_x,
+            cam_y,
+            zoom,
+            reply_count,
+            comments_open,
+            is_loading,
+        ) = {
             let Screen::Sketchpad(s) = &self.screen else {
                 return Ok(());
             };
@@ -4755,9 +4770,12 @@ impl App {
 
         let show_c = reply_count > 0 || comments_open;
         let max_title_w = if show_c { 348.0 } else { 440.0 };
-        let fit = self
-            .text
-            .fit_text(&title.to_ascii_uppercase(), 20.0, FontStyle::Mono, max_title_w);
+        let fit = self.text.fit_text(
+            &title.to_ascii_uppercase(),
+            20.0,
+            FontStyle::Mono,
+            max_title_w,
+        );
         self.text.draw_text(
             &mut self.canvas,
             (RAIL_W + 16) as i32,
@@ -5182,7 +5200,8 @@ impl App {
     ) {
         let (bg, fg) = if active { (18, 255) } else { (255, 20) };
         self.canvas.fill_rect(rect, bg);
-        self.canvas.stroke_rect(rect, 2, if active { 18 } else { 155 });
+        self.canvas
+            .stroke_rect(rect, 2, if active { 18 } else { 155 });
         draw_icon(&mut self.canvas, icon, rect, fg);
         if register {
             self.buttons.push(UiButton { rect, action });
@@ -5399,7 +5418,9 @@ fn draw_comments_overlay(
             .map(|b| b.y)
             .unwrap_or(rep.placement.y);
         let max_y = DISPLAY_HEIGHT.saturating_sub(actual_h + 24);
-        anchor_y.saturating_sub(32).clamp(max_r.y, max_y.max(max_r.y))
+        anchor_y
+            .saturating_sub(32)
+            .clamp(max_r.y, max_y.max(max_r.y))
     } else {
         max_r.y
     };
@@ -5627,7 +5648,12 @@ fn draw_gutter_comment_pins(
             .map(|b| b.y)
             .unwrap_or(rep.placement.y);
         let y = map_y(doc_y).max(top_limit);
-        pins.push((y, format!("C{}", idx + 1), false, UiAction::OpenComment(idx)));
+        pins.push((
+            y,
+            format!("C{}", idx + 1),
+            false,
+            UiAction::OpenComment(idx),
+        ));
     }
     for q in queued {
         pins.push((
@@ -5782,8 +5808,8 @@ fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
     for i in 0..poly.len() {
         let (xi, yi) = poly[i];
         let (xj, yj) = poly[j];
-        let intersect = ((yi > py) != (yj > py))
-            && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-6) + xi);
+        let intersect =
+            ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-6) + xi);
         if intersect {
             inside = !inside;
         }
@@ -5803,7 +5829,10 @@ fn collect_recent_unasked_cluster(r: &ReaderState) -> Vec<Stroke> {
         .iter()
         .filter(|s| {
             s.page == r.page_idx
-                && matches!(s.tool, ToolKind::Pen | ToolKind::Pencil | ToolKind::Highlighter)
+                && matches!(
+                    s.tool,
+                    ToolKind::Pen | ToolKind::Pencil | ToolKind::Highlighter
+                )
                 && !s.points.is_empty()
                 && !r.answered_stroke_ids.contains(&s.id)
         })
@@ -5987,12 +6016,7 @@ fn erase_near(r: &mut ReaderState, x: f32, y: f32) -> Option<Rect> {
             dx * dx + dy * dy <= radius_sq
         };
         if hit {
-            let sb = Rect::new(
-                st.x.saturating_sub(32),
-                st.y.saturating_sub(32),
-                64,
-                64,
-            );
+            let sb = Rect::new(st.x.saturating_sub(32), st.y.saturating_sub(32), 64, 64);
             dirty = dirty.union(&sb);
         } else {
             kept_stamps.push(st);
@@ -6204,7 +6228,7 @@ fn mark_reader_dirty(r: &mut ReaderState, journal: &LocalJournal) {
         updated_at_ms: ts,
         synced: false,
     };
-    journal.save(&entry);
+    journal.save_async(entry);
 }
 
 fn mark_sketch_dirty(s: &mut SketchpadState, journal: &LocalJournal) {
@@ -6221,7 +6245,7 @@ fn mark_sketch_dirty(s: &mut SketchpadState, journal: &LocalJournal) {
         updated_at_ms: ts,
         synced: false,
     };
-    journal.save(&entry);
+    journal.save_async(entry);
 }
 
 fn spawn_reader_autosave(r: &mut ReaderState, client: &DaemonClient, journal: &LocalJournal) {
@@ -6374,14 +6398,24 @@ mod tests {
     use kainote_protocol::DocKind;
 
     struct MockSuspendBackend {
-        suspend_result: bool,
+        suspend_result: std::result::Result<bool, &'static str>,
+        suspend_calls: usize,
         presented: Vec<(Rect, RefreshMode)>,
     }
 
     impl MockSuspendBackend {
         fn new(suspend_result: bool) -> Self {
             Self {
-                suspend_result,
+                suspend_result: Ok(suspend_result),
+                suspend_calls: 0,
+                presented: Vec::new(),
+            }
+        }
+
+        fn failing(err_msg: &'static str) -> Self {
+            Self {
+                suspend_result: Err(err_msg),
+                suspend_calls: 0,
                 presented: Vec::new(),
             }
         }
@@ -6398,16 +6432,15 @@ mod tests {
         }
 
         fn suspend(&mut self) -> Result<bool> {
-            Ok(self.suspend_result)
+            self.suspend_calls += 1;
+            match self.suspend_result {
+                Ok(v) => Ok(v),
+                Err(msg) => Err(anyhow::anyhow!("{msg}")),
+            }
         }
     }
 
-    fn make_doc(
-        id: &str,
-        category: DocCategory,
-        status: DocStatus,
-        archived: bool,
-    ) -> DocSummary {
+    fn make_doc(id: &str, category: DocCategory, status: DocStatus, archived: bool) -> DocSummary {
         DocSummary {
             id: id.to_string(),
             title: format!("Doc {id}"),
@@ -6508,14 +6541,8 @@ mod tests {
             filtered_doc_indices_for(&docs, InboxFilter::All),
             vec![0, 1, 2, 3]
         );
-        assert_eq!(
-            filtered_doc_indices_for(&docs, InboxFilter::Plans),
-            vec![0]
-        );
-        assert_eq!(
-            filtered_doc_indices_for(&docs, InboxFilter::XFeed),
-            vec![1]
-        );
+        assert_eq!(filtered_doc_indices_for(&docs, InboxFilter::Plans), vec![0]);
+        assert_eq!(filtered_doc_indices_for(&docs, InboxFilter::XFeed), vec![1]);
         assert_eq!(
             filtered_doc_indices_for(&docs, InboxFilter::Articles),
             vec![2]
@@ -6528,8 +6555,7 @@ mod tests {
 
     #[test]
     fn sketchpad_undo_covers_strokes_single_gesture_multi_erase_and_clear() {
-        let tmp_dir =
-            std::env::temp_dir().join(format!("kainote_app_test_{}", Uuid::new_v4()));
+        let tmp_dir = std::env::temp_dir().join(format!("kainote_app_test_{}", Uuid::new_v4()));
         let journal = LocalJournal::open_at(tmp_dir.clone());
         let mut s = make_sketchpad();
 
@@ -6577,8 +6603,7 @@ mod tests {
 
     #[test]
     fn sleep_screen_and_sim_wake_flow_preserve_privacy_and_layout() {
-        let tmp_dir =
-            std::env::temp_dir().join(format!("kainote_sleep_test_{}", Uuid::new_v4()));
+        let tmp_dir = std::env::temp_dir().join(format!("kainote_sleep_test_{}", Uuid::new_v4()));
         let client = DaemonClient::new("http://127.0.0.1:9", None);
         let mut app = App::new(client);
         app.journal = LocalJournal::open_at(tmp_dir.clone());
@@ -6646,7 +6671,18 @@ mod tests {
 
         // Verify Reader top-bar buttons have zero overlap even when zoomed in!
         app.buttons.clear();
-        app.draw_reader_top_bar("01", "Architecture Plan", false, 0, 5, 1.6, 2, false, false, true);
+        app.draw_reader_top_bar(
+            "01",
+            "Architecture Plan",
+            false,
+            0,
+            5,
+            1.6,
+            2,
+            false,
+            false,
+            true,
+        );
         for i in 0..app.buttons.len() {
             for j in (i + 1)..app.buttons.len() {
                 assert!(
@@ -6666,13 +6702,80 @@ mod tests {
         assert_eq!(app.canvas.pixels[0], 248);
         assert_eq!(
             backend.presented.last(),
-            Some(&(Rect::new(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT), RefreshMode::FullClear))
+            Some(&(
+                Rect::new(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT),
+                RefreshMode::FullClear
+            ))
         );
 
         // TouchTap wakes simulator sleep and consumes the wake event
         app.handle_event(InputEvent::TouchTap { x: 700, y: 900 }, &mut backend)
             .unwrap();
         assert!(!app.sim_sleeping);
+        drop(app);
+        // Best-effort cleanup of test temp directory.
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn suspend_error_resets_idle_timer_and_wake_ignores_power_bounce() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("kainote_suspend_loop_test_{}", Uuid::new_v4()));
+        let client = DaemonClient::new("http://127.0.0.1:9", None);
+        let mut app = App::new(client);
+        app.journal = LocalJournal::open_at(tmp_dir.clone());
+
+        // (a) Idle for 25 minutes (> IDLE_SLEEP_TIMEOUT), then kernel suspend fails with EBUSY:
+        //     enter_sleep must reset last_user_input so subsequent idle checks do NOT loop!
+        app.last_user_input = Instant::now() - Duration::from_secs(25 * 60);
+        assert!(app.last_user_input.elapsed() >= IDLE_SLEEP_TIMEOUT);
+
+        let mut failing_backend = MockSuspendBackend::failing("EBUSY");
+        app.enter_sleep(&mut failing_backend).unwrap();
+        assert_eq!(failing_backend.suspend_calls, 1);
+        assert!(!app.sim_sleeping);
+        assert!(app
+            .status_msg
+            .as_deref()
+            .is_some_and(|m| m.contains("EBUSY")));
+        assert!(
+            app.last_user_input.elapsed() < IDLE_SLEEP_TIMEOUT,
+            "enter_sleep(Err) must reset last_user_input to prevent an infinite FullClear loop"
+        );
+
+        // (b) Hardware suspend succeeds (Ok(true)), then an immediate bouncy Power press within
+        //     1.2s of wake must be ignored rather than putting the tablet right back to sleep!
+        let mut hw_backend = MockSuspendBackend::new(true);
+        app.handle_event(
+            InputEvent::ButtonPress(PhysicalButton::Power),
+            &mut hw_backend,
+        )
+        .unwrap();
+        assert_eq!(hw_backend.suspend_calls, 1);
+        assert!(!app.sim_sleeping);
+        assert!(app.last_wake.is_some());
+
+        app.handle_event(
+            InputEvent::ButtonPress(PhysicalButton::Power),
+            &mut hw_backend,
+        )
+        .unwrap();
+        assert_eq!(
+            hw_backend.suspend_calls, 1,
+            "bouncy Power button press within 1.2s of wake must not re-enter sleep"
+        );
+
+        // Once the 1.2s guard window has elapsed, pressing Power sleeps normally again.
+        app.last_wake = Some(Instant::now() - Duration::from_millis(1300));
+        app.handle_event(
+            InputEvent::ButtonPress(PhysicalButton::Power),
+            &mut hw_backend,
+        )
+        .unwrap();
+        assert_eq!(hw_backend.suspend_calls, 2);
+
+        drop(app);
+        // Best-effort cleanup of test temp directory.
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

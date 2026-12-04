@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use kainote_protocol::auth::{
     is_safe_id, verify_bearer_token, verify_hmac_request, HEADER_AUTHORIZATION, HEADER_SIGNATURE,
-    HEADER_TIMESTAMP,
+    HEADER_TIMESTAMP, MAX_TIMESTAMP_SKEW_SECS,
 };
 use kainote_protocol::{
     AgentReplyRequest, ArchiveDocRequest, AskInlineRequest, AutosaveRequest, HealthResponse,
@@ -24,6 +24,9 @@ use crate::store::Store;
 pub const MAX_ACTIVE_CONNECTIONS: usize = 64;
 pub const MAX_HEAVY_OPS: usize = 4;
 pub const HEAVY_OP_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+pub const MAX_HEADER_LINES: usize = 64;
+pub const MAX_HEADER_BYTES: usize = 16 * 1024;
+pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) struct ConnectionGuard {
     counter: Arc<AtomicUsize>,
@@ -36,12 +39,7 @@ impl ConnectionGuard {
             if cur >= max {
                 return None;
             }
-            match counter.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     return Some(Self {
                         counter: Arc::clone(counter),
@@ -161,8 +159,6 @@ pub fn run_server(
     );
     println!("auth:           ENABLED (HMAC-SHA256 + Bearer)");
 
-    // Pre-warm an authenticated single-turn `stream-json` Claude worker + start background watchers.
-    crate::ai::prewarm_cli_pool(&cfg);
     spawn_inbox_watcher(Arc::clone(&store), cfg.clone());
     spawn_feed_scheduler(Arc::clone(&store), cfg);
 
@@ -194,13 +190,25 @@ pub fn run_server(
     Ok(())
 }
 
-struct HttpRequest {
+struct HttpRequestHead {
     method: String,
     raw_target_path_and_query: String,
     path: String,
     wait_cli: bool,
     headers: HashMap<String, String>,
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    wait_cli: bool,
     body: Vec<u8>,
+}
+
+enum ReadHeadOutcome {
+    Eof,
+    BadRequest(&'static str),
+    Head(HttpRequestHead),
 }
 
 fn normalize_raw_target(raw_request_target: &str) -> String {
@@ -220,15 +228,25 @@ fn normalize_raw_target(raw_request_target: &str) -> String {
     }
 }
 
-fn read_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>> {
+fn read_request_head<R: BufRead>(reader: &mut R) -> Result<ReadHeadOutcome> {
+    let mut total_bytes = 0usize;
     let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line)?;
+    let n = reader
+        .by_ref()
+        .take((MAX_HEADER_BYTES + 1) as u64)
+        .read_line(&mut request_line)
+        .context("failed reading HTTP request line")?;
     if n == 0 {
-        return Ok(None);
+        return Ok(ReadHeadOutcome::Eof);
     }
+    total_bytes += n;
+    if total_bytes > MAX_HEADER_BYTES {
+        return Ok(ReadHeadOutcome::BadRequest("request headers too large"));
+    }
+
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
-        return Ok(None);
+        return Ok(ReadHeadOutcome::Eof);
     }
     let method = parts[0].to_string();
     let raw_target_path_and_query = normalize_raw_target(parts[1]);
@@ -239,36 +257,41 @@ fn read_request<R: BufRead>(reader: &mut R) -> Result<Option<HttpRequest>> {
     let wait_cli = query.split('&').any(|kv| kv == "wait=1");
 
     let mut headers = HashMap::new();
+    let mut line_count = 0usize;
     loop {
+        let remaining = MAX_HEADER_BYTES.saturating_sub(total_bytes);
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
+        let read_n = reader
+            .by_ref()
+            .take((remaining + 1) as u64)
+            .read_line(&mut line)
+            .context("failed reading HTTP header line")?;
+        if read_n == 0 {
             break;
+        }
+        total_bytes += read_n;
+        if total_bytes > MAX_HEADER_BYTES {
+            return Ok(ReadHeadOutcome::BadRequest("request headers too large"));
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
+        }
+        line_count += 1;
+        if line_count > MAX_HEADER_LINES {
+            return Ok(ReadHeadOutcome::BadRequest("too many request headers"));
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
 
-    let content_len = headers
-        .get("content-length")
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0);
-    let mut body = vec![0u8; content_len.min(32 * 1024 * 1024)];
-    if !body.is_empty() {
-        reader.read_exact(&mut body)?;
-    }
-
-    Ok(Some(HttpRequest {
+    Ok(ReadHeadOutcome::Head(HttpRequestHead {
         method,
         raw_target_path_and_query,
         path,
         wait_cli,
         headers,
-        body,
     }))
 }
 
@@ -301,6 +324,7 @@ pub(crate) fn write_json<W: Write, T: serde::Serialize>(
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
+        413 => "Payload Too Large",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
@@ -309,39 +333,60 @@ pub(crate) fn write_json<W: Write, T: serde::Serialize>(
     write_response(stream, status, reason, "application/json", &body)
 }
 
-fn is_request_authorized(req: &HttpRequest, secret_opt: Option<&str>) -> bool {
-    let Some(secret) = secret_opt.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
+enum PrecheckedAuth<'a> {
+    BearerVerified,
+    HmacPending {
+        secret: &'a str,
+        now: i64,
+        ts: &'a str,
+        sig: &'a str,
+    },
+}
+
+fn precheck_auth_headers<'a>(
+    headers: &'a HashMap<String, String>,
+    secret_opt: Option<&'a str>,
+    now: i64,
+) -> Option<PrecheckedAuth<'a>> {
+    let secret = secret_opt.map(str::trim).filter(|s| !s.is_empty())?;
 
     let ts_key = HEADER_TIMESTAMP.to_ascii_lowercase();
     let sig_key = HEADER_SIGNATURE.to_ascii_lowercase();
     let auth_key = HEADER_AUTHORIZATION.to_ascii_lowercase();
 
-    let ts_hdr = req.headers.get(&ts_key);
-    let sig_hdr = req.headers.get(&sig_key);
+    let ts_hdr = headers.get(&ts_key);
+    let sig_hdr = headers.get(&sig_key);
 
     if ts_hdr.is_some() || sig_hdr.is_some() {
-        let (Some(ts), Some(sig)) = (ts_hdr, sig_hdr) else {
-            return false;
+        let (Some(ts_raw), Some(sig_raw)) = (ts_hdr, sig_hdr) else {
+            return None;
         };
-        return verify_hmac_request(
+        let ts = ts_raw.trim();
+        let sig = sig_raw.trim();
+        let parsed_ts: i64 = ts.parse().ok()?;
+        let skew = (i128::from(now) - i128::from(parsed_ts)).abs();
+        if skew > i128::from(MAX_TIMESTAMP_SKEW_SECS) {
+            return None;
+        }
+        if sig.len() != 64 || !sig.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return Some(PrecheckedAuth::HmacPending {
             secret,
-            Utc::now().timestamp(),
+            now,
             ts,
             sig,
-            &req.method,
-            &req.raw_target_path_and_query,
-            &req.body,
-        )
-        .is_ok();
+        });
     }
 
-    if let Some(auth_hdr) = req.headers.get(&auth_key) {
-        return verify_bearer_token(secret, auth_hdr);
+    if let Some(auth_hdr) = headers.get(&auth_key) {
+        if verify_bearer_token(secret, auth_hdr) {
+            return Some(PrecheckedAuth::BearerVerified);
+        }
+        return None;
     }
 
-    false
+    None
 }
 
 fn validate_route_ids(segments: &[&str]) -> bool {
@@ -368,12 +413,16 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
     mut stream: &mut W,
     state: &ServerState,
 ) -> Result<()> {
-    let Some(req) = read_request(reader)? else {
-        return Ok(());
+    let head = match read_request_head(reader)? {
+        ReadHeadOutcome::Eof => return Ok(()),
+        ReadHeadOutcome::BadRequest(msg) => {
+            return write_json(&mut stream, 400, &serde_json::json!({ "error": msg }));
+        }
+        ReadHeadOutcome::Head(h) => h,
     };
 
-    // Unauthenticated liveness & server clock sync endpoint
-    if req.method == "GET" && req.path == "/health" {
+    // Unauthenticated liveness & server clock sync endpoint (returns immediately without reading body).
+    if head.method == "GET" && head.path == "/health" {
         return write_json(
             &mut stream,
             200,
@@ -384,14 +433,89 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
         );
     }
 
-    // 100% authentication enforcement on ALL other routes (including 127.0.0.1)
-    if !is_request_authorized(&req, state.config.auth_token.as_deref()) {
+    // 100% authentication precheck BEFORE allocating or reading any Content-Length body bytes.
+    let now = Utc::now().timestamp();
+    let Some(pre_auth) =
+        precheck_auth_headers(&head.headers, state.config.auth_token.as_deref(), now)
+    else {
         return write_json(
             &mut stream,
             401,
             &serde_json::json!({ "error": "unauthorized" }),
         );
+    };
+
+    let content_len = match head.headers.get("content-length") {
+        None => 0usize,
+        Some(raw_len) => {
+            let trimmed = raw_len.trim();
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return write_json(
+                    &mut stream,
+                    400,
+                    &serde_json::json!({ "error": "invalid content-length" }),
+                );
+            }
+            match trimmed.parse::<usize>() {
+                Ok(len) if len <= MAX_BODY_BYTES => len,
+                _ => {
+                    return write_json(
+                        &mut stream,
+                        413,
+                        &serde_json::json!({ "error": "payload too large" }),
+                    );
+                }
+            }
+        }
+    };
+
+    let mut body = Vec::with_capacity(content_len.min(64 * 1024));
+    if content_len > 0 {
+        reader
+            .by_ref()
+            .take(content_len as u64)
+            .read_to_end(&mut body)
+            .context("failed reading HTTP request body")?;
+        if body.len() != content_len {
+            bail!(
+                "truncated HTTP request body: expected {content_len} bytes, got {}",
+                body.len()
+            );
+        }
     }
+
+    if let PrecheckedAuth::HmacPending {
+        secret,
+        now,
+        ts,
+        sig,
+    } = pre_auth
+    {
+        if verify_hmac_request(
+            secret,
+            now,
+            ts,
+            sig,
+            &head.method,
+            &head.raw_target_path_and_query,
+            &body,
+        )
+        .is_err()
+        {
+            return write_json(
+                &mut stream,
+                401,
+                &serde_json::json!({ "error": "unauthorized" }),
+            );
+        }
+    }
+
+    let req = HttpRequest {
+        method: head.method,
+        path: head.path,
+        wait_cli: head.wait_cli,
+        body,
+    };
 
     let segments: Vec<&str> = req.path.trim_matches('/').split('/').collect();
     if !validate_route_ids(&segments) {
@@ -439,8 +563,7 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                     &serde_json::json!({ "error": "too many concurrent requests" }),
                 );
             };
-            let fresh_cfg =
-                AppConfig::load_or_create(store.root()).unwrap_or_else(|_| cfg.clone());
+            let fresh_cfg = AppConfig::load_or_create(store.root()).unwrap_or_else(|_| cfg.clone());
             match refresh_all_feeds(store, &fresh_cfg, false, false) {
                 Ok(res) => {
                     for m in &res.messages {
@@ -567,8 +690,7 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                     &serde_json::json!({ "error": "too many concurrent requests" }),
                 );
             };
-            let fresh_cfg =
-                AppConfig::load_or_create(store.root()).unwrap_or_else(|_| cfg.clone());
+            let fresh_cfg = AppConfig::load_or_create(store.root()).unwrap_or_else(|_| cfg.clone());
             match store.ask_inline_opt(id, &fresh_cfg, ask_req, req.wait_cli) {
                 Ok(resp) => {
                     if let Some(ref r) = resp.reply {
@@ -747,8 +869,7 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                     &serde_json::json!({ "error": "too many concurrent requests" }),
                 );
             };
-            let fresh_cfg =
-                AppConfig::load_or_create(store.root()).unwrap_or_else(|_| cfg.clone());
+            let fresh_cfg = AppConfig::load_or_create(store.root()).unwrap_or_else(|_| cfg.clone());
             match store.ask_sketchpad(id, &fresh_cfg, ask_req, req.wait_cli) {
                 Ok(resp) => write_json(&mut stream, 200, &resp),
                 Err(e) => write_json(
@@ -777,9 +898,9 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
     use kainote_protocol::auth::sign_request;
     use kainote_protocol::{DocCategory, DocKind, DocSummary, StrokePoint, ToolKind};
+    use std::io::Cursor;
     use uuid::Uuid;
 
     fn send_raw_http(
@@ -789,7 +910,8 @@ mod tests {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> (u16, String) {
-        let mut req_bytes = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n").into_bytes();
+        let mut req_bytes =
+            format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n").into_bytes();
         for (k, v) in headers {
             req_bytes.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
         }
@@ -941,10 +1063,7 @@ mod tests {
             &state,
             "POST",
             &ask_target,
-            &[
-                (HEADER_TIMESTAMP, &ts_str),
-                (HEADER_SIGNATURE, &bad_sig),
-            ],
+            &[(HEADER_TIMESTAMP, &ts_str), (HEADER_SIGNATURE, &bad_sig)],
             &ask_body,
         );
         assert_eq!(code, 401);
@@ -955,10 +1074,7 @@ mod tests {
             &state,
             "POST",
             &ask_target,
-            &[
-                (HEADER_TIMESTAMP, &ts_str),
-                (HEADER_SIGNATURE, &good_sig),
-            ],
+            &[(HEADER_TIMESTAMP, &ts_str), (HEADER_SIGNATURE, &good_sig)],
             &ask_body,
         );
         assert_eq!(code, 200);
@@ -977,7 +1093,10 @@ mod tests {
                 &[("Authorization", &bearer)],
                 b"",
             );
-            assert_eq!(code, 400, "expected 400 for {unsafe_path}, got {code}: {body}");
+            assert_eq!(
+                code, 400,
+                "expected 400 for {unsafe_path}, got {code}: {body}"
+            );
         }
 
         // 7. POST /docs/:id/archive -> 200 + exports doc to Vault
@@ -988,10 +1107,7 @@ mod tests {
             &state,
             "POST",
             &arch_target,
-            &[
-                (HEADER_TIMESTAMP, &ts_str),
-                (HEADER_SIGNATURE, &arch_sig),
-            ],
+            &[(HEADER_TIMESTAMP, &ts_str), (HEADER_SIGNATURE, &arch_sig)],
             arch_body,
         );
         assert_eq!(code, 200);
@@ -1006,10 +1122,22 @@ mod tests {
         assert!(vault_entries[0].path().join("README.md").exists());
 
         // 8. Bounded heavy-op semaphore -> 429 when all 4 permits are held
-        let p1 = state.heavy_sem.try_acquire(Duration::from_millis(10)).unwrap();
-        let p2 = state.heavy_sem.try_acquire(Duration::from_millis(10)).unwrap();
-        let p3 = state.heavy_sem.try_acquire(Duration::from_millis(10)).unwrap();
-        let p4 = state.heavy_sem.try_acquire(Duration::from_millis(10)).unwrap();
+        let p1 = state
+            .heavy_sem
+            .try_acquire(Duration::from_millis(10))
+            .unwrap();
+        let p2 = state
+            .heavy_sem
+            .try_acquire(Duration::from_millis(10))
+            .unwrap();
+        let p3 = state
+            .heavy_sem
+            .try_acquire(Duration::from_millis(10))
+            .unwrap();
+        let p4 = state
+            .heavy_sem
+            .try_acquire(Duration::from_millis(10))
+            .unwrap();
         let (code, _) = send_raw_http(
             &state,
             "POST",
@@ -1028,6 +1156,101 @@ mod tests {
         assert_eq!(code, 503);
         state.active_connections.store(0, Ordering::Release);
 
+        // Best-effort cleanup of temporary test directory.
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct PanicOnBodyRead;
+
+    impl Read for PanicOnBodyRead {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            panic!("server attempted to read body bytes before rejecting request");
+        }
+    }
+
+    fn send_headers_only_no_body_read(state: &ServerState, raw_head: &str) -> (u16, String) {
+        let chained = Cursor::new(raw_head.as_bytes().to_vec()).chain(PanicOnBodyRead);
+        let mut reader = BufReader::new(chained);
+        let mut resp_bytes = Vec::new();
+        handle_stream(&mut reader, &mut resp_bytes, state).unwrap();
+
+        let resp = String::from_utf8_lossy(&resp_bytes);
+        let (head, resp_body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+        let status_line = head.lines().next().unwrap_or("");
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        (code, resp_body.to_string())
+    }
+
+    #[test]
+    fn rejects_unauthenticated_and_oversized_requests_before_reading_body() {
+        let tmp = std::env::temp_dir().join(format!("kainote_prebody_test_{}", Uuid::new_v4()));
+        let data_dir = tmp.join("data");
+        let store = Arc::new(Store::open(data_dir.clone()).unwrap());
+        let cfg = AppConfig::load_or_create(&data_dir).unwrap();
+        let secret = cfg.auth_token.clone().unwrap();
+        let state = ServerState::new(store, cfg);
+
+        // 1. Unauthenticated POST /docs claiming Content-Length: 50000000 with zero body bytes -> immediate 401!
+        let (code, body) = send_headers_only_no_body_read(
+            &state,
+            "POST /docs HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 50000000\r\n\r\n",
+        );
+        assert_eq!(code, 401);
+        assert!(body.contains("unauthorized"));
+
+        // 2. Wrong Bearer token with Content-Length: 50000000 -> immediate 401 without reading body!
+        let (code, _) = send_headers_only_no_body_read(
+            &state,
+            "POST /docs HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer invalid\r\nContent-Length: 50000000\r\n\r\n",
+        );
+        assert_eq!(code, 401);
+
+        // 3. Stale HMAC timestamp or malformed hex signature with Content-Length: 50000000 -> immediate 401!
+        let stale_ts = Utc::now().timestamp() - (MAX_TIMESTAMP_SKEW_SECS + 120);
+        let dummy_hex = "a".repeat(64);
+        let (code, _) = send_headers_only_no_body_read(
+            &state,
+            &format!(
+                "POST /docs HTTP/1.1\r\nHost: 127.0.0.1\r\n{HEADER_TIMESTAMP}: {stale_ts}\r\n{HEADER_SIGNATURE}: {dummy_hex}\r\nContent-Length: 50000000\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 401);
+
+        let fresh_ts = Utc::now().timestamp();
+        let (code, _) = send_headers_only_no_body_read(
+            &state,
+            &format!(
+                "POST /docs HTTP/1.1\r\nHost: 127.0.0.1\r\n{HEADER_TIMESTAMP}: {fresh_ts}\r\n{HEADER_SIGNATURE}: not-hex\r\nContent-Length: 50000000\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 401);
+
+        // 4. Authenticated POST /docs with Content-Length: 20000000 (> 16 MB) -> immediate 413 without reading body!
+        let (code, body) = send_headers_only_no_body_read(
+            &state,
+            &format!(
+                "POST /docs HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {secret}\r\nContent-Length: 20000000\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 413);
+        assert!(
+            body.contains("payload too large"),
+            "unexpected 413 body: {body}"
+        );
+
+        // 5. Excessively large header block (> 16 KB) -> 400 Bad Request
+        let huge_val = "X".repeat(MAX_HEADER_BYTES + 256);
+        let (code, _) = send_headers_only_no_body_read(
+            &state,
+            &format!("GET /docs HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Big: {huge_val}\r\n\r\n"),
+        );
+        assert_eq!(code, 400);
+
+        // Best-effort cleanup of temporary test directory.
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

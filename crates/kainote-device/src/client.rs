@@ -113,22 +113,11 @@ impl DaemonClient {
         } else {
             0
         };
-        self.inner.clock_offset_secs.store(offset, Ordering::Relaxed);
+        self.inner
+            .clock_offset_secs
+            .store(offset, Ordering::Relaxed);
         self.inner.clock_synced.store(true, Ordering::Relaxed);
         Ok(())
-    }
-
-    fn probe_and_failover(&self, skip_idx: Option<usize>) -> Option<usize> {
-        for (idx, endpoint) in self.inner.endpoints.iter().enumerate() {
-            if Some(idx) == skip_idx {
-                continue;
-            }
-            if self.sync_clock_from_health(endpoint).is_ok() {
-                self.inner.active_idx.store(idx, Ordering::Relaxed);
-                return Some(idx);
-            }
-        }
-        None
     }
 
     fn send_once(
@@ -191,6 +180,26 @@ impl DaemonClient {
         Ok((status, resp_body))
     }
 
+    fn send_with_401_retry(
+        &self,
+        endpoint: &str,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        timeout_secs: u64,
+    ) -> std::result::Result<(u16, Vec<u8>), ureq::Error> {
+        match self.send_once(endpoint, method, path, body, timeout_secs) {
+            Ok((401, resp_body)) if self.inner.token.is_some() => {
+                if self.sync_clock_from_health(endpoint).is_ok() {
+                    self.send_once(endpoint, method, path, body, timeout_secs)
+                } else {
+                    Ok((401, resp_body))
+                }
+            }
+            other => other,
+        }
+    }
+
     fn request(
         &self,
         method: &str,
@@ -198,70 +207,88 @@ impl DaemonClient {
         body: Option<&[u8]>,
         timeout_secs: u64,
     ) -> Result<(u16, Vec<u8>)> {
-        let mut cur_idx = self
+        let cur_idx = self
             .inner
             .active_idx
             .load(Ordering::Relaxed)
             .min(self.inner.endpoints.len().saturating_sub(1));
-
-        if self.inner.token.is_some() && !self.inner.clock_synced.load(Ordering::Relaxed) {
-            let active_ep = &self.inner.endpoints[cur_idx];
-            if self.sync_clock_from_health(active_ep).is_err() && self.inner.endpoints.len() > 1 {
-                if let Some(new_idx) = self.probe_and_failover(Some(cur_idx)) {
-                    cur_idx = new_idx;
-                }
-            }
-        }
-
         let endpoint = &self.inner.endpoints[cur_idx];
-        match self.send_once(endpoint, method, path, body, timeout_secs) {
-            Ok((401, resp_body)) if self.inner.token.is_some() => {
-                if self.sync_clock_from_health(endpoint).is_ok() {
-                    let (retry_status, retry_body) = self
-                        .send_once(endpoint, method, path, body, timeout_secs)
-                        .with_context(|| format!("{method} {endpoint}{path} failed on 401 retry"))?;
-                    Ok((retry_status, retry_body))
-                } else {
-                    Ok((401, resp_body))
+
+        let primary_err: anyhow::Error = if self.inner.token.is_some()
+            && !self.inner.clock_synced.load(Ordering::Relaxed)
+            && self.inner.endpoints.len() > 1
+        {
+            match self.sync_clock_from_health(endpoint) {
+                Ok(()) => {
+                    match self.send_with_401_retry(endpoint, method, path, body, timeout_secs) {
+                        Ok(ok) => return Ok(ok),
+                        Err(first_err) => {
+                            if is_retryable_keepalive_err(&first_err) {
+                                if let Ok(ok) = self.send_with_401_retry(
+                                    endpoint,
+                                    method,
+                                    path,
+                                    body,
+                                    timeout_secs,
+                                ) {
+                                    return Ok(ok);
+                                }
+                            }
+                            anyhow::Error::new(first_err)
+                        }
+                    }
+                }
+                Err(health_err) => health_err,
+            }
+        } else {
+            if self.inner.token.is_some() && !self.inner.clock_synced.load(Ordering::Relaxed) {
+                // Best-effort initial clock sync on single endpoint; send_with_401_retry still proceeds if /health is absent.
+                let _ = self.sync_clock_from_health(endpoint);
+            }
+            match self.send_with_401_retry(endpoint, method, path, body, timeout_secs) {
+                Ok(ok) => return Ok(ok),
+                Err(first_err) => {
+                    if is_retryable_keepalive_err(&first_err) {
+                        if let Ok(ok) =
+                            self.send_with_401_retry(endpoint, method, path, body, timeout_secs)
+                        {
+                            return Ok(ok);
+                        }
+                    }
+                    anyhow::Error::new(first_err)
                 }
             }
-            Ok(ok) => Ok(ok),
-            Err(first_err) => {
-                if self.inner.endpoints.len() > 1 {
-                    if let Some(new_idx) = self.probe_and_failover(Some(cur_idx)) {
-                        let new_ep = &self.inner.endpoints[new_idx];
-                        let (status, resp_body) = self
-                            .send_once(new_ep, method, path, body, timeout_secs)
-                            .with_context(|| {
-                                format!("{method} {new_ep}{path} failed after failover")
-                            })?;
-                        if status == 401
-                            && self.inner.token.is_some()
-                            && self.sync_clock_from_health(new_ep).is_ok()
-                        {
-                            return self
-                                .send_once(new_ep, method, path, body, timeout_secs)
-                                .with_context(|| {
-                                    format!("{method} {new_ep}{path} failed on failover 401 retry")
-                                });
+        };
+
+        let mut last_err = primary_err;
+        for idx in (0..self.inner.endpoints.len()).filter(|&i| i != cur_idx) {
+            let candidate = &self.inner.endpoints[idx];
+            if self.sync_clock_from_health(candidate).is_ok() {
+                match self.send_with_401_retry(candidate, method, path, body, timeout_secs) {
+                    Ok(ok) => {
+                        self.inner.active_idx.store(idx, Ordering::Relaxed);
+                        return Ok(ok);
+                    }
+                    Err(cand_err) => {
+                        if is_retryable_keepalive_err(&cand_err) {
+                            if let Ok(ok) = self.send_with_401_retry(
+                                candidate,
+                                method,
+                                path,
+                                body,
+                                timeout_secs,
+                            ) {
+                                self.inner.active_idx.store(idx, Ordering::Relaxed);
+                                return Ok(ok);
+                            }
                         }
-                        return Ok((status, resp_body));
+                        last_err = anyhow::Error::new(cand_err);
                     }
                 }
-
-                // Recover cleanly if the server closed an idle Keep-Alive socket between calls.
-                if is_stale_keepalive_io(&first_err) {
-                    if let Ok((status, resp_body)) =
-                        self.send_once(endpoint, method, path, body, timeout_secs)
-                    {
-                        return Ok((status, resp_body));
-                    }
-                }
-
-                Err(anyhow::Error::new(first_err))
-                    .with_context(|| format!("{method} {endpoint}{path} failed"))
             }
         }
+
+        Err(last_err).with_context(|| format!("{method} {endpoint}{path} failed"))
     }
 
     pub fn list_docs(&self) -> Result<Vec<DocSummary>> {
@@ -391,8 +418,12 @@ impl DaemonClient {
 
     pub fn submit_review(&self, doc_id: &str, sub: &ReviewSubmission) -> Result<ReviewExport> {
         let payload = serde_json::to_vec(sub)?;
-        let (status, body) =
-            self.request("POST", &format!("/docs/{doc_id}/review"), Some(&payload), 25)?;
+        let (status, body) = self.request(
+            "POST",
+            &format!("/docs/{doc_id}/review"),
+            Some(&payload),
+            25,
+        )?;
         if status != 200 {
             bail!(
                 "POST /docs/{doc_id}/review returned HTTP {status}: {}",
@@ -470,11 +501,7 @@ impl DaemonClient {
         Ok(())
     }
 
-    pub fn ask_sketchpad(
-        &self,
-        doc_id: &str,
-        req: &SketchAskRequest,
-    ) -> Result<SketchAskResponse> {
+    pub fn ask_sketchpad(&self, doc_id: &str, req: &SketchAskRequest) -> Result<SketchAskResponse> {
         let payload = serde_json::to_vec(req)?;
         let (status, body) = self.request(
             "POST",
@@ -492,8 +519,7 @@ impl DaemonClient {
     }
 
     pub fn get_sketch_task(&self, task_id: &str) -> Result<SketchTaskStatus> {
-        let (status, body) =
-            self.request("GET", &format!("/sketch-tasks/{task_id}"), None, 8)?;
+        let (status, body) = self.request("GET", &format!("/sketch-tasks/{task_id}"), None, 8)?;
         if status != 200 {
             bail!("GET /sketch-tasks/{task_id} returned HTTP {status}");
         }
@@ -508,18 +534,18 @@ fn local_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn is_stale_keepalive_io(err: &ureq::Error) -> bool {
-    matches!(
-        err,
-        ureq::Error::Io(io_err)
-            if matches!(
-                io_err.kind(),
-                std::io::ErrorKind::UnexpectedEof
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::ConnectionAborted
-            )
-    )
+fn is_retryable_keepalive_err(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::Protocol(_) => true,
+        ureq::Error::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionAborted
+        ),
+        _ => false,
+    }
 }
 
 fn authority_has_port(authority: &str) -> bool {
@@ -659,9 +685,8 @@ mod tests {
 
     #[test]
     fn normalizes_multi_endpoint_urls_and_deduplicates() {
-        let parsed = normalize_endpoints(
-            "10.11.99.2, http://Mac.fritz.box:8787, https://cloud.example.com",
-        );
+        let parsed =
+            normalize_endpoints("10.11.99.2, http://Mac.fritz.box:8787, https://cloud.example.com");
         assert_eq!(
             parsed,
             vec![
@@ -688,10 +713,8 @@ mod tests {
 
     #[test]
     fn enforce_cache_budget_evicts_oldest_files_until_under_target() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "kainote_lru_test_{}",
-            uuid::Uuid::new_v4()
-        ));
+        let temp_dir =
+            std::env::temp_dir().join(format!("kainote_lru_test_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).unwrap();
 
         let files = ["oldest.rle", "second.rle", "third.rle", "newest.rle"];
@@ -801,13 +824,7 @@ mod tests {
                                 .unwrap(),
                             )
                         } else if verify_hmac_request(
-                            secret,
-                            server_now,
-                            &ts_hdr,
-                            &sig_hdr,
-                            &method,
-                            &path,
-                            &body,
+                            secret, server_now, &ts_hdr, &sig_hdr, &method, &path, &body,
                         )
                         .is_err()
                         {
@@ -875,7 +892,260 @@ mod tests {
         assert_eq!(unauthorized_count.load(Ordering::Relaxed), 1);
 
         stop_flag.store(true, Ordering::Relaxed);
+        // Dummy connect unblocks accept() so the test server thread exits promptly.
         let _ = std::net::TcpStream::connect(live_addr);
+        // Joining test helper thread at teardown; test assertions already ran.
         let _ = server_handle.join();
+    }
+
+    #[test]
+    fn failover_resends_post_body_across_multiple_candidates_and_stale_keepalive() {
+        use kainote_protocol::{StrokePoint, ToolKind};
+
+        // ep0: completely unreachable port.
+        let ep0_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ep0_addr = ep0_listener.local_addr().unwrap();
+        drop(ep0_listener);
+
+        // ep1: answers GET /health 200 OK, but closes socket immediately on POST.
+        let ep1_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ep1_addr = ep1_listener.local_addr().unwrap();
+        let ep1_health_hits = Arc::new(AtomicUsize::new(0));
+        let ep1_post_hits = Arc::new(AtomicUsize::new(0));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let ep1_h = Arc::clone(&ep1_health_hits);
+        let ep1_p = Arc::clone(&ep1_post_hits);
+        let stop_ep1 = Arc::clone(&stop_flag);
+        let ep1_handle = std::thread::spawn(move || {
+            while !stop_ep1.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = ep1_listener.accept() else {
+                    break;
+                };
+                if stop_ep1.load(Ordering::Relaxed) {
+                    break;
+                }
+                let ep1_h_conn = Arc::clone(&ep1_h);
+                let ep1_p_conn = Arc::clone(&ep1_p);
+                std::thread::spawn(move || {
+                    // Best-effort read timeout so test worker never hangs on half-open sockets.
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed_req = req_line.trim_end();
+                        if trimmed_req.is_empty() {
+                            continue;
+                        }
+                        let mut parts = trimmed_req.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0
+                                || line.trim_end().is_empty()
+                            {
+                                break;
+                            }
+                        }
+                        if method == "GET" && path == "/health" {
+                            ep1_h_conn.fetch_add(1, Ordering::Relaxed);
+                            let body = serde_json::to_vec(&HealthResponse {
+                                status: "ok".into(),
+                                server_time: local_unix_secs() + 600,
+                            })
+                            .unwrap();
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            if stream.write_all(hdr.as_bytes()).is_err()
+                                || stream.write_all(&body).is_err()
+                            {
+                                break;
+                            }
+                        } else {
+                            ep1_p_conn.fetch_add(1, Ordering::Relaxed);
+                            // Simulate broken proxy/tunnel dropping POST connection immediately.
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // ep2: answers GET /health 200 OK and validates resent POST JSON body + HMAC signature.
+        let ep2_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ep2_addr = ep2_listener.local_addr().unwrap();
+        let secret = "failover_resend_hmac_secret_key_987654";
+        let drop_next_ep2_post = Arc::new(AtomicBool::new(false));
+        let ep2_accepted_posts = Arc::new(std::sync::Mutex::new(Vec::<AutosaveRequest>::new()));
+
+        let stop_ep2 = Arc::clone(&stop_flag);
+        let drop_ep2 = Arc::clone(&drop_next_ep2_post);
+        let posts_ep2 = Arc::clone(&ep2_accepted_posts);
+        let ep2_handle = std::thread::spawn(move || {
+            while !stop_ep2.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = ep2_listener.accept() else {
+                    break;
+                };
+                if stop_ep2.load(Ordering::Relaxed) {
+                    break;
+                }
+                let drop_conn = Arc::clone(&drop_ep2);
+                let posts_conn = Arc::clone(&posts_ep2);
+                std::thread::spawn(move || {
+                    // Best-effort read timeout so test worker never hangs on idle Keep-Alive sockets.
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed_req = req_line.trim_end();
+                        if trimmed_req.is_empty() {
+                            continue;
+                        }
+                        let mut parts = trimmed_req.split_whitespace();
+                        let method = parts.next().unwrap_or("").to_string();
+                        let path = parts.next().unwrap_or("").to_string();
+
+                        let mut content_len: usize = 0;
+                        let mut ts_hdr = String::new();
+                        let mut sig_hdr = String::new();
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                break;
+                            }
+                            let trimmed = line.trim_end();
+                            if trimmed.is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = trimmed.split_once(':') {
+                                let key = k.trim();
+                                let val = v.trim();
+                                if key.eq_ignore_ascii_case("content-length") {
+                                    content_len = val.parse().unwrap_or(0);
+                                } else if key.eq_ignore_ascii_case(HEADER_TIMESTAMP) {
+                                    ts_hdr = val.to_string();
+                                } else if key.eq_ignore_ascii_case(HEADER_SIGNATURE) {
+                                    sig_hdr = val.to_string();
+                                }
+                            }
+                        }
+
+                        let mut body = vec![0u8; content_len];
+                        if content_len > 0 && reader.read_exact(&mut body).is_err() {
+                            break;
+                        }
+
+                        let server_now = local_unix_secs() + 900;
+                        if method == "GET" && path == "/health" {
+                            let resp = serde_json::to_vec(&HealthResponse {
+                                status: "ok".into(),
+                                server_time: server_now,
+                            })
+                            .unwrap();
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                                resp.len()
+                            );
+                            if stream.write_all(hdr.as_bytes()).is_err()
+                                || stream.write_all(&resp).is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+
+                        if method == "POST" && drop_conn.swap(false, Ordering::SeqCst) {
+                            // Simulate peer closing an idle Keep-Alive socket right as POST arrives.
+                            break;
+                        }
+
+                        let (status_line, resp_json) = if verify_hmac_request(
+                            secret, server_now, &ts_hdr, &sig_hdr, &method, &path, &body,
+                        )
+                        .is_err()
+                        {
+                            ("401 Unauthorized", br#"{"error":"unauthorized"}"#.to_vec())
+                        } else if method == "POST" && path == "/docs/doc_99/autosave" {
+                            let parsed: AutosaveRequest = serde_json::from_slice(&body).unwrap();
+                            posts_conn.lock().unwrap().push(parsed);
+                            ("200 OK", br#"{"ok":true}"#.to_vec())
+                        } else {
+                            ("404 Not Found", b"{}".to_vec())
+                        };
+
+                        let hdr = format!(
+                            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                            resp_json.len()
+                        );
+                        if stream.write_all(hdr.as_bytes()).is_err()
+                            || stream.write_all(&resp_json).is_err()
+                            || stream.flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let csv = format!("http://{ep0_addr}, http://{ep1_addr}, http://{ep2_addr}");
+        let client = DaemonClient::new(&csv, Some(secret.to_string()));
+
+        let req1 = AutosaveRequest {
+            doc_id: "doc_99".into(),
+            strokes: vec![Stroke {
+                id: "s1".into(),
+                page: 0,
+                tool: ToolKind::Pen,
+                width: 3.8,
+                points: vec![StrokePoint {
+                    x: 120.0,
+                    y: 240.0,
+                    pressure: 0.75,
+                }],
+                timestamp_ms: 1001,
+                author_is_ai: false,
+            }],
+            stamps: Vec::new(),
+            updated_at_ms: 1001,
+        };
+
+        // 1. ep0 is dead, ep1 answers /health 200 but drops POST -> client continues to ep2,
+        //    resyncs clock (+900s vs ep1's +600s), and resends the full signed POST body!
+        client.autosave_doc("doc_99", &req1).unwrap();
+        assert!(ep1_health_hits.load(Ordering::Relaxed) >= 1);
+        assert!(ep1_post_hits.load(Ordering::Relaxed) >= 1);
+        assert_eq!(client.display_url(), format!("http://{ep2_addr}"));
+
+        // 2. Active endpoint is now ep2 (idx 2, while ep0 is dead and ep1 still drops POST).
+        //    Simulate stale Keep-Alive EOF/Protocol error on ep2 -> client retries immediately on ep2!
+        drop_next_ep2_post.store(true, Ordering::SeqCst);
+        let mut req2 = req1.clone();
+        req2.updated_at_ms = 2002;
+        client.autosave_doc("doc_99", &req2).unwrap();
+
+        let received = ep2_accepted_posts.lock().unwrap();
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0].doc_id, "doc_99");
+        assert_eq!(received[0].strokes.len(), 1);
+        assert_eq!(received[0].updated_at_ms, 1001);
+        assert_eq!(received[1].updated_at_ms, 2002);
+        drop(received);
+
+        stop_flag.store(true, Ordering::Relaxed);
+        // Dummy connects unblock accept() on both test listeners for clean thread shutdown.
+        let _ = std::net::TcpStream::connect(ep1_addr);
+        let _ = std::net::TcpStream::connect(ep2_addr);
+        let _ = ep1_handle.join();
+        let _ = ep2_handle.join();
     }
 }

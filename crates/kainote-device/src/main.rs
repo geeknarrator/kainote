@@ -291,15 +291,17 @@ mod tests {
             map.get("KAINOTE_TOKEN").map(String::as_str),
             Some("kn_secret_123")
         );
-        assert_eq!(map.get("PLAIN_VAL").map(String::as_str), Some("hello_world"));
+        assert_eq!(
+            map.get("PLAIN_VAL").map(String::as_str),
+            Some("hello_world")
+        );
         assert_eq!(map.get("EMPTY_QUOTED").map(String::as_str), Some(""));
     }
 
     #[test]
     fn server_and_token_priority_order_is_respected() {
-        let map = parse_env_contents(
-            "KAINOTE_SERVER=http://from-file:8787\nKAINOTE_TOKEN=file_tok\n",
-        );
+        let map =
+            parse_env_contents("KAINOTE_SERVER=http://from-file:8787\nKAINOTE_TOKEN=file_tok\n");
 
         assert_eq!(
             resolve_server(
@@ -311,7 +313,12 @@ mod tests {
             "http://from-cli:8787"
         );
         assert_eq!(
-            resolve_server(Some("   ".into()), Some("http://from-env:8787".into()), &map, true),
+            resolve_server(
+                Some("   ".into()),
+                Some("http://from-env:8787".into()),
+                &map,
+                true
+            ),
             "http://from-env:8787"
         );
         assert_eq!(
