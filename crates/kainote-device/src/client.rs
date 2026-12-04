@@ -8,9 +8,9 @@ use anyhow::{bail, Context, Result};
 use kainote_protocol::auth::{sign_request, HEADER_SIGNATURE, HEADER_TIMESTAMP};
 use kainote_protocol::{
     ArchiveDocRequest, AskInlineRequest, AskInlineResponse, AutosaveRequest, DocCategory, DocKind,
-    DocManifest, DocSummary, FeedRefreshResult, HealthResponse, InlineReply, PushDocRequest,
-    PushDocResponse, ReviewExport, ReviewSubmission, SketchAskRequest, SketchAskResponse,
-    SketchTaskStatus, Stroke, DISPLAY_HEIGHT, DISPLAY_WIDTH,
+    DocManifest, DocSummary, HealthResponse, InlineReply, PushDocRequest, PushDocResponse,
+    ReviewExport, ReviewSubmission, SketchAskRequest, SketchAskResponse, SketchTaskStatus, Stroke,
+    DISPLAY_HEIGHT, DISPLAY_WIDTH,
 };
 
 const CACHE_DIR_PATH: &str = "/tmp/kainote_pages";
@@ -299,15 +299,15 @@ impl DaemonClient {
         Ok(serde_json::from_slice(&body)?)
     }
 
-    pub fn refresh_feeds(&self) -> Result<FeedRefreshResult> {
-        let (status, body) = self.request("POST", "/feeds/refresh", Some(b"{}"), 60)?;
-        if status != 200 {
+    pub fn trigger_reader_run(&self) -> Result<()> {
+        let (status, body) = self.request("POST", "/reader/run", Some(b"{}"), 15)?;
+        if status != 200 && status != 202 {
             bail!(
-                "POST /feeds/refresh returned HTTP {status}: {}",
+                "POST /reader/run returned HTTP {status}: {}",
                 String::from_utf8_lossy(&body)
             );
         }
-        Ok(serde_json::from_slice(&body)?)
+        Ok(())
     }
 
     pub fn get_manifest(&self, doc_id: &str) -> Result<DocManifest> {
@@ -437,6 +437,7 @@ impl DaemonClient {
         let req = PushDocRequest {
             title: title.to_string(),
             category: DocCategory::Sketch,
+            source: None,
             kind: DocKind::Sketch,
             content: String::new(),
             source_path: None,
@@ -840,6 +841,7 @@ mod tests {
                                 id: "doc_42".into(),
                                 title: "Design Doc".into(),
                                 category: DocCategory::Plan,
+                                source: None,
                                 kind: DocKind::Markdown,
                                 status: if req_obj.archived {
                                     DocStatus::Archived
@@ -859,6 +861,8 @@ mod tests {
                             ("200 OK", serde_json::to_vec(&summary).unwrap())
                         } else if method == "GET" && path == "/docs" {
                             ("200 OK", b"[]".to_vec())
+                        } else if method == "POST" && path == "/reader/run" {
+                            ("202 Accepted", br#"{"started":true}"#.to_vec())
                         } else {
                             ("404 Not Found", b"{}".to_vec())
                         };
@@ -894,6 +898,9 @@ mod tests {
         let docs = client.list_docs().unwrap();
         assert!(docs.is_empty());
         assert_eq!(unauthorized_count.load(Ordering::Relaxed), 1);
+
+        // 3. POST /reader/run accepts 202 Accepted when reader starts in background.
+        client.trigger_reader_run().unwrap();
 
         stop_flag.store(true, Ordering::Relaxed);
         // Dummy connect unblocks accept() so the test server thread exits promptly.

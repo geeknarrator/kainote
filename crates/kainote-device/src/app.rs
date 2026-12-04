@@ -11,9 +11,9 @@ use kainote_hal::{
 };
 use kainote_protocol::{
     AskInlineRequest, AskInlineResponse, AutosaveRequest, DocCategory, DocManifest, DocStatus,
-    DocSummary, FeedRefreshResult, InlineReply, Rect, ReviewSubmission, SketchAskRequest,
-    SketchAskResponse, SketchTaskStatus, Stamp, StampKind, Stroke, StrokePoint, ToolKind,
-    DISPLAY_HEIGHT, DISPLAY_WIDTH,
+    DocSummary, InlineReply, Rect, ReviewSubmission, SketchAskRequest, SketchAskResponse,
+    SketchTaskStatus, Stamp, StampKind, Stroke, StrokePoint, ToolKind, DISPLAY_HEIGHT,
+    DISPLAY_WIDTH,
 };
 use uuid::Uuid;
 
@@ -105,9 +105,8 @@ impl StrokeSize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InboxFilter {
     All,
+    Reading,
     Plans,
-    XFeed,
-    Articles,
     Archive,
 }
 
@@ -115,13 +114,20 @@ fn is_doc_archived(d: &DocSummary) -> bool {
     d.archived || d.status == DocStatus::Archived
 }
 
+fn doc_row_badge(d: &DocSummary) -> &str {
+    d.source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| d.category.badge())
+}
+
 impl InboxFilter {
     fn matches(self, d: &DocSummary) -> bool {
         match self {
             InboxFilter::All => !is_doc_archived(d),
+            InboxFilter::Reading => !is_doc_archived(d) && d.category == DocCategory::Reading,
             InboxFilter::Plans => !is_doc_archived(d) && d.category == DocCategory::Plan,
-            InboxFilter::XFeed => !is_doc_archived(d) && d.category == DocCategory::XFeed,
-            InboxFilter::Articles => !is_doc_archived(d) && d.category == DocCategory::Article,
             InboxFilter::Archive => is_doc_archived(d),
         }
     }
@@ -452,7 +458,7 @@ pub struct App {
     status_msg: Option<String>,
     online: bool,
     pending_refresh: Option<RefreshScope>,
-    pending_feed_refresh: Option<Receiver<Result<FeedRefreshResult>>>,
+    pending_feed_refresh: Option<Receiver<Result<()>>>,
     last_inbox_poll: Instant,
     inbox_poll_rx: Option<Receiver<Result<Vec<DocSummary>>>>,
     offline_sync_rx: Option<Receiver<Vec<(String, String, u64)>>>,
@@ -794,15 +800,12 @@ impl App {
             if let Ok(res) = rx.try_recv() {
                 self.pending_feed_refresh = None;
                 match res {
-                    Ok(r) => {
-                        self.sync_inbox(true);
-                        self.status_msg = Some(format!(
-                            "FEEDS SYNCED: {} X · {} PAPERS · {} BLOGS",
-                            r.x_feed_added, r.papers_added, r.blogs_added
-                        ));
+                    Ok(()) => {
+                        self.status_msg = Some("READER RUNNING IN BACKGROUND...".into());
+                        self.trigger_async_inbox_sync();
                     }
                     Err(e) => {
-                        self.status_msg = Some(format!("FEED REFRESH ERR: {e}"));
+                        self.status_msg = Some(format!("READER RUN ERR: {e}"));
                     }
                 }
                 self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
@@ -2942,10 +2945,11 @@ impl App {
                     let client = self.client.clone();
                     let (tx, rx) = mpsc::channel();
                     thread::spawn(move || {
-                        let _ = tx.send(client.refresh_feeds());
+                        // Receiver only drops if App shuts down while trigger_reader_run is in flight.
+                        let _ = tx.send(client.trigger_reader_run());
                     });
                     self.pending_feed_refresh = Some(rx);
-                    self.status_msg = Some("REFRESHING X FEED + ARXIV + BLOGS...".into());
+                    self.status_msg = Some("READER RUN STARTED...".into());
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                 }
             }
@@ -3672,11 +3676,11 @@ impl App {
             Some(status_plate),
         );
 
-        // Hardware action keycaps: [FEEDS] & [SYNC]
+        // Hardware action keycaps: [REFRESH] & [SYNC]
         self.draw_swiss_icon_label_btn(
             Rect::new(1018, 22, 174, 50),
             Icon::Feeds,
-            "FEEDS",
+            "REFRESH",
             self.pending_feed_refresh.is_some(),
             UiAction::RefreshFeeds,
         );
@@ -3688,9 +3692,9 @@ impl App {
             UiAction::SyncInbox,
         );
 
-        // 2. Precision 5-Column Segmented Tab Grid (96..170)
+        // 2. Precision 4-Column Segmented Tab Grid (96..170): ALL · READING · PLANS · ARCHIVE
         let tab_y = INBOX_TOP_H;
-        let col_w = DISPLAY_WIDTH / 5; // 280px each
+        let col_w = DISPLAY_WIDTH / 4; // 351px each
         let counts = [
             self.docs
                 .iter()
@@ -3698,15 +3702,11 @@ impl App {
                 .count(),
             self.docs
                 .iter()
+                .filter(|d| InboxFilter::Reading.matches(d))
+                .count(),
+            self.docs
+                .iter()
                 .filter(|d| InboxFilter::Plans.matches(d))
-                .count(),
-            self.docs
-                .iter()
-                .filter(|d| InboxFilter::XFeed.matches(d))
-                .count(),
-            self.docs
-                .iter()
-                .filter(|d| InboxFilter::Articles.matches(d))
                 .count(),
             self.docs
                 .iter()
@@ -3715,14 +3715,17 @@ impl App {
         ];
         let tabs = [
             (InboxFilter::All, format!("ALL [{:02}]", counts[0])),
-            (InboxFilter::Plans, format!("PLANS [{:02}]", counts[1])),
-            (InboxFilter::XFeed, format!("X FEED [{:02}]", counts[2])),
-            (InboxFilter::Articles, format!("PAPERS [{:02}]", counts[3])),
-            (InboxFilter::Archive, format!("ARCHIVE [{:02}]", counts[4])),
+            (InboxFilter::Reading, format!("READING [{:02}]", counts[1])),
+            (InboxFilter::Plans, format!("PLANS [{:02}]", counts[2])),
+            (InboxFilter::Archive, format!("ARCHIVE [{:02}]", counts[3])),
         ];
         for (i, (tab, label)) in tabs.iter().enumerate() {
             let x = i as u32 * col_w;
-            let w = if i == 4 { DISPLAY_WIDTH - x } else { col_w };
+            let w = if i + 1 == tabs.len() {
+                DISPLAY_WIDTH - x
+            } else {
+                col_w
+            };
             let r = Rect::new(x, tab_y, w, INBOX_TAB_H);
             let active = self.filter == *tab;
             self.canvas.fill_rect(r, if active { 18 } else { 255 });
@@ -3778,7 +3781,7 @@ impl App {
             } else {
                 (
                     "00 // QUEUE EMPTY",
-                    "Tap FEEDS to pull arXiv & engineering blogs, or drop Markdown into ~/.kainote/inbox/",
+                    "Tap REFRESH to run the reader, or push docs via kainote-daemon push",
                 )
             };
             self.text.draw_text(
@@ -3827,8 +3830,8 @@ impl App {
                     Some(row),
                 );
 
-                // Compact solid category pill + monospaced telemetry line
-                let badge_label = doc.category.badge();
+                // Compact solid source/category pill + monospaced telemetry line
+                let badge_label = doc_row_badge(&doc);
                 let bw_text = self
                     .text
                     .measure_width(badge_label, 16.5, FontStyle::Mono)
@@ -6445,6 +6448,7 @@ mod tests {
             id: id.to_string(),
             title: format!("Doc {id}"),
             category,
+            source: None,
             kind: DocKind::Markdown,
             status,
             page_count: 3,
@@ -6522,16 +6526,23 @@ mod tests {
     }
 
     #[test]
-    fn inbox_filter_separates_active_and_archived_docs() {
+    fn inbox_filter_separates_active_and_archived_docs_and_selects_source_badge() {
+        let mut x_bookmark = make_doc("d_x", DocCategory::Reading, DocStatus::Reading, false);
+        x_bookmark.source = Some("  X BOOKMARK  ".into());
+
+        let mut blank_source =
+            make_doc("d_paper", DocCategory::Reading, DocStatus::Annotated, false);
+        blank_source.source = Some("   ".into());
+
         let docs = vec![
             make_doc("d_plan", DocCategory::Plan, DocStatus::Unread, false),
-            make_doc("d_x", DocCategory::XFeed, DocStatus::Reading, false),
-            make_doc("d_paper", DocCategory::Article, DocStatus::Annotated, false),
+            x_bookmark,
+            blank_source,
             make_doc("d_sketch", DocCategory::Sketch, DocStatus::Unread, false),
             make_doc("d_arch_flag", DocCategory::Plan, DocStatus::Reading, true),
             make_doc(
                 "d_arch_status",
-                DocCategory::Article,
+                DocCategory::Reading,
                 DocStatus::Archived,
                 false,
             ),
@@ -6541,16 +6552,20 @@ mod tests {
             filtered_doc_indices_for(&docs, InboxFilter::All),
             vec![0, 1, 2, 3]
         );
-        assert_eq!(filtered_doc_indices_for(&docs, InboxFilter::Plans), vec![0]);
-        assert_eq!(filtered_doc_indices_for(&docs, InboxFilter::XFeed), vec![1]);
         assert_eq!(
-            filtered_doc_indices_for(&docs, InboxFilter::Articles),
-            vec![2]
+            filtered_doc_indices_for(&docs, InboxFilter::Reading),
+            vec![1, 2]
         );
+        assert_eq!(filtered_doc_indices_for(&docs, InboxFilter::Plans), vec![0]);
         assert_eq!(
             filtered_doc_indices_for(&docs, InboxFilter::Archive),
             vec![4, 5]
         );
+
+        assert_eq!(doc_row_badge(&docs[0]), "PLAN");
+        assert_eq!(doc_row_badge(&docs[1]), "X BOOKMARK");
+        assert_eq!(doc_row_badge(&docs[2]), "READING");
+        assert_eq!(doc_row_badge(&docs[3]), "SKETCH");
     }
 
     #[test]
@@ -6607,13 +6622,33 @@ mod tests {
         let client = DaemonClient::new("http://127.0.0.1:9", None);
         let mut app = App::new(client);
         app.journal = LocalJournal::open_at(tmp_dir.clone());
+        let mut reading_doc = make_doc("d3", DocCategory::Reading, DocStatus::Unread, false);
+        reading_doc.source = Some("ARXIV".into());
         app.docs = vec![
             make_doc("d1", DocCategory::Plan, DocStatus::Unread, false),
-            make_doc("d2", DocCategory::Article, DocStatus::Archived, true),
+            reading_doc,
+            make_doc("d2", DocCategory::Reading, DocStatus::Archived, true),
         ];
 
-        // Verify Inbox buttons have zero overlap on both All and Archive tabs
+        // Verify Inbox tab order (ALL · READING · PLANS · ARCHIVE) & zero button overlap
         app.render_screen(Some(90));
+        let tab_actions: Vec<InboxFilter> = app
+            .buttons
+            .iter()
+            .filter_map(|b| match b.action {
+                UiAction::SelectTab(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tab_actions,
+            vec![
+                InboxFilter::All,
+                InboxFilter::Reading,
+                InboxFilter::Plans,
+                InboxFilter::Archive,
+            ]
+        );
         for i in 0..app.buttons.len() {
             for j in (i + 1)..app.buttons.len() {
                 assert!(

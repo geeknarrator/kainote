@@ -1,19 +1,17 @@
-# Kainote — Zero-Key, Agent-Native Reading & Live Inline-Reply Companion for reMarkable 1
+# Kainote — Agent-Native Reading & Live Margin-Reply Companion for reMarkable 1
 
-Replace the sluggish stock Qt software (`xochitl`) on your **reMarkable 1** with a fast Rust reading and thinking surface built for independent AI agents — **zero API keys required**:
+Replace the stock Qt software (`xochitl`) on your **reMarkable 1** with a fast Rust reading and thinking surface built around a single configurable reader bot and live handwritten margin Q&A — **works out of the box with zero API keys**:
 
-- **5-Tab Agentic Inbox (`ALL | PLANS | X FEED | PAPERS & BLOGS | ARCHIVE`):** Independent agents push content directly via watched folders (`~/.kainote/inbox/{plans,x_feed,articles}/`), `POST /docs`, or `kainote-daemon push <file-or-url>`. Archive items with one tap and use the `ARCHIVE` tab to triage (`Restore` back to Inbox or permanently `Delete`).
-- **Seamless real-time inline margin replies & 1-tap `Undo`:** Handwrite a question or circle a paragraph anywhere on a page and pause ~2 seconds. Kainote crops your red-ink handwriting + paragraph context into the **Agent Question Queue** (or runs your already-logged-in local `claude` / `gemini` CLI) and renders the agent's reply **right underneath your handwriting** via a localized partial e-ink refresh — with instant 1-tap `Undo` on both the Reader and Sketchpad.
-- **Zero-trust HMAC-SHA256 authentication:** Every device-to-daemon and CLI request is signed with a shared secret (`auth_token` in `~/.kainote/config.toml`), with timestamp skew verification to prevent replay attacks and `/etc/kainote.env` (`0600`) provisioning on the tablet so tokens never appear in `ps` arguments or world-readable unit files.
-- **Multi-endpoint USB -> Wi-Fi -> Cloud failover:** Automatically probes USB Ethernet (`http://10.11.99.2:8787`), mDNS/router hostname (`http://Mac.fritz.box:8787`), your Mac's detected LAN IP, and an optional HTTPS cloud endpoint (`KAINOTE_CLOUD_URL`) seamlessly as you unplug or roam.
-- **Privacy sleep screen & suspend-to-RAM:** Pressing the hardware Power button or leaving the tablet idle for 20 minutes draws a clean privacy lock screen (hiding open notes and plans) before entering low-power Linux `mem` suspend-to-RAM; pressing Power wakes immediately back to your page.
-- **Dual human-readable + snapshot backups:** Continuously exports readable Markdown notes + annotations and Sketchpad `.svg` drawings into `~/Documents/Kainote-Archive/`, alongside rolling `.tar.gz` state snapshots in `~/.kainote/backups/` (and on-demand via `kainote-daemon backup`).
-- **Built-in free public feeds:** Automatically pulls **arXiv** (`cs.DB`, `cs.AI`, `cs.SE`, `cs.DC`) and curated **RSS/Atom engineering blogs** (Kleppmann, Brooker, Phil Eaton, Dan Luu, Lil'Log, Simon Willison — editable in `~/.kainote/config.toml`).
-- **Shareable agent handbook:** Hand [AGENT_INSTRUCTIONS.md](AGENT_INSTRUCTIONS.md) to any coding, research, or Grok agent so it knows how to push documents and answer your handwritten margin notes live.
+- **4-Tab Swiss Inbox (`ALL · READING · PLANS · ARCHIVE`):** Curated reading items carry per-source pill badges (`ARXIV`, `BROOKER`, `X BOOKMARK`, `X BRIEF`), coding/research agents push plans via `kainote-daemon push` or `POST /docs`, and one-tap `ARCHIVE` / `RESTORE` / `DELETE` keeps the queue clean.
+- **One reader bot (`[reader]`):** Pulls from RSS/Atom blogs, arXiv, and optional search/X sources on a schedule (respecting `quiet_hours`), keeps short originals (`<= 5` tablet pages) word for word, and extracts + condenses longer articles into [Kainote Markdown](docs/kainote-markdown.md) with mechanical quote, number, and ASD-STE100 length verification.
+- **Live margin replies & Unlimited Sketchpad:** Handwrite a question in the margin (or circle a note with Lasso) and tap `ASK AI` to get a reply card anchored beside your ink — answered by your configured `[bots.*]` entry (e.g. local `claude` CLI) or queued for any external agent (`reply = ""`).
+- **Zero-trust HMAC-SHA256 authentication & multi-endpoint failover:** Every device-to-daemon and CLI request is signed with `auth_token` (`~/.kainote/config.toml`, `0600`), failing over automatically across USB (`10.11.99.2:8787`), LAN/mDNS, and optional HTTPS (`KAINOTE_CLOUD_URL`).
+- **Privacy sleep screen & dual backups:** Draws a clean lock screen before Linux `mem` suspend-to-RAM, and exports readable Markdown/SVG notes to `~/Documents/Kainote-Archive/` alongside `0600` rolling `.tar.gz` snapshots in `~/.kainote/backups/`.
+- **Shareable agent handbook:** Hand [AGENT_INSTRUCTIONS.md](AGENT_INSTRUCTIONS.md) to any coding or research agent so it can push plans/articles and answer handwritten margin questions.
 
 ## Quick Start (Mac Simulator — Zero API Keys)
 
-1. **Start the daemon with sample docs (Plan, X Briefing, DB/AI Paper, Sketchpad):**
+1. **Start the daemon with sample docs:**
    ```bash
    cargo run -p kainote-daemon -- serve --seed-demo
    ```
@@ -21,53 +19,90 @@ Replace the sluggish stock Qt software (`xochitl`) on your **reMarkable 1** with
    ```bash
    cargo run -p kainote-device
    ```
-3. **Test the live inline agent-reply loop in a third terminal:**
-   - Open any doc in the simulator, draw a question in the right margin with left-click drag, and pause ~2s — you'll see `Waiting for agent... (<qid>)` right underneath your writing (or tap `Undo` in the top bar to revert the last stroke).
-   - Check the pending question (and inspect its crimson-ink crop PNG!):
-     ```bash
-     cargo run -q -p kainote-daemon -- questions
-     ```
-   - Post an inline reply (as any agent would) and watch it appear **live right below your handwriting** in the simulator within ~1 second:
-     ```bash
-     cargo run -q -p kainote-daemon -- reply <qid> "RocksDB uses leveled compaction by default to keep space amp around 1.1x." --agent Claude
-     ```
+3. **Run the reader or inspect its schedule in a third terminal:**
+   ```bash
+   # Preview candidates, triage verdicts, and output on stdout without pushing
+   cargo run -p kainote-daemon -- reader run --dry-run
 
-## Fully Automatic Zero-Key Replies via Local CLI (Optional)
+   # Run due sources (or one source with --source <NAME> --limit <N>) and push to Reading
+   cargo run -p kainote-daemon -- reader run
 
-If you already have an authenticated CLI like `claude` or `gemini` installed on your Mac and want unattended inline replies without running a separate watcher agent, edit `~/.kainote/config.toml`:
+   # Check per-source last run times, next due window, and recent errors
+   cargo run -p kainote-daemon -- reader status
+   ```
+4. **Test handwritten margin Q&A:**
+   - Open any document, write a question in the margin, and tap `ASK AI` (or inspect queued questions with `kainote-daemon questions` and answer via `kainote-daemon reply <qid> "..." --agent Claude` when `reply = ""`).
+
+## Configuration (`~/.kainote/config.toml`)
+
+Bots are defined once under `[bots.<name>]` (`cli`, `anthropic`, `xai`, `openai`), and roles (`reply`, `sketch`, `reader.writer`, `reader.search`) reference them by name. Edits to `config.toml` are picked up on the next reader run with no daemon restart:
 
 ```toml
-[reply]
-provider = "command"
-command_badge = "CLAUDE"
-command = 'claude -p "$KAINOTE_PROMPT (inspect handwritten red-ink image at $KAINOTE_CROP_PATH)"'
+reply = "claude"     # set to "" to queue PendingQuestion for external agents instead
+sketch = "claude"
+
+[bots.claude]
+kind = "cli"
+command = ["claude", "-p", "--tools", "", "--no-session-persistence"]
+timeout = "180s"
+
+[bots.grok]
+kind = "xai"
+model = "grok-4"
+api_key = "env:XAI_API_KEY"
+search = ["x", "web"]
+
+[reader]
+writer = "claude"
+search = "grok"                # optional; enables `type = "search"` sources
+every = "6h"
+quiet_hours = "23:00-06:30"
+max_articles_per_run = 6
+rewrite_over_pages = 5
+condense_to_pages = 4
+interests = [
+  "Database internals, storage engines, query optimizers",
+  "AI agents, LLM inference and reasoning research",
+  "Distributed systems, Rust and systems engineering",
+]
+avoid = ["crypto prices", "engagement bait"]
+
+[[reader.sources]]
+type = "rss"
+name = "Marc Brooker"
+url = "https://brooker.co.za/blog/rss.xml"
+
+[[reader.sources]]
+type = "arxiv"
+name = "arXiv"
+categories = ["cs.DB", "cs.AI", "cs.SE", "cs.DC"]
+
+[[reader.sources]]
+type = "search"
+name = "LSM Compaction"
+query = "new papers or posts on LSM-tree compaction"
+every = "24h"
 ```
 
-*(Changes to `~/.kainote/config.toml` take effect immediately without restarting the daemon!)*
-
-## Keeping the Daemon Always Running on macOS & Backups
+## macOS Service & Backups
 
 ```bash
 cargo build --release -p kainote-daemon
 ./target/release/kainote-daemon install-service
 
-# Trigger an immediate export to ~/Documents/Kainote-Archive/ + rolling snapshot in ~/.kainote/backups/
+# Export to ~/Documents/Kainote-Archive/ + rolling snapshot in ~/.kainote/backups/
 ./target/release/kainote-daemon backup
 ```
 
-- **Human-readable archive (`~/Documents/Kainote-Archive/`):** Markdown documents with inline Q&A threads plus full-resolution Sketchpad `.svg` drawings.
-- **Rolling snapshots (`~/.kainote/backups/`):** Timestamped `.tar.gz` archives of `~/.kainote/` state with automatic retention pruning.
-- Uninstall the macOS LaunchAgent anytime with `./target/release/kainote-daemon uninstall-service`.
+Uninstall the LaunchAgent anytime with `./target/release/kainote-daemon uninstall-service`.
 
-## Deploying to Your reMarkable 1 (Unified Deploy & Security)
-
-`./deploy/deploy.sh` builds and reloads the host `kainote-daemon` (ensuring `~/.kainote/config.toml` has a 256-bit `auth_token`), auto-discovers your Mac's failover endpoints (`http://10.11.99.2:8787`, `http://Mac.fritz.box:8787`, LAN IP, and optional `KAINOTE_CLOUD_URL`), cross-compiles the static `armv7-unknown-linux-musleabihf` device binary, and provisions `/etc/kainote.env` (`0600`, loaded via `EnvironmentFile=-/etc/kainote.env`) plus persistent recovery files in `/home/root/.kainote-persist/`:
+## Deploying to Your reMarkable 1
 
 ```bash
 # Default Wi-Fi deploy (defaults to RM1_HOST=192.168.178.113)
 ./deploy/deploy.sh
 
-# Deploy over USB Ethernet (positional arg or RM1_HOST env var)
+# Deploy over USB Ethernet
 ./deploy/deploy.sh 10.11.99.1
 
 # Optional: include an HTTPS cloud tunnel/relay in the failover chain
@@ -75,12 +110,7 @@ KAINOTE_CLOUD_URL=https://kainote.example.com ./deploy/deploy.sh
 
 # Switch back to stock xochitl anytime (or hold Left+Right physical buttons)
 RM1_HOST=192.168.178.113 ./deploy/rollback.sh
-```
 
-## One-Command Recovery After Stock reMarkable OS Updates
-
-Stock reMarkable OS updates overwrite the root partition (`/etc/systemd/system` and `/etc/kainote.env`) while preserving `/home/root` on a separate partition. Because `deploy.sh` stages your `kainote.env` (`0600`) and systemd unit files inside `/home/root/.kainote-persist/`, restoring Kainote after any stock firmware update takes a single command:
-
-```bash
+# One-command recovery after a stock reMarkable OS update
 ssh root@192.168.178.113 /home/root/reinstall-kainote.sh
 ```

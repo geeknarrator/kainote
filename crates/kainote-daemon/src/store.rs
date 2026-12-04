@@ -74,9 +74,6 @@ impl Store {
     pub fn open(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(root.join("docs"))?;
         fs::create_dir_all(root.join("reviews"))?;
-        fs::create_dir_all(root.join("inbox/plans"))?;
-        fs::create_dir_all(root.join("inbox/x_feed"))?;
-        fs::create_dir_all(root.join("inbox/articles"))?;
         fs::create_dir_all(root.join("questions/pending"))?;
         fs::create_dir_all(root.join("questions/answered"))?;
         Ok(Self {
@@ -154,6 +151,7 @@ impl Store {
             id: id.clone(),
             title: req.title,
             category: req.category,
+            source: req.source,
             kind: req.kind,
             status: DocStatus::Unread,
             page_count: page_metas.len(),
@@ -1007,6 +1005,7 @@ impl Store {
             self.push_doc(PushDocRequest {
                 title: "Agent Plan: Distributed Query Cache Redesign".into(),
                 category: DocCategory::Plan,
+                source: None,
                 kind: DocKind::Markdown,
                 source_path: Some("docs/query_cache_plan.md".into()),
                 source_url: None,
@@ -1015,16 +1014,18 @@ impl Store {
             })?,
             self.push_doc(PushDocRequest {
                 title: "X Briefing (Sample) — DBs, AI Agents & Systems".into(),
-                category: DocCategory::XFeed,
+                category: DocCategory::Reading,
+                source: Some("X BRIEF".into()),
                 kind: DocKind::Markdown,
                 source_path: None,
                 source_url: Some("https://x.com".into()),
-                author: Some("Grok Agent".into()),
+                author: Some("Reader Bot".into()),
                 content: DEMO_X_FEED.into(),
             })?,
             self.push_doc(PushDocRequest {
                 title: "Paper Notes: LSM-Trees vs. Learned Storage Engines".into(),
-                category: DocCategory::Article,
+                category: DocCategory::Reading,
+                source: Some("ARXIV".into()),
                 kind: DocKind::Markdown,
                 source_path: None,
                 source_url: Some("https://arxiv.org/list/cs.DB/recent".into()),
@@ -1034,6 +1035,7 @@ impl Store {
             self.push_doc(PushDocRequest {
                 title: "System Architecture Sketchpad".into(),
                 category: DocCategory::Sketch,
+                source: None,
                 kind: DocKind::Sketch,
                 source_path: None,
                 source_url: None,
@@ -1106,7 +1108,7 @@ pub struct CacheKey {
 
 const DEMO_X_FEED: &str = r#"# X Briefing — Databases, AI Agents & Systems
 
-> Drop any Grok briefing Markdown into `~/.kainote/inbox/x_feed/` (or POST `/docs` with `category: "x_feed"`) — zero API keys needed!
+> Curated by the Kainote reader (`kainote-daemon reader run`, or `POST /docs` with `category: "reading"` and `source: "X BRIEF"`).
 
 ## Databases & Storage Engines
 
@@ -1186,6 +1188,7 @@ mod tests {
             .push_doc(PushDocRequest {
                 title: "Concurrency Stress Doc".into(),
                 category: DocCategory::Plan,
+                source: None,
                 kind: DocKind::Markdown,
                 content: "# Concurrency Test\n\nVerify per-doc mutex and atomic writes.\n".into(),
                 source_path: None,
@@ -1365,7 +1368,8 @@ mod tests {
         let clean_doc = store
             .push_doc(PushDocRequest {
                 title: "Clean Reading Doc".into(),
-                category: DocCategory::Article,
+                category: DocCategory::Reading,
+                source: Some("BROOKER".into()),
                 kind: DocKind::Markdown,
                 content: "# Clean Doc\n\nBody.\n".into(),
                 source_path: None,
@@ -1373,6 +1377,8 @@ mod tests {
                 author: None,
             })
             .unwrap();
+        assert_eq!(clean_doc.summary.category, DocCategory::Reading);
+        assert_eq!(clean_doc.summary.source.as_deref(), Some("BROOKER"));
 
         // Reject unsafe IDs
         assert!(store.set_archived("../etc", true).is_err());

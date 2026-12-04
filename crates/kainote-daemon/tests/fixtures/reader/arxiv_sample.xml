@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"
+      xmlns:arxiv="http://arxiv.org/schemas/atom">
+  <title>ArXiv Query: cat:cs.DB OR cat:cs.DC</title>
+  <id>http://arxiv.org/api/query</id>
+  <updated>2026-11-30T00:00:00Z</updated>
+  <entry>
+    <id>http://arxiv.org/abs/2611.09101v1</id>
+    <updated>2026-11-29T18:00:00Z</updated>
+    <published>2026-11-29T18:00:00Z</published>
+    <title>Learned Compaction Scheduling for Bounded Tail Latency in LSM-Trees</title>
+    <summary>
+      We present a pacing controller for LSM-tree storage engines that bounds p99
+      tail read latency under mixed read-write workloads while reducing write
+      amplification by 27% across YCSB-A and YCSB-C benchmarks.
+    </summary>
+    <author><name>Ada Lovelace</name></author>
+    <author><name> Barbara Liskov </name></author>
+    <category term="cs.DB" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.DC" scheme="http://arxiv.org/schemas/atom"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2611.09204v2</id>
+    <updated>2026-11-28T17:45:00Z</updated>
+    <published>2026-11-27T14:20:00Z</published>
+    <title>Zero-Copy RDMA Quorum Replication with Single-Round Reads</title>
+    <summary>
+      We design a leaderless state machine replication protocol over one-sided RDMA
+      verbs achieving 14 us median commit latency across three availability zones.
+    </summary>
+    <author><name>Leslie Lamport</name></author>
+    <category term="cs.DC" scheme="http://arxiv.org/schemas/atom"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2611.09355v1</id>
+    <updated>2026-11-26T10:00:00Z</updated>
+    <published>2026-11-26T10:00:00Z</published>
+    <title>Vectorized Morsel-Driven Joins on Compressed Columnar Blocks</title>
+    <summary>
+      Operating directly on dictionary-encoded columnar runs speeds up star-schema
+      equi-joins by 3.4x on 64-core servers without materializing intermediate tuples.
+    </summary>
+    <author><name>Michael Stonebraker</name></author>
+    <category term="cs.DB" scheme="http://arxiv.org/schemas/atom"/>
+  </entry>
+</feed>

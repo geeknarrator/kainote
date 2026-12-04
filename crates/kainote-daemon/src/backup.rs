@@ -79,8 +79,7 @@ fn yaml_opt_str(v: Option<&str>) -> String {
 fn category_snake(c: DocCategory) -> &'static str {
     match c {
         DocCategory::Plan => "plan",
-        DocCategory::XFeed => "x_feed",
-        DocCategory::Article => "article",
+        DocCategory::Reading => "reading",
         DocCategory::Sketch => "sketch",
     }
 }
@@ -455,7 +454,7 @@ pub fn create_rolling_snapshot(data_dir: &Path, retention_days: u64) -> Result<P
             .with_context(|| format!("failed to chmod 0700 {}", backups_dir.display()))?;
     }
 
-    let mut targets: Vec<&str> = ["docs", "config.toml", "seen_urls.json", "inbox"]
+    let mut targets: Vec<&str> = ["docs", "config.toml", "reader"]
         .into_iter()
         .filter(|rel| data_dir.join(rel).exists())
         .collect();
@@ -624,6 +623,7 @@ mod tests {
             .push_doc(PushDocRequest {
                 title: "Query Engine Diagram!".into(),
                 category: DocCategory::Sketch,
+                source: None,
                 kind: DocKind::Sketch,
                 content: String::new(),
                 source_path: None,
@@ -739,7 +739,8 @@ mod tests {
         let doc = store
             .push_doc(PushDocRequest {
                 title: "MVCC Snapshot Isolation: Notes".into(),
-                category: DocCategory::Article,
+                category: DocCategory::Reading,
+                source: None,
                 kind: DocKind::Markdown,
                 content: "# MVCC Notes\n\nSnapshot isolation prevents lost updates when paired with first-committer-wins.\n".into(),
                 source_path: None,
@@ -810,6 +811,8 @@ mod tests {
         fs::create_dir_all(tmp.join("docs/doc1")).unwrap();
         fs::write(tmp.join("docs/doc1/manifest.json"), b"{}").unwrap();
         fs::write(tmp.join("config.toml"), b"auth_token = \"secret\"\n").unwrap();
+        fs::create_dir_all(tmp.join("reader")).unwrap();
+        fs::write(tmp.join("reader/state.json"), b"{}").unwrap();
         fs::create_dir_all(tmp.join("sketch_tasks")).unwrap();
         fs::write(tmp.join("sketch_tasks/huge_tmp.png"), b"exclude-me").unwrap();
 
@@ -866,6 +869,7 @@ mod tests {
         let listing = String::from_utf8_lossy(&list_out.stdout);
         assert!(listing.contains("config.toml"));
         assert!(listing.contains("docs/"));
+        assert!(listing.contains("reader/"));
         assert!(!listing.contains("sketch_tasks"));
         assert!(!listing.contains("backups"));
 

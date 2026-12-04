@@ -18,7 +18,7 @@ use kainote_protocol::{
 };
 
 use crate::config::AppConfig;
-use crate::feeds::{refresh_all_feeds, spawn_feed_scheduler, spawn_inbox_watcher};
+use crate::reader::ReaderRunner;
 use crate::store::Store;
 
 pub const MAX_ACTIVE_CONNECTIONS: usize = 64;
@@ -113,16 +113,24 @@ pub(crate) struct ServerState {
     pub active_connections: Arc<AtomicUsize>,
     pub heavy_sem: Arc<HeavySemaphore>,
     pub heavy_wait_timeout: Duration,
+    pub reader: Arc<ReaderRunner>,
 }
 
 impl ServerState {
     pub fn new(store: Arc<Store>, config: AppConfig) -> Self {
+        let heavy_sem = Arc::new(HeavySemaphore::new(MAX_HEAVY_OPS));
+        let reader = ReaderRunner::with_heavy_semaphore(
+            Arc::clone(&store),
+            store.root().to_path_buf(),
+            Arc::clone(&heavy_sem),
+        );
         Self {
             store,
             config,
             active_connections: Arc::new(AtomicUsize::new(0)),
-            heavy_sem: Arc::new(HeavySemaphore::new(MAX_HEAVY_OPS)),
+            heavy_sem,
             heavy_wait_timeout: HEAVY_OP_WAIT_TIMEOUT,
+            reader,
         }
     }
 }
@@ -149,7 +157,7 @@ pub fn run_server(
     let listener = TcpListener::bind(bind)
         .with_context(|| format!("failed to bind kainote-daemon on {bind}"))?;
     let store = Arc::new(store);
-    let state = Arc::new(ServerState::new(Arc::clone(&store), cfg.clone()));
+    let state = Arc::new(ServerState::new(Arc::clone(&store), cfg));
 
     println!("kainote-daemon listening on http://{bind}");
     println!("data directory: {}", store.root().display());
@@ -159,8 +167,7 @@ pub fn run_server(
     );
     println!("auth:           ENABLED (HMAC-SHA256 + Bearer)");
 
-    spawn_inbox_watcher(Arc::clone(&store), cfg.clone());
-    spawn_feed_scheduler(Arc::clone(&store), cfg);
+    state.reader.spawn_background_loop();
 
     for stream in listener.incoming() {
         match stream {
@@ -323,6 +330,7 @@ pub(crate) fn write_json<W: Write, T: serde::Serialize>(
     let reason = match status {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
@@ -557,28 +565,15 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
             );
             write_json(&mut stream, 201, &resp)
         }
-        ("POST", ["feeds", "refresh"]) => {
-            let Some(_permit) = state.heavy_sem.try_acquire(state.heavy_wait_timeout) else {
-                return write_json(
-                    &mut stream,
-                    429,
-                    &serde_json::json!({ "error": "too many concurrent requests" }),
-                );
-            };
-            let fresh_cfg = AppConfig::load_or_create(store.root()).unwrap_or_else(|_| cfg.clone());
-            match refresh_all_feeds(store, &fresh_cfg, false, false) {
-                Ok(res) => {
-                    for m in &res.messages {
-                        println!("[feeds] {m}");
-                    }
-                    write_json(&mut stream, 200, &res)
-                }
-                Err(e) => write_json(
-                    &mut stream,
-                    500,
-                    &serde_json::json!({ "error": e.to_string() }),
-                ),
-            }
+        ("POST", ["reader", "run"]) => {
+            let started = state.reader.trigger_async();
+            write_json(
+                &mut stream,
+                202,
+                &serde_json::json!({
+                    "status": if started { "started" } else { "already_running" }
+                }),
+            )
         }
         ("GET", ["docs", id, "manifest"]) => match store.load_manifest(id) {
             Ok(m) => write_json(&mut stream, 200, &m),
@@ -685,6 +680,7 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                     );
                 }
             };
+            let _interactive_wait = state.reader.begin_interactive_wait();
             let Some(_permit) = state.heavy_sem.try_acquire(state.heavy_wait_timeout) else {
                 return write_json(
                     &mut stream,
@@ -866,6 +862,7 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                     );
                 }
             };
+            let _interactive_wait = state.reader.begin_interactive_wait();
             let Some(_permit) = state.heavy_sem.try_acquire(state.heavy_wait_timeout) else {
                 return write_json(
                     &mut stream,
@@ -961,6 +958,7 @@ mod tests {
         let mut cfg = AppConfig::load_or_create(&data_dir).unwrap();
         cfg.backups_enabled = true;
         cfg.backup_vault_dir = vault_dir.display().to_string();
+        cfg.reader.sources.clear();
         cfg.save(&data_dir).unwrap();
         let secret = cfg.auth_token.clone().unwrap();
 
@@ -974,6 +972,7 @@ mod tests {
                 source_path: None,
                 source_url: None,
                 author: None,
+                source: None,
             })
             .unwrap();
 
@@ -1163,6 +1162,20 @@ mod tests {
         let (code, _) = send_raw_http(&state, "GET", "/health", &[], b"");
         assert_eq!(code, 503);
         state.active_connections.store(0, Ordering::Release);
+
+        // 10. POST /reader/run -> returns 202 Accepted immediately in the background
+        let (code, body) = send_raw_http(
+            &state,
+            "POST",
+            "/reader/run",
+            &[("Authorization", &bearer)],
+            b"{}",
+        );
+        assert_eq!(code, 202);
+        assert!(body.contains("started") || body.contains("already_running"));
+        while state.reader.is_running() {
+            thread::sleep(Duration::from_millis(5));
+        }
 
         // Best-effort cleanup of temporary test directory.
         let _ = std::fs::remove_dir_all(&tmp);

@@ -10,7 +10,6 @@ use kainote_protocol::{
 };
 use uuid::Uuid;
 
-use crate::bots::{default_bot_timeout, BotConfig, BotKind, BotRequest, SearchScope, SearchTool};
 use crate::config::AppConfig;
 use crate::exporter::{
     decode_grayscale_png, match_rect_to_anchor, render_annotated_crop_png_for_ai,
@@ -213,78 +212,6 @@ Rules:\n\
     p
 }
 
-/// Legacy Grok X briefing helper (kept until Phase 2 removes `feeds.rs`), routed through `bots::complete`.
-pub fn fetch_grok_x_digest(cfg: &AppConfig) -> Result<(String, String)> {
-    let bot = if let Some(configured) = cfg.bots.get("grok") {
-        configured.clone()
-    } else {
-        let api_key = cfg
-            .x_feed
-            .xai_api_key
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("XAI_API_KEY").ok())
-            .filter(|s| !s.trim().is_empty())
-            .context("XAI_API_KEY not set")?;
-        BotConfig {
-            kind: BotKind::Xai,
-            command: Vec::new(),
-            base_url: None,
-            model: Some(cfg.x_feed.model.clone()),
-            api_key: Some(api_key),
-            search: vec![SearchTool::X],
-            timeout: default_bot_timeout(),
-        }
-    };
-
-    let today = Utc::now().format("%b %d, %Y").to_string();
-    let topics = if cfg.x_feed.topics.is_empty() {
-        "Databases, distributed systems, AI research, and software engineering".to_string()
-    } else {
-        cfg.x_feed.topics.join("; ")
-    };
-    let accounts_clause = if cfg.x_feed.accounts.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\nPrioritize notable posts or threads from these accounts if active: {}.\n",
-            cfg.x_feed
-                .accounts
-                .iter()
-                .map(|a| format!("@{}", a.trim_start_matches('@')))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    };
-
-    let prompt = format!(
-        "Curate a crisp, high-signal reading digest from X (Twitter) from the past 24-48 hours for a systems/AI software engineer.\n\
-Focus topics: {topics}.{accounts_clause}\n\
-Format in clean Markdown for an e-ink tablet:\n\
-- Start with `# X Briefing — {today}`\n\
-- Group into 3-4 clear `##` sections by theme\n\
-- For each item (6-10 items total), include the author handle (`@handle`), a concise summary of the technical insight or thread, and why it matters."
-    );
-
-    let markdown = crate::bots::complete(
-        &bot,
-        &BotRequest {
-            system: "You are a sharp technical editor curating an e-ink daily X briefing for a senior systems & AI engineer.",
-            prompt: &prompt,
-            images: &[],
-            search: Some(SearchScope {
-                x: true,
-                web: false,
-            }),
-            max_output_tokens: 1800,
-        },
-    )
-    .context("xAI Grok digest bot call failed")?;
-
-    let title = format!("X Briefing — {today}");
-    Ok((title, markdown))
-}
-
 pub fn sanitize_margin_reply(raw: &str) -> String {
     raw.replace("**", "")
         .replace("```", "")
@@ -373,6 +300,7 @@ pub fn compute_reply_placement(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bots::{BotConfig, BotKind};
     use crate::store::Store;
     use kainote_protocol::{AgentReplyRequest, DocCategory, DocKind, PushDocRequest, StrokePoint};
 
@@ -388,7 +316,8 @@ mod tests {
         let pushed = store
             .push_doc(PushDocRequest {
                 title: "LSM-Tree Notes".into(),
-                category: DocCategory::Article,
+                category: DocCategory::Reading,
+                source: None,
                 kind: DocKind::Markdown,
                 content: "# LSM-Trees\n\nLeveled compaction bounds space amplification.\n".into(),
                 source_path: None,
@@ -526,7 +455,8 @@ mod tests {
         let pushed = store
             .push_doc(PushDocRequest {
                 title: "B-Trees & WAL".into(),
-                category: DocCategory::Article,
+                category: DocCategory::Reading,
+                source: None,
                 kind: DocKind::Markdown,
                 content: "# B-Trees\n\nWrite-ahead logging guarantees crash durability.\n".into(),
                 source_path: None,
@@ -665,6 +595,7 @@ mod tests {
             .push_doc(PushDocRequest {
                 title: "API Error Propagation".into(),
                 category: DocCategory::Plan,
+                source: None,
                 kind: DocKind::Markdown,
                 content: "# Test\n\nEnsure errors never masquerade as reply text.\n".into(),
                 source_path: None,

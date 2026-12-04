@@ -20,10 +20,9 @@ pub enum DocCategory {
     /// Plans, design docs, and notes pushed by coding/research agents.
     #[default]
     Plan,
-    /// Curated X / Twitter briefings fetched via Grok.
-    XFeed,
-    /// Articles, engineering blogs, and CS/DB/AI papers (arXiv, RSS, URLs).
-    Article,
+    /// Curated reading items (bookmarks, X brief, engineering blogs, arXiv papers).
+    #[serde(alias = "x_feed", alias = "article")]
+    Reading,
     /// Freeform dot-grid sketchpads.
     Sketch,
 }
@@ -32,8 +31,7 @@ impl DocCategory {
     pub fn badge(&self) -> &'static str {
         match self {
             DocCategory::Plan => "PLAN",
-            DocCategory::XFeed => "X FEED",
-            DocCategory::Article => "PAPER",
+            DocCategory::Reading => "READING",
             DocCategory::Sketch => "SKETCH",
         }
     }
@@ -41,8 +39,7 @@ impl DocCategory {
     pub fn tab_label(&self) -> &'static str {
         match self {
             DocCategory::Plan => "PLANS",
-            DocCategory::XFeed => "X FEED",
-            DocCategory::Article => "PAPERS & BLOGS",
+            DocCategory::Reading => "READING",
             DocCategory::Sketch => "SKETCH",
         }
     }
@@ -225,6 +222,8 @@ pub struct DocSummary {
     pub title: String,
     #[serde(default)]
     pub category: DocCategory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub kind: DocKind,
     pub status: DocStatus,
     pub page_count: usize,
@@ -454,6 +453,8 @@ pub struct PushDocRequest {
     pub title: String,
     #[serde(default)]
     pub category: DocCategory,
+    #[serde(default)]
+    pub source: Option<String>,
     pub kind: DocKind,
     pub content: String,
     pub source_path: Option<String>,
@@ -468,14 +469,6 @@ pub struct PushDocResponse {
     pub id: String,
     pub page_count: usize,
     pub summary: DocSummary,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FeedRefreshResult {
-    pub x_feed_added: usize,
-    pub papers_added: usize,
-    pub blogs_added: usize,
-    pub messages: Vec<String>,
 }
 
 /// Request from an unlimited Sketchpad asking AI to respond by drawing strokes directly on the canvas!
@@ -572,5 +565,51 @@ mod tests {
         let b = s.bounds().unwrap();
         assert!(b.x <= 98 && b.y <= 198);
         assert!(b.right() >= 152 && b.bottom() >= 242);
+    }
+
+    #[test]
+    fn doc_category_reading_aliases_and_serialization() {
+        let from_x: DocCategory = serde_json::from_str(r#""x_feed""#).unwrap();
+        let from_article: DocCategory = serde_json::from_str(r#""article""#).unwrap();
+        let from_reading: DocCategory = serde_json::from_str(r#""reading""#).unwrap();
+        assert_eq!(from_x, DocCategory::Reading);
+        assert_eq!(from_article, DocCategory::Reading);
+        assert_eq!(from_reading, DocCategory::Reading);
+        assert_eq!(
+            serde_json::to_string(&DocCategory::Reading).unwrap(),
+            r#""reading""#
+        );
+        assert_eq!(DocCategory::Reading.badge(), "READING");
+        assert_eq!(DocCategory::Reading.tab_label(), "READING");
+    }
+
+    #[test]
+    fn doc_summary_source_defaults_to_none_and_roundtrips() {
+        let legacy_json = r#"{
+            "id": "doc_1",
+            "title": "Legacy Article",
+            "category": "article",
+            "kind": "markdown",
+            "status": "unread",
+            "page_count": 3,
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-01T00:00:00Z",
+            "source_path": null,
+            "annotation_count": 0
+        }"#;
+        let parsed: DocSummary = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.category, DocCategory::Reading);
+        assert_eq!(parsed.source, None);
+
+        let serialized_none = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized_none.contains(r#""source":"#));
+
+        let mut with_source = parsed;
+        with_source.source = Some("X BOOKMARK".into());
+        let encoded = serde_json::to_string(&with_source).unwrap();
+        assert!(encoded.contains(r#""source":"X BOOKMARK""#));
+        let roundtripped: DocSummary = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(roundtripped.category, DocCategory::Reading);
+        assert_eq!(roundtripped.source.as_deref(), Some("X BOOKMARK"));
     }
 }

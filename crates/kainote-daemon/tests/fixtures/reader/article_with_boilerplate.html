@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <title>Tail-Aware Compaction in LSM Storage Engines</title>
+  <link rel="canonical" href="/blog/2026/lsm-compaction"/>
+  <meta name="author" content="Marc Brooker"/>
+  <meta property="article:published_time" content="2026-11-28T09:00:00Z"/>
+  <style>
+    body { font-family: Georgia, serif; }
+    .cookie-consent { position: fixed; bottom: 0; }
+  </style>
+  <script>
+    if (window.latency < 5 && window.qps > 1000) {
+      console.log("<div>ignored script</div>");
+    }
+  </script>
+</head>
+<body class="post-page has-sidebar">
+  <nav class="site-nav">
+    <a href="/">Home</a> | <a href="/archive">Archive</a> | <a href="/about">About</a>
+  </nav>
+
+  <div class="cookie-consent" role="dialog" aria-label="Cookie consent">
+    <p>We use cookies for analytics. Accept all cookies to continue.</p>
+    <button>Accept all cookies</button>
+  </div>
+
+  <article class="post-article">
+    <header class="post-header">
+      <h1>Tail-Aware Compaction in LSM Storage Engines</h1>
+    </header>
+
+    <p>Keeping read latency predictable requires p99 < 5ms even while background merges saturate NVMe bandwidth.</p>
+
+    <div class="shared-memory">
+      <p>Each compaction worker pins a shared-memory arena so SSTable block builders avoid allocator contention.</p>
+    </div>
+
+    <div class="thread-content">
+      <p>Foreground thread-content readers never block on L0 flushes.</p>
+    </div>
+
+    <p>Merge pass complexity stays <span class="katex"><annotation encoding="application/x-tex">O(N \log N)</annotation><span class="katex-html">O(N log N)</span></span> across sorted runs.</p>
+
+    <figure>
+      <img src="/img/lsm_compaction.png" width="800" height="450" alt="LSM levels"/>
+      <figcaption>LSM tree levels</figcaption>
+    </figure>
+
+    <img src="/ads/pixel.gif" width="1" height="1" alt="tracker"/>
+
+    <ul>
+      <li>Tiered L0 ingestion
+        <ul>
+          <li>Sub-compaction shard A</li>
+          <li>Sub-compaction shard B</li>
+        </ul>
+      </li>
+      <li>Leveled L2+ layout</li>
+    </ul>
+
+    <table>
+      <thead>
+        <tr><th>Level</th><th>Size</th><th>p99</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>L0</td><td>64 MB</td><td>1.2 ms</td></tr>
+        <tr><td>L1</td><td>640 MB</td><td>4.4 ms</td></tr>
+      </tbody>
+    </table>
+
+    <div class="code-header">compaction.rs</div>
+    <pre><code class="language-rust">fn schedule_compaction(pending_bytes: u64) -> bool {
+    pending_bytes >= 64 * 1024 * 1024
+}
+</code></pre>
+
+    <div class="share-buttons">
+      <a href="https://x.com/intent/tweet">Share on X</a>
+    </div>
+
+    <section id="newsletter-signup">
+      <h3>Subscribe to our weekly newsletter</h3>
+      <form><input type="email"/></form>
+    </section>
+
+    <div class="related-posts">
+      <h3>Related Posts</h3>
+      <ul><li>WAL Group Commit</li></ul>
+    </div>
+
+    <div id="comments">
+      <h3>Leave a comment</h3>
+      <p>Great post!</p>
+    </div>
+  </article>
+
+  <footer>
+    <p>Copyright 2026</p>
+  </footer>
+</body>
+</html>

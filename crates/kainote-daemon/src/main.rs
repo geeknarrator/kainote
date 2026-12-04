@@ -3,10 +3,10 @@ mod backup;
 mod bots;
 mod config;
 mod exporter;
-mod feeds;
 mod net;
 mod paginator;
 mod proc;
+mod reader;
 mod server;
 mod service;
 mod sketch_ai;
@@ -22,15 +22,15 @@ use clap::{Parser, Subcommand, ValueEnum};
 use kainote_protocol::{AgentReplyRequest, DocCategory, DocKind, PushDocRequest, DEFAULT_PORT};
 
 use crate::config::AppConfig;
-use crate::feeds::{fetch_url_as_markdown, refresh_all_feeds};
+use crate::reader::extract::fetch_url_as_markdown;
+use crate::reader::{format_reader_status, run_reader_pipeline, ReaderRunOptions};
 use crate::service::{install_launchd_service, uninstall_launchd_service};
 use crate::store::Store;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CategoryArg {
     Plan,
-    XFeed,
-    Article,
+    Reading,
     Sketch,
 }
 
@@ -38,8 +38,7 @@ impl From<CategoryArg> for DocCategory {
     fn from(c: CategoryArg) -> Self {
         match c {
             CategoryArg::Plan => DocCategory::Plan,
-            CategoryArg::XFeed => DocCategory::XFeed,
-            CategoryArg::Article => DocCategory::Article,
+            CategoryArg::Reading => DocCategory::Reading,
             CategoryArg::Sketch => DocCategory::Sketch,
         }
     }
@@ -48,10 +47,10 @@ impl From<CategoryArg> for DocCategory {
 #[derive(Parser)]
 #[command(
     name = "kainote-daemon",
-    about = "Companion daemon & agent CLI for Kainote (reMarkable 1 reading, X feed, papers & inline AI replies)"
+    about = "Companion daemon & agent CLI for Kainote (reMarkable 1 reader, plans & inline AI replies)"
 )]
 struct Cli {
-    /// Directory where documents, config.toml, inbox/, and exported notes live (default: ~/.kainote)
+    /// Directory where documents, config.toml, reader/, and exported notes live (default: ~/.kainote)
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
 
@@ -60,8 +59,26 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum ReaderCommand {
+    /// Run the reader pipeline once (collect, dedupe, triage, expand, keep-or-condense, verify, push)
+    Run {
+        /// Run only the matching source name or type (rss, arxiv, search, x_bookmarks, x_timeline)
+        #[arg(long)]
+        source: Option<String>,
+        /// Override per-source candidate limit
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Print candidates, triage verdicts, and the first rendered article to stdout without pushing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show configured sources, last runs, next due times, and recent outcomes
+    Status,
+}
+
+#[derive(Subcommand)]
 enum Command {
-    /// Start the HTTP companion daemon (also watches ~/.kainote/inbox/ and refreshes feeds)
+    /// Start the HTTP companion daemon and background reader scheduler
     Serve {
         /// Address to listen on (0.0.0.0:8787 allows Wi-Fi & USB Ethernet connections from rM1)
         #[arg(long, default_value_t = format!("0.0.0.0:{DEFAULT_PORT}"))]
@@ -69,7 +86,7 @@ enum Command {
         /// Optional bearer token (or set KAINOTE_TOKEN)
         #[arg(long)]
         token: Option<String>,
-        /// Seed sample Plan, X Briefing, Paper, and Sketchpad if the inbox is empty
+        /// Seed sample Plan, Reading items, and Sketchpad if the inbox is empty
         #[arg(long)]
         seed_demo: bool,
     },
@@ -80,7 +97,7 @@ enum Command {
         /// Title displayed in the reMarkable inbox
         #[arg(long)]
         title: Option<String>,
-        /// Inbox category tab (plan, x-feed, article, sketch)
+        /// Inbox category tab (plan, reading, sketch)
         #[arg(long, value_enum)]
         category: Option<CategoryArg>,
         /// Force plain text rendering
@@ -89,18 +106,17 @@ enum Command {
         /// Create a blank dot-grid sketchpad page
         #[arg(long)]
         sketch: bool,
-        /// Optional author/source label
+        /// Optional author label
         #[arg(long)]
         author: Option<String>,
+        /// Optional row source badge (e.g. "ARXIV", "BLOG")
+        #[arg(long)]
+        badge: Option<String>,
     },
-    /// Pull fresh X Feed briefing (via Grok) + arXiv DB/AI/SE papers + RSS engineering blogs
-    SyncFeeds {
-        /// Only fetch the Grok X Feed briefing
-        #[arg(long)]
-        x_only: bool,
-        /// Only fetch arXiv papers and RSS engineering blogs
-        #[arg(long)]
-        papers_only: bool,
+    /// Run or inspect the reader pipeline
+    Reader {
+        #[command(subcommand)]
+        cmd: ReaderCommand,
     },
     /// List documents in the inbox and their status
     List {
@@ -194,6 +210,7 @@ fn main() -> Result<()> {
             text,
             sketch,
             author,
+            badge,
         } => {
             let (content, source_path, source_url, default_title, default_cat, kind) = if sketch {
                 (
@@ -215,7 +232,7 @@ fn main() -> Result<()> {
                         None,
                         Some(src),
                         fetched_title,
-                        DocCategory::Article,
+                        DocCategory::Reading,
                         DocKind::Markdown,
                     )
                 } else if src == "-" {
@@ -267,49 +284,81 @@ fn main() -> Result<()> {
                 source_path,
                 source_url,
                 author,
+                source: badge,
             })?;
+            let row_badge = resp
+                .summary
+                .source
+                .as_deref()
+                .unwrap_or_else(|| resp.summary.category.badge());
             println!(
                 "Pushed `{}` [{}] ({} page{}) -> id: {}",
                 resp.summary.title,
-                resp.summary.category.badge(),
+                row_badge,
                 resp.page_count,
                 if resp.page_count == 1 { "" } else { "s" },
                 resp.id
             );
             Ok(())
         }
-        Command::SyncFeeds {
-            x_only,
-            papers_only,
-        } => {
-            let res = refresh_all_feeds(&store, &cfg, x_only, papers_only)?;
-            for m in &res.messages {
-                println!("{m}");
+        Command::Reader { cmd } => match cmd {
+            ReaderCommand::Run {
+                source,
+                limit,
+                dry_run,
+            } => {
+                let opts = ReaderRunOptions {
+                    source_filter: source,
+                    limit_override: limit,
+                    force_all_due: true,
+                    dry_run,
+                };
+                let rep = run_reader_pipeline(&store, &data_dir, &opts)?;
+                if let Some(dry_out) = &rep.dry_run_output {
+                    print!("{dry_out}");
+                } else {
+                    for note in &rep.notes {
+                        println!("[reader] {note}");
+                    }
+                    for o in &rep.outcomes {
+                        println!(
+                            "[reader] {} [{}] -> {} ({} pages, {})",
+                            o.title, o.source, o.path, o.pages, o.reason
+                        );
+                    }
+                    println!(
+                        "Reader run complete: {} article(s) pushed ({} unseen candidates across {} source(s)).",
+                        rep.pushed_docs.len(),
+                        rep.candidates_unseen,
+                        rep.sources_checked
+                    );
+                }
+                Ok(())
             }
-            println!(
-                "Sync complete: {} X briefings, {} arXiv papers, {} blog posts added.",
-                res.x_feed_added, res.papers_added, res.blogs_added
-            );
-            Ok(())
-        }
+            ReaderCommand::Status => {
+                print!("{}", format_reader_status(&data_dir)?);
+                Ok(())
+            }
+        },
         Command::List { json } => {
             let docs = store.list_docs()?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&docs)?);
             } else if docs.is_empty() {
                 println!(
-                    "Inbox is empty. Run `kainote-daemon demo`, `kainote-daemon sync-feeds`, or `kainote-daemon push <file-or-url>`."
+                    "Inbox is empty. Run `kainote-daemon demo`, `kainote-daemon reader run`, or `kainote-daemon push <file-or-url>`."
                 );
             } else {
                 println!(
-                    "{:<10} {:<8} {:<8} {:<5} {:<7} TITLE",
-                    "ID", "TAB", "STATUS", "PGS", "REPLIES"
+                    "{:<10} {:<12} {:<8} {:<5} {:<7} TITLE",
+                    "ID", "BADGE", "STATUS", "PGS", "REPLIES"
                 );
                 for d in docs {
+                    let badge = d.source.as_deref().unwrap_or_else(|| d.category.badge());
                     println!(
-                        "{:<10} {:<8} {:<8} {:<5} {:<7} {}",
+                        "{:<10} {:<12} {:<8} {:<5} {:<7} {}",
                         d.id,
-                        d.category.badge(),
+                        badge,
                         d.status.label(),
                         d.page_count,
                         d.reply_count,

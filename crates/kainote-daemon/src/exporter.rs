@@ -652,7 +652,7 @@ mod tests {
         let md = "# LSM-Tree Compaction\n\nLeveled compaction minimizes space amplification at the cost of write amplification.\n\nTiered compaction optimizes write throughput.\n";
         let rendered = render_document(
             "LSM-Tree Compaction",
-            DocCategory::Article,
+            DocCategory::Reading,
             DocKind::Markdown,
             md,
             Some("lsm.md"),
@@ -667,7 +667,8 @@ mod tests {
             summary: DocSummary {
                 id: "doc1".into(),
                 title: "LSM-Tree Compaction".into(),
-                category: DocCategory::Article,
+                category: DocCategory::Reading,
+                source: None,
                 kind: DocKind::Markdown,
                 status: DocStatus::Unread,
                 page_count: 1,
