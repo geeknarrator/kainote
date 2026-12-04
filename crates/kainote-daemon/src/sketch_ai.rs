@@ -12,10 +12,8 @@ use kainote_protocol::{
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::ai::{
-    compute_reply_placement, parse_qa_reply, resolve_cli_job, run_cli_job, sanitize_margin_reply,
-    AsyncCliJob,
-};
+use crate::ai::{compute_reply_placement, parse_qa_reply, sanitize_margin_reply};
+use crate::bots::{BotConfig, BotRequest};
 use crate::config::AppConfig;
 
 /// Logical coordinate grid exposed to the AI (`0..1000` x `0..1300`).
@@ -1702,16 +1700,21 @@ fn glyph_polylines(ch: char) -> Vec<&'static [(f32, f32)]> {
     }
 }
 
-pub enum SketchOutcome {
-    Immediate(Vec<Stroke>),
-    Async { task_id: String, job: AsyncCliJob },
+pub struct PreparedSketchAsk {
+    pub task_id: String,
+    pub bot: BotConfig,
+    pub badge: String,
+    pub png_bytes: Vec<u8>,
+    pub prompt: String,
 }
 
 pub fn prepare_sketch_ask(
     cfg: &AppConfig,
     data_dir: &Path,
     req: &SketchAskRequest,
-) -> Result<SketchOutcome> {
+) -> Result<PreparedSketchAsk> {
+    let bot = cfg.bot(&cfg.sketch)?.clone();
+    let badge = cfg.sketch.trim().to_ascii_uppercase();
     let png_bytes = render_sketch_vision_png(req)?;
     let tid = Uuid::new_v4().to_string()[..8].to_string();
     let tasks_dir = data_dir.join("sketch_tasks");
@@ -1719,49 +1722,47 @@ pub fn prepare_sketch_ask(
     let png_path = tasks_dir.join(format!("{tid}.png"));
     fs::write(&png_path, &png_bytes)?;
 
-    let pref = cfg.reply.provider.to_ascii_lowercase();
-    if pref == "mock" {
-        let mock_json = r#"{"draw":[{"op":"circle","cx":500,"cy":650,"r":45,"width":4.2},{"op":"text","x":455,"y":730,"text":"OK!","size":28}]}"#;
-        let strokes = parse_sketch_ai_strokes(mock_json, req)?;
-        return Ok(SketchOutcome::Immediate(strokes));
-    }
-
     let prompt = build_sketch_prompt(req);
-    if let Some(job) = resolve_cli_job(
-        cfg,
-        &pref,
-        &png_path,
-        png_bytes,
-        &prompt,
-        "Sketchpad canvas",
-    ) {
-        // Persist initial in-progress task file
-        let init_status = SketchTaskStatus {
-            task_id: tid.clone(),
-            done: false,
-            ai_strokes: Vec::new(),
-            reply: None,
-            error: None,
-        };
-        crate::store::atomic_write(
-            &tasks_dir.join(format!("{tid}.json")),
-            serde_json::to_string_pretty(&init_status)?.as_bytes(),
-        )?;
-        return Ok(SketchOutcome::Async { task_id: tid, job });
-    }
+    let init_status = SketchTaskStatus {
+        task_id: tid.clone(),
+        done: false,
+        ai_strokes: Vec::new(),
+        reply: None,
+        error: None,
+    };
+    crate::store::atomic_write(
+        &tasks_dir.join(format!("{tid}.json")),
+        serde_json::to_string_pretty(&init_status)?.as_bytes(),
+    )?;
 
-    bail!("no AI CLI/provider available for Sketchpad; run `kainote-daemon set-agent claude-cli`")
+    Ok(PreparedSketchAsk {
+        task_id: tid,
+        bot,
+        badge,
+        png_bytes,
+        prompt,
+    })
 }
 
-pub fn execute_async_sketch_job(
+pub fn execute_sketch_job(
     tasks_dir: &Path,
-    task_id: &str,
-    job: &AsyncCliJob,
+    job: &PreparedSketchAsk,
     req: &SketchAskRequest,
 ) -> SketchTaskStatus {
+    let task_id = &job.task_id;
     let badge = &job.badge;
     println!("[sketch-ai] evaluating task={task_id} via {badge}...");
-    let status = match run_cli_job(job) {
+    let call_res = crate::bots::complete(
+        &job.bot,
+        &BotRequest {
+            system: "",
+            prompt: &job.prompt,
+            images: std::slice::from_ref(&job.png_bytes),
+            search: None,
+            max_output_tokens: 900,
+        },
+    );
+    let status = match call_res {
         Ok(raw) => match parse_sketch_ai_output(&raw, req, badge) {
             Ok(parsed) => {
                 if let Some(ref rep) = parsed.reply {
@@ -1796,18 +1797,19 @@ pub fn execute_async_sketch_job(
             }
         },
         Err(e) => {
-            eprintln!("[sketch-ai] CLI error task={task_id}: {e:#}");
+            eprintln!("[sketch-ai] bot error task={task_id}: {e:#}");
             SketchTaskStatus {
                 task_id: task_id.to_string(),
                 done: true,
                 ai_strokes: Vec::new(),
                 reply: None,
-                error: Some(format!("AI CLI error: {e}")),
+                error: Some(format!("AI bot error: {e}")),
             }
         }
     };
 
     if let Ok(json) = serde_json::to_string_pretty(&status) {
+        // Best-effort status file update; caller also receives `status` directly.
         let _ =
             crate::store::atomic_write(&tasks_dir.join(format!("{task_id}.json")), json.as_bytes());
     }

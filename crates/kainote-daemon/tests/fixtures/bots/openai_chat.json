@@ -1,0 +1,21 @@
+{
+  "id": "chatcmpl-01FixtureOpenai",
+  "object": "chat.completion",
+  "created": 1764800000,
+  "model": "gemini-2.5-flash",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Q: Fence pointers vs Bloom filters?\nA: Fence pointers narrow the SSTable block range; Bloom filters skip SSTables that lack the key."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 310,
+    "completion_tokens": 31,
+    "total_tokens": 341
+  }
+}

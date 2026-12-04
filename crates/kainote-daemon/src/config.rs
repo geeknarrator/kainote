@@ -1,11 +1,18 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use kainote_protocol::auth::hex_encode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::bots::{default_bot_timeout, BotConfig, BotKind, SearchTool};
+
+const CONFIG_HEADER: &str = "# Kainote Companion Daemon Configuration\n\
+# Bots are defined once under [bots.<name>]; roles (`reply`, `sketch`) refer to a bot by name.\n\
+# Set `reply = \"\"` to queue margin questions without calling any bot.\n\n";
 
 fn default_backups_enabled() -> bool {
     true
@@ -17,6 +24,42 @@ fn default_backup_vault_dir() -> String {
 
 fn default_backup_retention_days() -> u64 {
     7
+}
+
+fn default_reply_bot() -> String {
+    "claude".into()
+}
+
+fn default_sketch_bot() -> String {
+    "claude".into()
+}
+
+fn default_reply_max_words() -> usize {
+    60
+}
+
+pub fn default_claude_bot() -> BotConfig {
+    BotConfig {
+        kind: BotKind::Cli,
+        command: vec![
+            "claude".into(),
+            "-p".into(),
+            "--tools".into(),
+            "".into(),
+            "--no-session-persistence".into(),
+        ],
+        base_url: None,
+        model: None,
+        api_key: None,
+        search: Vec::new(),
+        timeout: default_bot_timeout(),
+    }
+}
+
+fn default_bots() -> BTreeMap<String, BotConfig> {
+    let mut map = BTreeMap::new();
+    map.insert("claude".into(), default_claude_bot());
+    map
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,7 +76,18 @@ pub struct AppConfig {
     /// Days to retain rolling `.tar.gz` snapshots and transient task artifacts.
     #[serde(default = "default_backup_retention_days")]
     pub backup_retention_days: u64,
-    pub reply: ReplyConfig,
+    /// Bot name in `bots` for inline margin replies (`""` queues PendingQuestion without calling any bot).
+    #[serde(default = "default_reply_bot")]
+    pub reply: String,
+    /// Bot name in `bots` for Sketchpad asks.
+    #[serde(default = "default_sketch_bot")]
+    pub sketch: String,
+    /// Target maximum word count so margin replies stay concise on e-ink.
+    #[serde(default = "default_reply_max_words")]
+    pub reply_max_words: usize,
+    /// Named bot definitions (`cli`, `anthropic`, `xai`, `openai`).
+    #[serde(default = "default_bots")]
+    pub bots: BTreeMap<String, BotConfig>,
     pub x_feed: XFeedConfig,
     pub papers_and_blogs: PapersAndBlogsConfig,
     pub inbox_watch: InboxWatchConfig,
@@ -41,38 +95,7 @@ pub struct AppConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct ReplyConfig {
-    /// How handwritten questions are answered (hot-reloaded live from ~/.kainote/config.toml!):
-    /// - "auto": uses custom `command` -> API key -> local `claude` CLI -> `gemini` CLI -> `codex` CLI -> queue.
-    /// - "claude-cli": uses your local logged-in `claude` CLI (zero API keys; optional `cli_model`).
-    /// - "gemini-cli": uses your local logged-in `gemini` CLI (zero API keys; optional `cli_model`).
-    /// - "codex-cli": uses your local logged-in `codex` CLI (zero API keys; optional `cli_model`).
-    /// - "command": runs any custom shell command (`reply.command`) with $KAINOTE_CROP_PATH and $KAINOTE_PROMPT.
-    /// - "claude" / "gemini": direct REST API call using `claude_api_key` / `gemini_api_key`.
-    /// - "agent": pure queue mode (`~/.kainote/questions/pending/`) for Antigravity or external agents.
-    /// - "mock": instant local echo reply for offline simulator testing.
-    pub provider: String,
-    /// Optional model override passed to local CLI agents (e.g. "sonnet", "haiku", "opus", "gemini-2.5-pro").
-    pub cli_model: Option<String>,
-    /// Optional local CLI command when `provider = "command"` (uses your existing CLI login, zero API keys).
-    /// Receives env vars: KAINOTE_CROP_PATH (PNG path), KAINOTE_PROMPT (full prompt), KAINOTE_CONTEXT (anchored paragraph).
-    /// Example (Claude Code CLI): "claude -p \"$KAINOTE_PROMPT (inspect image: $KAINOTE_CROP_PATH)\""
-    /// Example (Gemini CLI):      "gemini -p \"$KAINOTE_PROMPT @$KAINOTE_CROP_PATH\""
-    pub command: Option<String>,
-    /// Badge shown on comment cards when using `provider = "command"`.
-    pub command_badge: String,
-    pub claude_api_key: Option<String>,
-    pub claude_model: String,
-    pub gemini_api_key: Option<String>,
-    pub gemini_model: String,
-    /// Target maximum word count so replies stay concise and readable on e-ink.
-    pub max_words: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
 pub struct XFeedConfig {
-    /// Optional built-in Grok API fetcher (leave disabled / keyless if your own Grok agent pushes to `~/.kainote/inbox/x_feed/` or `POST /docs`).
     pub enabled: bool,
     pub xai_api_key: Option<String>,
     pub model: String,
@@ -84,7 +107,6 @@ pub struct XFeedConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PapersAndBlogsConfig {
-    /// Free public feeds (arXiv + RSS/Atom blogs) — zero API keys required!
     pub enabled: bool,
     pub refresh_minutes: u64,
     pub arxiv_categories: Vec<String>,
@@ -103,24 +125,7 @@ pub struct RssFeedSource {
 #[serde(default)]
 pub struct InboxWatchConfig {
     pub enabled: bool,
-    /// Optional override directory; defaults to `<data_dir>/inbox` (with subfolders `plans/`, `x_feed/`, `articles/`).
     pub dir: Option<PathBuf>,
-}
-
-impl Default for ReplyConfig {
-    fn default() -> Self {
-        Self {
-            provider: "auto".into(),
-            cli_model: None,
-            command: None,
-            command_badge: "AGENT".into(),
-            claude_api_key: None,
-            claude_model: "claude-sonnet-4-5".into(),
-            gemini_api_key: None,
-            gemini_model: "gemini-2.5-flash".into(),
-            max_words: 60,
-        }
-    }
 }
 
 impl Default for XFeedConfig {
@@ -199,12 +204,298 @@ impl Default for AppConfig {
             backups_enabled: default_backups_enabled(),
             backup_vault_dir: default_backup_vault_dir(),
             backup_retention_days: default_backup_retention_days(),
-            reply: ReplyConfig::default(),
+            reply: default_reply_bot(),
+            sketch: default_sketch_bot(),
+            reply_max_words: default_reply_max_words(),
+            bots: default_bots(),
             x_feed: XFeedConfig::default(),
             papers_and_blogs: PapersAndBlogsConfig::default(),
             inbox_watch: InboxWatchConfig::default(),
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct LegacyReplyConfig {
+    provider: String,
+    cli_model: Option<String>,
+    command: Option<String>,
+    claude_api_key: Option<String>,
+    claude_model: String,
+    gemini_api_key: Option<String>,
+    gemini_model: String,
+    max_words: usize,
+}
+
+impl Default for LegacyReplyConfig {
+    fn default() -> Self {
+        Self {
+            provider: "auto".into(),
+            cli_model: None,
+            command: None,
+            claude_api_key: None,
+            claude_model: "claude-sonnet-4-5".into(),
+            gemini_api_key: None,
+            gemini_model: "gemini-2.5-flash".into(),
+            max_words: default_reply_max_words(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct LegacyAppConfig {
+    auth_token: Option<String>,
+    #[serde(default = "default_backups_enabled")]
+    backups_enabled: bool,
+    #[serde(default = "default_backup_vault_dir")]
+    backup_vault_dir: String,
+    #[serde(default = "default_backup_retention_days")]
+    backup_retention_days: u64,
+    reply: LegacyReplyConfig,
+    bots: BTreeMap<String, BotConfig>,
+    x_feed: XFeedConfig,
+    papers_and_blogs: PapersAndBlogsConfig,
+    inbox_watch: InboxWatchConfig,
+}
+
+impl Default for LegacyAppConfig {
+    fn default() -> Self {
+        Self {
+            auth_token: None,
+            backups_enabled: default_backups_enabled(),
+            backup_vault_dir: default_backup_vault_dir(),
+            backup_retention_days: default_backup_retention_days(),
+            reply: LegacyReplyConfig::default(),
+            bots: BTreeMap::new(),
+            x_feed: XFeedConfig::default(),
+            papers_and_blogs: PapersAndBlogsConfig::default(),
+            inbox_watch: InboxWatchConfig::default(),
+        }
+    }
+}
+
+pub fn migrate_legacy(config_path: &Path, raw: &str) -> Result<Option<String>> {
+    let val: toml::Value = toml::from_str(raw)
+        .with_context(|| format!("failed to parse TOML in {}", config_path.display()))?;
+    if !val.get("reply").is_some_and(|v| v.is_table()) {
+        return Ok(None);
+    }
+
+    let mut bak_os = config_path.as_os_str().to_os_string();
+    bak_os.push(".bak");
+    let bak_path = PathBuf::from(bak_os);
+    write_config_0600(&bak_path, raw)
+        .with_context(|| format!("failed writing legacy backup {}", bak_path.display()))?;
+
+    let legacy: LegacyAppConfig = toml::from_str(raw).with_context(|| {
+        format!(
+            "failed deserializing legacy config {}",
+            config_path.display()
+        )
+    })?;
+
+    let cli_model = legacy
+        .reply
+        .cli_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cmd_str = legacy
+        .reply
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let claude_key = legacy
+        .reply
+        .claude_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let gemini_key = legacy
+        .reply
+        .gemini_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let raw_pref = legacy.reply.provider.trim().to_ascii_lowercase();
+    let effective = if raw_pref == "auto" {
+        if cmd_str.is_some() {
+            "command"
+        } else if claude_key.is_some() {
+            "claude"
+        } else if gemini_key.is_some() {
+            "gemini"
+        } else {
+            "claude-cli"
+        }
+    } else {
+        raw_pref.as_str()
+    };
+
+    let mut bots = legacy.bots;
+    let (reply_role, sketch_role): (String, String) = match effective {
+        "gemini-cli" => {
+            let mut command = vec!["gemini".into(), "-p".into()];
+            if let Some(m) = cli_model {
+                command.push("-m".into());
+                command.push(m.into());
+            }
+            bots.insert(
+                "gemini".into(),
+                BotConfig {
+                    kind: BotKind::Cli,
+                    command,
+                    base_url: None,
+                    model: None,
+                    api_key: None,
+                    search: Vec::new(),
+                    timeout: default_bot_timeout(),
+                },
+            );
+            ("gemini".into(), "gemini".into())
+        }
+        "codex-cli" => {
+            let mut command = vec![
+                "codex".into(),
+                "exec".into(),
+                "--sandbox".into(),
+                "read-only".into(),
+                "--skip-git-repo-check".into(),
+            ];
+            if let Some(m) = cli_model {
+                command.push("-m".into());
+                command.push(m.into());
+            }
+            bots.insert(
+                "codex".into(),
+                BotConfig {
+                    kind: BotKind::Cli,
+                    command,
+                    base_url: None,
+                    model: None,
+                    api_key: None,
+                    search: Vec::new(),
+                    timeout: default_bot_timeout(),
+                },
+            );
+            ("codex".into(), "codex".into())
+        }
+        "command" => {
+            let cmd = cmd_str
+                .context("legacy [reply] provider = \"command\" is missing `command` string")?;
+            bots.insert(
+                "command".into(),
+                BotConfig {
+                    kind: BotKind::Cli,
+                    command: vec!["sh".into(), "-c".into(), cmd.into()],
+                    base_url: None,
+                    model: None,
+                    api_key: None,
+                    search: Vec::new(),
+                    timeout: default_bot_timeout(),
+                },
+            );
+            ("command".into(), "command".into())
+        }
+        "claude" => {
+            bots.insert(
+                "claude_api".into(),
+                BotConfig {
+                    kind: BotKind::Anthropic,
+                    command: Vec::new(),
+                    base_url: None,
+                    model: Some(legacy.reply.claude_model),
+                    api_key: Some(
+                        claude_key
+                            .map(str::to_string)
+                            .unwrap_or_else(|| "env:ANTHROPIC_API_KEY".into()),
+                    ),
+                    search: Vec::new(),
+                    timeout: default_bot_timeout(),
+                },
+            );
+            ("claude_api".into(), "claude_api".into())
+        }
+        "gemini" => {
+            bots.insert(
+                "gemini_api".into(),
+                BotConfig {
+                    kind: BotKind::Openai,
+                    command: Vec::new(),
+                    base_url: Some(
+                        "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+                    ),
+                    model: Some(legacy.reply.gemini_model),
+                    api_key: Some(
+                        gemini_key
+                            .map(str::to_string)
+                            .unwrap_or_else(|| "env:GEMINI_API_KEY".into()),
+                    ),
+                    search: Vec::new(),
+                    timeout: default_bot_timeout(),
+                },
+            );
+            ("gemini_api".into(), "gemini_api".into())
+        }
+        "agent" => {
+            bots.entry("claude".into())
+                .or_insert_with(default_claude_bot);
+            (String::new(), "claude".into())
+        }
+        _ => {
+            let mut bot = default_claude_bot();
+            if let Some(m) = cli_model {
+                bot.command.push("--model".into());
+                bot.command.push(m.into());
+            }
+            bots.insert("claude".into(), bot);
+            ("claude".into(), "claude".into())
+        }
+    };
+
+    if let Some(xkey) = legacy
+        .x_feed
+        .xai_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        bots.insert(
+            "grok".into(),
+            BotConfig {
+                kind: BotKind::Xai,
+                command: Vec::new(),
+                base_url: None,
+                model: Some(legacy.x_feed.model.clone()),
+                api_key: Some(xkey.to_string()),
+                search: vec![SearchTool::X, SearchTool::Web],
+                timeout: default_bot_timeout(),
+            },
+        );
+    }
+
+    let migrated = AppConfig {
+        auth_token: legacy.auth_token,
+        backups_enabled: legacy.backups_enabled,
+        backup_vault_dir: legacy.backup_vault_dir,
+        backup_retention_days: legacy.backup_retention_days,
+        reply: reply_role,
+        sketch: sketch_role,
+        reply_max_words: legacy.reply.max_words,
+        bots,
+        x_feed: legacy.x_feed,
+        papers_and_blogs: legacy.papers_and_blogs,
+        inbox_watch: legacy.inbox_watch,
+    };
+
+    let body = toml::to_string_pretty(&migrated)?;
+    let full_toml = format!("{CONFIG_HEADER}{body}");
+    write_config_0600(config_path, &full_toml)?;
+    Ok(Some(full_toml))
 }
 
 pub fn generate_secret_hex() -> String {
@@ -240,8 +531,12 @@ fn write_config_0600(path: &Path, contents: &str) -> Result<()> {
     if !parent.as_os_str().is_empty() {
         fs::create_dir_all(parent)?;
     }
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| "config.toml".into());
     let nonce = &Uuid::new_v4().to_string()[..8];
-    let tmp_path = parent.join(format!(".tmp.config.toml.{nonce}"));
+    let tmp_path = parent.join(format!(".tmp.{fname}.{nonce}"));
 
     let res = (|| -> Result<()> {
         let mut file = fs::File::create(&tmp_path)
@@ -269,12 +564,23 @@ fn write_config_0600(path: &Path, contents: &str) -> Result<()> {
     })();
 
     if res.is_err() {
+        // Best-effort removal of unrenamed temp file after a write failure.
         let _ = fs::remove_file(&tmp_path);
     }
     res
 }
 
 impl AppConfig {
+    pub fn bot<'a>(&'a self, name: &str) -> Result<&'a BotConfig> {
+        let key = name.trim();
+        if key.is_empty() {
+            bail!("bot name is empty");
+        }
+        self.bots
+            .get(key)
+            .with_context(|| format!("bot `{key}` is not configured under [bots]"))
+    }
+
     pub fn load_or_create(data_dir: &Path) -> Result<Self> {
         let path = data_dir.join("config.toml");
         if !path.exists() {
@@ -283,22 +589,20 @@ impl AppConfig {
                 auth_token: Some(generate_secret_hex()),
                 ..Self::default()
             };
-            let header = "# Kainote Companion Daemon Configuration\n\
-# Zero API keys required! By default:\n\
-#   - Agents drop Markdown into ~/.kainote/inbox/{plans,x_feed,articles}/ or POST /docs\n\
-#   - Public arXiv + RSS engineering blogs sync automatically without keys\n\
-#   - Margin notes queue for your independent agents (`provider = \"agent\"`), OR set `provider = \"command\"`\n\
-#     with your already-logged-in local `claude` / `gemini` CLI.\n\n";
             let body = toml::to_string_pretty(&default_cfg)?;
-            write_config_0600(&path, &format!("{header}{body}"))?;
+            write_config_0600(&path, &format!("{CONFIG_HEADER}{body}"))?;
             return Ok(default_cfg);
         }
 
         tighten_permissions_0600(&path)?;
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let mut cfg: Self =
-            toml::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))?;
+        let effective_raw = match migrate_legacy(&path, &raw)? {
+            Some(migrated_toml) => migrated_toml,
+            None => raw,
+        };
+        let mut cfg: Self = toml::from_str(&effective_raw)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
 
         let missing_secret = cfg
             .auth_token
@@ -316,11 +620,8 @@ impl AppConfig {
     pub fn save(&self, data_dir: &Path) -> Result<()> {
         let path = data_dir.join("config.toml");
         fs::create_dir_all(data_dir)?;
-        let header = "# Kainote Companion Daemon Configuration\n\
-# Hot-reloaded on every [ASK AI] — edit [reply] or run `kainote-daemon set-agent <provider>`.\n\
-# Providers: auto | claude-cli | gemini-cli | codex-cli | command | claude | gemini | agent | mock\n\n";
         let body = toml::to_string_pretty(self)?;
-        write_config_0600(&path, &format!("{header}{body}"))
+        write_config_0600(&path, &format!("{CONFIG_HEADER}{body}"))
     }
 
     pub fn resolved_vault_dir(&self) -> PathBuf {
@@ -333,33 +634,6 @@ impl AppConfig {
         } else {
             PathBuf::from(raw)
         }
-    }
-
-    pub fn claude_key(&self) -> Option<String> {
-        self.reply
-            .claude_api_key
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
-            .filter(|s| !s.trim().is_empty())
-    }
-
-    pub fn gemini_key(&self) -> Option<String> {
-        self.reply
-            .gemini_api_key
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("GEMINI_API_KEY").ok())
-            .filter(|s| !s.trim().is_empty())
-    }
-
-    pub fn xai_key(&self) -> Option<String> {
-        self.x_feed
-            .xai_api_key
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("XAI_API_KEY").ok())
-            .filter(|s| !s.trim().is_empty())
     }
 
     pub fn inbox_dir(&self, data_dir: &Path) -> PathBuf {
@@ -375,8 +649,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generates_0600_secret_and_migrates_legacy_config() {
-        let tmp = std::env::temp_dir().join(format!("kainote_cfg_test_{}", Uuid::new_v4()));
+    fn generates_0600_default_config_with_claude_cli_bot() {
+        let tmp = std::env::temp_dir().join(format!("kainote_cfg_def_{}", Uuid::new_v4()));
         let cfg = AppConfig::load_or_create(&tmp).unwrap();
         let tok = cfg
             .auth_token
@@ -384,9 +658,15 @@ mod tests {
             .expect("auth_token must be generated");
         assert_eq!(tok.len(), 64);
         assert!(tok.chars().all(|c| c.is_ascii_hexdigit()));
-        assert!(cfg.backups_enabled);
-        assert_eq!(cfg.backup_vault_dir, "~/Documents/Kainote-Archive");
-        assert_eq!(cfg.backup_retention_days, 7);
+        assert_eq!(cfg.reply, "claude");
+        assert_eq!(cfg.sketch, "claude");
+        assert_eq!(cfg.reply_max_words, 60);
+        let claude = cfg.bot("claude").unwrap();
+        assert_eq!(claude.kind, BotKind::Cli);
+        assert_eq!(
+            claude.command,
+            vec!["claude", "-p", "--tools", "", "--no-session-persistence"]
+        );
 
         let cfg_path = tmp.join("config.toml");
         #[cfg(unix)]
@@ -394,28 +674,152 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
-
-            // Simulate legacy config with loose 0644 permissions and blank auth_token
-            fs::write(
-                &cfg_path,
-                "auth_token = \"   \"\n[reply]\nprovider = \"mock\"\n",
-            )
-            .unwrap();
-            fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o644)).unwrap();
-
-            let migrated = AppConfig::load_or_create(&tmp).unwrap();
-            let new_tok = migrated.auth_token.as_deref().unwrap();
-            assert_eq!(new_tok.len(), 64);
-            assert_eq!(migrated.reply.provider, "mock");
-            assert!(migrated.backups_enabled);
-            assert_eq!(migrated.backup_retention_days, 7);
-            let mode_after = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode_after, 0o600);
         }
 
-        let resolved = cfg.resolved_vault_dir();
-        assert!(resolved.ends_with("Documents/Kainote-Archive"));
+        // Reloading an already-migrated config returns None from migrate_legacy
+        let raw = fs::read_to_string(&cfg_path).unwrap();
+        assert!(migrate_legacy(&cfg_path, &raw).unwrap().is_none());
+        assert!(!tmp.join("config.toml.bak").exists());
 
+        // Best-effort cleanup of temporary test directory.
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn migrates_legacy_config_variants_and_preserves_0600_backup() {
+        let tmp = std::env::temp_dir().join(format!("kainote_cfg_mig_{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg_path = tmp.join("config.toml");
+        let bak_path = tmp.join("config.toml.bak");
+
+        // 1. Realistic redacted `claude-cli` + `x_feed.xai_api_key` shape
+        let legacy_claude_cli = r#"
+auth_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+backups_enabled = true
+backup_retention_days = 14
+
+[reply]
+provider = "claude-cli"
+cli_model = "sonnet"
+max_words = 48
+
+[x_feed]
+enabled = true
+xai_api_key = "env:XAI_API_KEY"
+model = "grok-4"
+refresh_minutes = 240
+topics = ["Database internals"]
+accounts = []
+"#;
+        fs::write(&cfg_path, legacy_claude_cli).unwrap();
+        let migrated_1 = AppConfig::load_or_create(&tmp).unwrap();
+        assert_eq!(migrated_1.reply, "claude");
+        assert_eq!(migrated_1.sketch, "claude");
+        assert_eq!(migrated_1.reply_max_words, 48);
+        assert_eq!(migrated_1.backup_retention_days, 14);
+        assert_eq!(
+            migrated_1.bot("claude").unwrap().command,
+            vec![
+                "claude",
+                "-p",
+                "--tools",
+                "",
+                "--no-session-persistence",
+                "--model",
+                "sonnet"
+            ]
+        );
+        let grok = migrated_1.bot("grok").unwrap();
+        assert_eq!(grok.kind, BotKind::Xai);
+        assert_eq!(grok.model.as_deref(), Some("grok-4"));
+        assert_eq!(grok.api_key.as_deref(), Some("env:XAI_API_KEY"));
+        assert_eq!(grok.search, vec![SearchTool::X, SearchTool::Web]);
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), legacy_claude_cli);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bak_mode = fs::metadata(&bak_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(bak_mode, 0o600);
+            let cfg_mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(cfg_mode, 0o600);
+        }
+
+        // 2. Legacy `gemini` -> OpenAI-compatible endpoint with `env:GEMINI_API_KEY`
+        let legacy_gemini = r#"
+[reply]
+provider = "gemini"
+gemini_model = "gemini-2.5-pro"
+"#;
+        let out_gemini = migrate_legacy(&cfg_path, legacy_gemini).unwrap().unwrap();
+        let parsed_gemini: AppConfig = toml::from_str(&out_gemini).unwrap();
+        assert_eq!(parsed_gemini.reply, "gemini_api");
+        assert_eq!(parsed_gemini.sketch, "gemini_api");
+        let gem_bot = parsed_gemini.bot("gemini_api").unwrap();
+        assert_eq!(gem_bot.kind, BotKind::Openai);
+        assert_eq!(
+            gem_bot.base_url.as_deref(),
+            Some("https://generativelanguage.googleapis.com/v1beta/openai")
+        );
+        assert_eq!(gem_bot.model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(gem_bot.api_key.as_deref(), Some("env:GEMINI_API_KEY"));
+
+        // 3. Legacy `agent` -> `reply = ""` queue mode + default `claude` bot for `sketch`
+        let legacy_agent = "[reply]\nprovider = \"agent\"\n";
+        let out_agent = migrate_legacy(&cfg_path, legacy_agent).unwrap().unwrap();
+        let parsed_agent: AppConfig = toml::from_str(&out_agent).unwrap();
+        assert_eq!(parsed_agent.reply, "");
+        assert_eq!(parsed_agent.sketch, "claude");
+        assert!(parsed_agent.bot("claude").is_ok());
+
+        // 4. Legacy `claude`, `codex-cli`, and `command`
+        let out_claude_api = migrate_legacy(
+            &cfg_path,
+            "[reply]\nprovider = \"claude\"\nclaude_model = \"claude-opus-4-6\"\n",
+        )
+        .unwrap()
+        .unwrap();
+        let parsed_claude_api: AppConfig = toml::from_str(&out_claude_api).unwrap();
+        assert_eq!(parsed_claude_api.reply, "claude_api");
+        assert_eq!(
+            parsed_claude_api.bot("claude_api").unwrap().kind,
+            BotKind::Anthropic
+        );
+
+        let out_codex = migrate_legacy(
+            &cfg_path,
+            "[reply]\nprovider = \"codex-cli\"\ncli_model = \"o3\"\n",
+        )
+        .unwrap()
+        .unwrap();
+        let parsed_codex: AppConfig = toml::from_str(&out_codex).unwrap();
+        assert_eq!(parsed_codex.reply, "codex");
+        assert_eq!(
+            parsed_codex.bot("codex").unwrap().command,
+            vec![
+                "codex",
+                "exec",
+                "--sandbox",
+                "read-only",
+                "--skip-git-repo-check",
+                "-m",
+                "o3"
+            ]
+        );
+
+        let out_cmd = migrate_legacy(
+            &cfg_path,
+            "[reply]\nprovider = \"command\"\ncommand = \"my-bot --flag\"\n",
+        )
+        .unwrap()
+        .unwrap();
+        let parsed_cmd: AppConfig = toml::from_str(&out_cmd).unwrap();
+        assert_eq!(parsed_cmd.reply, "command");
+        assert_eq!(
+            parsed_cmd.bot("command").unwrap().command,
+            vec!["sh", "-c", "my-bot --flag"]
+        );
+
+        // Best-effort cleanup of temporary test directory.
         let _ = fs::remove_dir_all(&tmp);
     }
 }

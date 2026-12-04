@@ -168,7 +168,9 @@ pub fn run_server(
                 let Some(conn_guard) =
                     ConnectionGuard::try_acquire(&state.active_connections, MAX_ACTIVE_CONNECTIONS)
                 else {
+                    // Best-effort write timeout before rejecting saturated socket with 503.
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    // Best-effort 503 JSON response when connection pool is full.
                     let _ = write_json(
                         &mut stream,
                         503,
@@ -760,6 +762,7 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
             match store.set_archived(id, body.archived) {
                 Ok(summary) => {
                     if cfg.backups_enabled {
+                        // Vault mirror is best-effort and must not fail primary archive HTTP response.
                         let _ = crate::backup::export_doc_to_vault(
                             store,
                             &cfg.resolved_vault_dir(),
@@ -795,6 +798,7 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                         export.review_markdown_path
                     );
                     if cfg.backups_enabled {
+                        // Vault mirror is best-effort and must not fail primary review export response.
                         let _ = crate::backup::export_doc_to_vault(
                             store,
                             &cfg.resolved_vault_dir(),
@@ -955,7 +959,6 @@ mod tests {
         let store = Arc::new(Store::open(data_dir.clone()).unwrap());
 
         let mut cfg = AppConfig::load_or_create(&data_dir).unwrap();
-        cfg.reply.provider = "mock".into();
         cfg.backups_enabled = true;
         cfg.backup_vault_dir = vault_dir.display().to_string();
         cfg.save(&data_dir).unwrap();
@@ -1070,12 +1073,17 @@ mod tests {
 
         // Signing exact `/docs/:id/ask?wait=1` succeeds -> 200!
         let good_sig = sign_request(&secret, now, "POST", &ask_target, &ask_body);
-        let (code, _) = send_raw_http(
-            &state,
-            "POST",
-            &ask_target,
-            &[(HEADER_TIMESTAMP, &ts_str), (HEADER_SIGNATURE, &good_sig)],
-            &ask_body,
+        let (code, _) = crate::bots::with_mock(
+            |_bot, _req| Ok("Q: HMAC ask?\nA: Verified.".into()),
+            || {
+                send_raw_http(
+                    &state,
+                    "POST",
+                    &ask_target,
+                    &[(HEADER_TIMESTAMP, &ts_str), (HEADER_SIGNATURE, &good_sig)],
+                    &ask_body,
+                )
+            },
         );
         assert_eq!(code, 200);
 

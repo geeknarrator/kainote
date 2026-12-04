@@ -1,0 +1,31 @@
+{
+  "id": "resp_01FixtureXai",
+  "object": "response",
+  "model": "grok-4",
+  "status": "completed",
+  "output": [
+    {
+      "type": "web_search_call",
+      "id": "ws_01",
+      "status": "completed"
+    },
+    {
+      "type": "message",
+      "id": "msg_01Xai",
+      "status": "completed",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "Q: Why use deterministic simulation?\nA: Seeding network and disk scheduling catches rare consensus interleavings reproducibly in seconds.",
+          "annotations": []
+        }
+      ]
+    }
+  ],
+  "usage": {
+    "input_tokens": 290,
+    "output_tokens": 34,
+    "total_tokens": 324
+  }
+}

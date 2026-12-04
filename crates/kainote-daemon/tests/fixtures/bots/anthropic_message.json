@@ -1,0 +1,41 @@
+{
+  "id": "msg_01FixtureAnthropic",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-sonnet-4-5",
+  "content": [
+    {
+      "type": "server_tool_use",
+      "id": "srvtoolu_01WebSearch",
+      "name": "web_search",
+      "input": {
+        "query": "LSM-tree leveled compaction write amplification"
+      }
+    },
+    {
+      "type": "web_search_tool_result",
+      "tool_use_id": "srvtoolu_01WebSearch",
+      "content": [
+        {
+          "type": "web_search_result",
+          "url": "https://rocksdb.org/blog/compaction",
+          "title": "RocksDB Leveled Compaction",
+          "encrypted_content": "opaque"
+        }
+      ]
+    },
+    {
+      "type": "text",
+      "text": "Q: Space amplification in leveled compaction?\n"
+    },
+    {
+      "type": "text",
+      "text": "A: Leveled compaction bounds space amplification near 1.11x by eagerly merging overlapping key ranges."
+    }
+  ],
+  "stop_reason": "end_turn",
+  "usage": {
+    "input_tokens": 412,
+    "output_tokens": 38
+  }
+}

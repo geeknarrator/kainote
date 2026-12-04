@@ -17,15 +17,13 @@ use kainote_protocol::{
 use uuid::Uuid;
 
 use crate::ai::{
-    compute_reply_placement, handle_inline_ask, parse_qa_reply, run_cli_job, sanitize_margin_reply,
-    InlineOutcome,
+    compute_reply_placement, parse_qa_reply, prepare_inline_ask, sanitize_margin_reply,
 };
+use crate::bots::BotRequest;
 use crate::config::AppConfig;
 use crate::exporter::export_review;
 use crate::paginator::render_document;
-use crate::sketch_ai::{
-    execute_async_sketch_job, make_immediate_response, prepare_sketch_ask, SketchOutcome,
-};
+use crate::sketch_ai::{execute_sketch_job, make_immediate_response, prepare_sketch_ask};
 
 /// Atomically writes `bytes` to `path` via a unique sibling temporary file + `fsync` + `rename`,
 /// ensuring readers never observe truncated or partially written JSON/Markdown state.
@@ -60,6 +58,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     })();
 
     if write_res.is_err() {
+        // Best-effort cleanup of sibling temp file when atomic write fails.
         let _ = fs::remove_file(&tmp_path);
     }
     write_res
@@ -236,6 +235,7 @@ impl Store {
                     let name = f.file_name();
                     let s = name.to_string_lossy();
                     if s.starts_with("page_") && (s.ends_with(".png") || s.ends_with(".rle")) {
+                        // Best-effort removal of stale page image before re-writing fresh pages.
                         let _ = fs::remove_file(f.path());
                     }
                 }
@@ -315,6 +315,7 @@ impl Store {
         let png_path = self.doc_dir(id).join(format!("page_{page:03}.png"));
         let (_w, _h, gray) = crate::exporter::decode_grayscale_png(&png_path)?;
         let rle = kainote_protocol::rle::encode_rle(&gray);
+        // Best-effort cache write; caller still receives the encoded `rle` bytes even if disk cache fails.
         let _ = atomic_write(&rle_path, &rle);
         Ok(rle)
     }
@@ -363,6 +364,7 @@ impl Store {
     /// Fast, non-exporting ink & stamp autosave endpoint (`POST /docs/:id/autosave`).
     /// Serializes writes via per-document mutex and preserves all existing inline AI replies.
     pub fn autosave_doc(&self, id: &str, req: AutosaveRequest) -> Result<()> {
+        // Client timestamp is informational; daemon stamps authoritative UTC `submitted_at`.
         let _ = req.updated_at_ms;
         let doc_lock = self.doc_mutex(id);
         let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -412,9 +414,17 @@ impl Store {
         req: AskInlineRequest,
         wait_cli: bool,
     ) -> Result<AskInlineResponse> {
-        // Phase 1: Under per-doc lock, merge `new_strokes`, generate crop PNG, and persist queued/immediate state.
-        // Drop `_guard` BEFORE executing any slow external CLI agent so background autosaves never block!
-        let outcome = {
+        let bot_opt = if cfg.reply.trim().is_empty() {
+            None
+        } else {
+            let bot = cfg.bot(&cfg.reply)?.clone();
+            let badge = cfg.reply.trim().to_ascii_uppercase();
+            Some((bot, badge))
+        };
+
+        // Phase 1: Under per-doc lock, merge `new_strokes`, generate crop PNG, and persist queued state.
+        // Drop `_guard` BEFORE executing any bot call so background autosaves never block.
+        let prepared = {
             let doc_lock = self.doc_mutex(id);
             let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -436,141 +446,132 @@ impl Store {
                 }
             }
 
-            let outcome = handle_inline_ask(cfg, &self.root, &manifest, &doc_dir, &req)?;
-            match &outcome {
-                InlineOutcome::Immediate(reply) => {
-                    sub.replies.push(reply.clone());
-                    sub.submitted_at = Utc::now().to_rfc3339();
-                    manifest.summary.annotation_count = sub.strokes.len() + sub.stamps.len();
-                    manifest.summary.reply_count = sub.replies.len();
-                    manifest.summary.status = DocStatus::Reading;
-                    manifest.summary.updated_at = Utc::now().to_rfc3339();
-                    self.save_submission_and_manifest_unlocked(id, &sub, &manifest)?;
-                }
-                InlineOutcome::Queued { question, .. } => {
-                    sub.submitted_at = Utc::now().to_rfc3339();
-                    manifest.summary.annotation_count = sub.strokes.len() + sub.stamps.len();
-                    manifest.summary.reply_count = sub.replies.len();
-                    if manifest.summary.status == DocStatus::Unread
-                        && manifest.summary.annotation_count > 0
-                    {
-                        manifest.summary.status = DocStatus::Reading;
-                    }
-                    manifest.summary.updated_at = Utc::now().to_rfc3339();
-                    self.save_submission_and_manifest_unlocked(id, &sub, &manifest)?;
-                    let q_path = self
-                        .pending_questions_dir()
-                        .join(format!("{}.json", question.id));
-                    atomic_write(&q_path, serde_json::to_string_pretty(question)?.as_bytes())?;
-                }
+            let prepared = prepare_inline_ask(cfg, &self.root, &manifest, &doc_dir, &req)?;
+            sub.submitted_at = Utc::now().to_rfc3339();
+            manifest.summary.annotation_count = sub.strokes.len() + sub.stamps.len();
+            manifest.summary.reply_count = sub.replies.len();
+            if manifest.summary.status == DocStatus::Unread && manifest.summary.annotation_count > 0
+            {
+                manifest.summary.status = DocStatus::Reading;
             }
-            outcome
+            manifest.summary.updated_at = Utc::now().to_rfc3339();
+            self.save_submission_and_manifest_unlocked(id, &sub, &manifest)?;
+
+            let pending_dir = self.pending_questions_dir();
+            fs::create_dir_all(&pending_dir)?;
+            let qid = &prepared.question.id;
+            atomic_write(
+                &pending_dir.join(format!("{qid}.png")),
+                &prepared.crop_png_bytes,
+            )?;
+            atomic_write(
+                &pending_dir.join(format!("{qid}.json")),
+                serde_json::to_string_pretty(&prepared.question)?.as_bytes(),
+            )?;
+            prepared
         };
 
-        // Phase 2: Run CLI agent unlocked, then call `answer_question` (which re-acquires `doc_mutex`
-        // and merges the reply onto the latest autosaved `review_submission.json`).
-        match outcome {
-            InlineOutcome::Immediate(reply) => Ok(AskInlineResponse {
-                reply: Some(reply),
-                pending_question_id: None,
-                pending_rect: None,
-            }),
-            InlineOutcome::Queued {
-                question,
-                pending_rect,
-                async_cli,
-            } => {
-                if let Some(job) = async_cli {
-                    if wait_cli {
-                        let qid = question.id.clone();
-                        println!(
-                            "[cli-agent] answering qid={qid} via {} (direct)...",
-                            job.badge
-                        );
-                        match run_cli_job(&job) {
-                            Ok(raw_reply) => {
-                                let (q_summary, answer) =
-                                    parse_qa_reply(&raw_reply, Some(&job.context));
-                                let rep = self.answer_question(
-                                    &qid,
-                                    AgentReplyRequest {
-                                        reply_text: answer,
-                                        agent: Some(job.badge.clone()),
-                                        handwriting_summary: q_summary,
-                                    },
-                                )?;
-                                return Ok(AskInlineResponse {
-                                    reply: Some(rep),
-                                    pending_question_id: None,
-                                    pending_rect: None,
-                                });
-                            }
-                            Err(e) => {
-                                eprintln!("[cli-agent] command failed qid={qid}: {e:#}");
-                                let rep = self.answer_question(
-                                    &qid,
-                                    AgentReplyRequest {
-                                        reply_text: format!("Agent CLI error: {e}"),
-                                        agent: Some("ERR".into()),
-                                        handwriting_summary: None,
-                                    },
-                                )?;
-                                return Ok(AskInlineResponse {
-                                    reply: Some(rep),
-                                    pending_question_id: None,
-                                    pending_rect: None,
-                                });
-                            }
-                        }
-                    }
+        let qid = prepared.question.id.clone();
+        let pending_rect = prepared.pending_rect;
 
-                    let store_bg = self.clone();
-                    let qid_bg = question.id.clone();
-                    std::thread::spawn(move || {
-                        println!("[cli-agent] answering qid={qid_bg} via {}...", job.badge);
-                        match run_cli_job(&job) {
-                            Ok(raw_reply) => {
-                                let (q_summary, answer) =
-                                    parse_qa_reply(&raw_reply, Some(&job.context));
-                                match store_bg.answer_question(
-                                    &qid_bg,
-                                    AgentReplyRequest {
-                                        reply_text: answer,
-                                        agent: Some(job.badge.clone()),
-                                        handwriting_summary: q_summary,
-                                    },
-                                ) {
-                                    Ok(rep) => println!(
-                                        "[cli-agent] replied qid={qid_bg} [{}] -> {}",
-                                        rep.provider, rep.reply_text
-                                    ),
-                                    Err(e) => {
-                                        eprintln!("[cli-agent] save failed qid={qid_bg}: {e:#}")
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("[cli-agent] command failed qid={qid_bg}: {e:#}");
-                                let _ = store_bg.answer_question(
-                                    &qid_bg,
-                                    AgentReplyRequest {
-                                        reply_text: format!("Agent CLI error: {e}"),
-                                        agent: Some("ERR".into()),
-                                        handwriting_summary: None,
-                                    },
-                                );
-                            }
-                        }
+        let Some((bot, badge)) = bot_opt else {
+            return Ok(AskInlineResponse {
+                reply: None,
+                pending_question_id: Some(qid),
+                pending_rect: Some(pending_rect),
+            });
+        };
+
+        if wait_cli {
+            println!("[reply-bot] answering qid={qid} via {badge} (direct)...");
+            match crate::bots::complete(
+                &bot,
+                &BotRequest {
+                    system: "",
+                    prompt: &prepared.prompt,
+                    images: std::slice::from_ref(&prepared.crop_png_bytes),
+                    search: None,
+                    max_output_tokens: 300,
+                },
+            ) {
+                Ok(raw_reply) => {
+                    let fallback_ctx =
+                        (!prepared.context.is_empty()).then_some(prepared.context.as_str());
+                    let (q_summary, answer) = parse_qa_reply(&raw_reply, fallback_ctx);
+                    let rep = self.answer_question(
+                        &qid,
+                        AgentReplyRequest {
+                            reply_text: answer,
+                            agent: Some(badge),
+                            handwriting_summary: q_summary,
+                        },
+                    )?;
+                    return Ok(AskInlineResponse {
+                        reply: Some(rep),
+                        pending_question_id: None,
+                        pending_rect: None,
                     });
                 }
-
-                Ok(AskInlineResponse {
-                    reply: None,
-                    pending_question_id: Some(question.id),
-                    pending_rect: Some(pending_rect),
-                })
+                Err(e) => {
+                    let pending_dir = self.pending_questions_dir();
+                    // Best-effort cleanup of orphaned pending question JSON when bot call fails.
+                    let _ = fs::remove_file(pending_dir.join(format!("{qid}.json")));
+                    // Best-effort cleanup of orphaned pending question crop PNG when bot call fails.
+                    let _ = fs::remove_file(pending_dir.join(format!("{qid}.png")));
+                    return Err(e.context("inline reply bot call failed"));
+                }
             }
         }
+
+        let store_bg = self.clone();
+        let qid_bg = qid.clone();
+        std::thread::spawn(move || {
+            println!("[reply-bot] answering qid={qid_bg} via {badge}...");
+            match crate::bots::complete(
+                &bot,
+                &BotRequest {
+                    system: "",
+                    prompt: &prepared.prompt,
+                    images: std::slice::from_ref(&prepared.crop_png_bytes),
+                    search: None,
+                    max_output_tokens: 300,
+                },
+            ) {
+                Ok(raw_reply) => {
+                    let fallback_ctx =
+                        (!prepared.context.is_empty()).then_some(prepared.context.as_str());
+                    let (q_summary, answer) = parse_qa_reply(&raw_reply, fallback_ctx);
+                    match store_bg.answer_question(
+                        &qid_bg,
+                        AgentReplyRequest {
+                            reply_text: answer,
+                            agent: Some(badge),
+                            handwriting_summary: q_summary,
+                        },
+                    ) {
+                        Ok(rep) => println!(
+                            "[reply-bot] replied qid={qid_bg} [{}] -> {}",
+                            rep.provider, rep.reply_text
+                        ),
+                        Err(e) => eprintln!("[reply-bot] save failed qid={qid_bg}: {e:#}"),
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[reply-bot] bot `{badge}` failed qid={qid_bg}: {e:#}");
+                    let pending_dir = store_bg.pending_questions_dir();
+                    // Best-effort cleanup of failed background pending question JSON; never save a fake reply.
+                    let _ = fs::remove_file(pending_dir.join(format!("{qid_bg}.json")));
+                    // Best-effort cleanup of failed background pending question crop PNG.
+                    let _ = fs::remove_file(pending_dir.join(format!("{qid_bg}.png")));
+                }
+            }
+        });
+
+        Ok(AskInlineResponse {
+            reply: None,
+            pending_question_id: Some(qid),
+            pending_rect: Some(pending_rect),
+        })
     }
 
     /// Lists pending handwritten questions waiting for an independent agent to reply (FIFO order).
@@ -672,13 +673,14 @@ impl Store {
 
         self.save_submission_and_manifest_unlocked(&q.doc_id, &sub, &manifest)?;
 
-        // Move question artifacts from pending -> answered.
+        // Move question artifacts from pending -> answered; reply is already durably saved above.
         let _ = fs::rename(
             q_json,
             self.answered_questions_dir().join(format!("{qid}.json")),
         );
         let q_png = self.pending_questions_dir().join(format!("{qid}.png"));
         if q_png.exists() {
+            // Best-effort archive move of crop PNG alongside answered question metadata.
             let _ = fs::rename(
                 &q_png,
                 self.answered_questions_dir().join(format!("{qid}.png")),
@@ -804,6 +806,7 @@ impl Store {
         }
         let r = self.review_dir(id);
         if r.exists() {
+            // Best-effort removal of exported review artifacts after primary doc directory is deleted.
             let _ = fs::remove_dir_all(&r);
         }
         Ok(())
@@ -892,119 +895,101 @@ impl Store {
             self.save_sketch_strokes_unlocked(id, req.strokes.clone())?;
         }
 
-        match prepare_sketch_ask(cfg, &self.root, &req)? {
-            SketchOutcome::Immediate(ai_strokes) => {
-                if !ai_strokes.is_empty() {
-                    let doc_lock = self.doc_mutex(id);
-                    let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut merged = self
-                        .load_submission_unlocked(id)
+        let job = prepare_sketch_ask(cfg, &self.root, &req)?;
+        let task_id = job.task_id.clone();
+
+        if wait_cli {
+            let tasks_dir = self.root.join("sketch_tasks");
+            let status = execute_sketch_job(&tasks_dir, &job, &req);
+            if let Some(err) = status.error {
+                bail!("{err}");
+            }
+            if !status.ai_strokes.is_empty() || status.reply.is_some() {
+                let doc_lock = self.doc_mutex(id);
+                let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut manifest = self.load_manifest_unlocked(id)?;
+                let mut sub = self
+                    .load_submission_unlocked(id)?
+                    .unwrap_or(ReviewSubmission {
+                        doc_id: id.to_string(),
+                        strokes: req.strokes.clone(),
+                        stamps: Vec::new(),
+                        replies: Vec::new(),
+                        submitted_at: Utc::now().to_rfc3339(),
+                    });
+                for s in &status.ai_strokes {
+                    if !sub.strokes.iter().any(|ex| ex.id == s.id) {
+                        sub.strokes.push(s.clone());
+                    }
+                }
+                if let Some(ref rep) = status.reply {
+                    if !sub.replies.iter().any(|ex| ex.id == rep.id) {
+                        sub.replies.push(rep.clone());
+                    }
+                }
+                sub.submitted_at = Utc::now().to_rfc3339();
+                manifest.summary.annotation_count = sub.strokes.len();
+                manifest.summary.reply_count = sub.replies.len();
+                if !sub.strokes.is_empty() || !sub.replies.is_empty() {
+                    manifest.summary.status = DocStatus::Annotated;
+                }
+                manifest.summary.updated_at = Utc::now().to_rfc3339();
+                self.save_submission_and_manifest_unlocked(id, &sub, &manifest)?;
+            }
+            return Ok(make_immediate_response(status.ai_strokes, status.reply));
+        }
+
+        let store_bg = self.clone();
+        let doc_id_bg = id.to_string();
+        let req_bg = req;
+        std::thread::spawn(move || {
+            let tasks_dir = store_bg.root().join("sketch_tasks");
+            let status = execute_sketch_job(&tasks_dir, &job, &req_bg);
+            if !status.ai_strokes.is_empty() || status.reply.is_some() {
+                let doc_lock = store_bg.doc_mutex(&doc_id_bg);
+                let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok(mut manifest) = store_bg.load_manifest_unlocked(&doc_id_bg) {
+                    let mut sub = store_bg
+                        .load_submission_unlocked(&doc_id_bg)
                         .ok()
                         .flatten()
-                        .map(|s| s.strokes)
-                        .unwrap_or_else(|| req.strokes.clone());
-                    for s in &ai_strokes {
-                        if !merged.iter().any(|ex| ex.id == s.id) {
-                            merged.push(s.clone());
+                        .unwrap_or(ReviewSubmission {
+                            doc_id: doc_id_bg.clone(),
+                            strokes: req_bg.strokes.clone(),
+                            stamps: Vec::new(),
+                            replies: Vec::new(),
+                            submitted_at: Utc::now().to_rfc3339(),
+                        });
+                    for s in &status.ai_strokes {
+                        if !sub.strokes.iter().any(|ex| ex.id == s.id) {
+                            sub.strokes.push(s.clone());
                         }
                     }
-                    let _ = self.save_sketch_strokes_unlocked(id, merged);
+                    if let Some(ref rep) = status.reply {
+                        if !sub.replies.iter().any(|ex| ex.id == rep.id) {
+                            sub.replies.push(rep.clone());
+                        }
+                    }
+                    sub.submitted_at = Utc::now().to_rfc3339();
+                    manifest.summary.annotation_count = sub.strokes.len();
+                    manifest.summary.reply_count = sub.replies.len();
+                    if !sub.strokes.is_empty() || !sub.replies.is_empty() {
+                        manifest.summary.status = DocStatus::Annotated;
+                    }
+                    manifest.summary.updated_at = Utc::now().to_rfc3339();
+                    if let Err(e) =
+                        store_bg.save_submission_and_manifest_unlocked(&doc_id_bg, &sub, &manifest)
+                    {
+                        eprintln!("[sketch-ai] failed saving strokes for `{doc_id_bg}`: {e:#}");
+                    }
                 }
-                Ok(make_immediate_response(ai_strokes, None))
             }
-            SketchOutcome::Async { task_id, job } => {
-                if wait_cli {
-                    let tasks_dir = self.root.join("sketch_tasks");
-                    let status = execute_async_sketch_job(&tasks_dir, &task_id, &job, &req);
-                    if let Some(err) = status.error {
-                        bail!("{err}");
-                    }
-                    if !status.ai_strokes.is_empty() || status.reply.is_some() {
-                        let doc_lock = self.doc_mutex(id);
-                        let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut manifest = self.load_manifest_unlocked(id)?;
-                        let mut sub =
-                            self.load_submission_unlocked(id)?
-                                .unwrap_or(ReviewSubmission {
-                                    doc_id: id.to_string(),
-                                    strokes: req.strokes.clone(),
-                                    stamps: Vec::new(),
-                                    replies: Vec::new(),
-                                    submitted_at: Utc::now().to_rfc3339(),
-                                });
-                        for s in &status.ai_strokes {
-                            if !sub.strokes.iter().any(|ex| ex.id == s.id) {
-                                sub.strokes.push(s.clone());
-                            }
-                        }
-                        if let Some(ref rep) = status.reply {
-                            if !sub.replies.iter().any(|ex| ex.id == rep.id) {
-                                sub.replies.push(rep.clone());
-                            }
-                        }
-                        sub.submitted_at = Utc::now().to_rfc3339();
-                        manifest.summary.annotation_count = sub.strokes.len();
-                        manifest.summary.reply_count = sub.replies.len();
-                        if !sub.strokes.is_empty() || !sub.replies.is_empty() {
-                            manifest.summary.status = DocStatus::Annotated;
-                        }
-                        manifest.summary.updated_at = Utc::now().to_rfc3339();
-                        let _ = self.save_submission_and_manifest_unlocked(id, &sub, &manifest);
-                    }
-                    return Ok(make_immediate_response(status.ai_strokes, status.reply));
-                }
-
-                let store_bg = self.clone();
-                let doc_id_bg = id.to_string();
-                let tid_bg = task_id.clone();
-                let req_bg = req;
-                std::thread::spawn(move || {
-                    let tasks_dir = store_bg.root().join("sketch_tasks");
-                    let status = execute_async_sketch_job(&tasks_dir, &tid_bg, &job, &req_bg);
-                    if !status.ai_strokes.is_empty() || status.reply.is_some() {
-                        let doc_lock = store_bg.doc_mutex(&doc_id_bg);
-                        let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Ok(mut manifest) = store_bg.load_manifest_unlocked(&doc_id_bg) {
-                            let mut sub = store_bg
-                                .load_submission_unlocked(&doc_id_bg)
-                                .ok()
-                                .flatten()
-                                .unwrap_or(ReviewSubmission {
-                                    doc_id: doc_id_bg.clone(),
-                                    strokes: req_bg.strokes.clone(),
-                                    stamps: Vec::new(),
-                                    replies: Vec::new(),
-                                    submitted_at: Utc::now().to_rfc3339(),
-                                });
-                            for s in &status.ai_strokes {
-                                if !sub.strokes.iter().any(|ex| ex.id == s.id) {
-                                    sub.strokes.push(s.clone());
-                                }
-                            }
-                            if let Some(ref rep) = status.reply {
-                                if !sub.replies.iter().any(|ex| ex.id == rep.id) {
-                                    sub.replies.push(rep.clone());
-                                }
-                            }
-                            sub.submitted_at = Utc::now().to_rfc3339();
-                            manifest.summary.annotation_count = sub.strokes.len();
-                            manifest.summary.reply_count = sub.replies.len();
-                            if !sub.strokes.is_empty() || !sub.replies.is_empty() {
-                                manifest.summary.status = DocStatus::Annotated;
-                            }
-                            manifest.summary.updated_at = Utc::now().to_rfc3339();
-                            let _ = store_bg
-                                .save_submission_and_manifest_unlocked(&doc_id_bg, &sub, &manifest);
-                        }
-                    }
-                });
-                Ok(SketchAskResponse {
-                    ai_strokes: Vec::new(),
-                    reply: None,
-                    task_id: Some(task_id),
-                })
-            }
-        }
+        });
+        Ok(SketchAskResponse {
+            ai_strokes: Vec::new(),
+            reply: None,
+            task_id: Some(task_id),
+        })
     }
 
     pub fn load_sketch_task(&self, task_id: &str) -> Result<SketchTaskStatus> {
@@ -1192,8 +1177,10 @@ mod tests {
     fn concurrent_autosave_and_reply_never_lose_writes() {
         let tmp = std::env::temp_dir().join(format!("kainote_store_conc_{}", Uuid::new_v4()));
         let store = Store::open(tmp.clone()).unwrap();
-        let mut cfg = AppConfig::default();
-        cfg.reply.provider = "agent".into();
+        let cfg = AppConfig {
+            reply: String::new(),
+            ..AppConfig::default()
+        };
 
         let pushed = store
             .push_doc(PushDocRequest {
@@ -1366,6 +1353,7 @@ mod tests {
             );
         }
 
+        // Best-effort cleanup of temporary test directory.
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1418,6 +1406,7 @@ mod tests {
         assert!(!unarch2.archived);
         assert_eq!(unarch2.status, DocStatus::Annotated);
 
+        // Best-effort cleanup of temporary test directory.
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1474,6 +1463,7 @@ mod tests {
         assert!(fresh_q.exists());
         assert!(fresh_tmp.exists());
 
+        // Best-effort cleanup of temporary test directory.
         let _ = fs::remove_dir_all(&tmp);
     }
 }
