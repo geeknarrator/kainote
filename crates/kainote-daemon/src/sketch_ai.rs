@@ -103,7 +103,7 @@ pub fn render_sketch_vision_png(req: &SketchAskRequest) -> Result<Vec<u8>> {
             continue;
         }
         let color = if s.author_is_ai {
-            [20, 80, 220] // Royal blue = AI's previous moves/drawings
+            [20, 80, 220] // Royal blue = AI's previous drawings
         } else if s.tool == ToolKind::Highlighter {
             [240, 210, 70]
         } else {
@@ -217,13 +217,6 @@ fn draw_tiny_number(img: &mut RgbCanvas, mut x: u32, y: u32, val: u32, col: [u8;
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CellOwner {
-    Empty,
-    User,
-    Ai,
-}
-
 #[derive(Clone, Debug)]
 struct VisionStrokeInfo {
     author_is_ai: bool,
@@ -231,146 +224,9 @@ struct VisionStrokeInfo {
     min_y: f32,
     max_x: f32,
     max_y: f32,
-    mean_x: f32,
-    mean_y: f32,
-    dx: f32,
-    dy: f32,
     chord: f32,
     straightness: f32,
-    closed_loop: bool,
     pts: Vec<(f32, f32)>,
-}
-
-#[derive(Clone, Debug)]
-struct TicTacToeBoard {
-    vx1: f32,
-    vx2: f32,
-    vy1: f32,
-    vy2: f32,
-    x0: f32,
-    x3: f32,
-    y0: f32,
-    y3: f32,
-    centers: [[(f32, f32); 3]; 3],
-    sym_r: f32,
-    cells: [[CellOwner; 3]; 3],
-    ai_prefers_circle: bool,
-    has_win_slash: bool,
-}
-
-impl TicTacToeBoard {
-    fn contains_point(&self, x: f32, y: f32, margin: f32) -> bool {
-        x >= self.x0 - margin
-            && x <= self.x3 + margin
-            && y >= self.y0 - margin
-            && y <= self.y3 + margin
-    }
-
-    fn cell_at(&self, x: f32, y: f32) -> (usize, usize) {
-        let col = if x < self.vx1 {
-            0
-        } else if x < self.vx2 {
-            1
-        } else {
-            2
-        };
-        let row = if y < self.vy1 {
-            0
-        } else if y < self.vy2 {
-            1
-        } else {
-            2
-        };
-        (row, col)
-    }
-
-    fn winner(&self) -> Option<CellOwner> {
-        const LINES: [[(usize, usize); 3]; 8] = [
-            [(0, 0), (0, 1), (0, 2)],
-            [(1, 0), (1, 1), (1, 2)],
-            [(2, 0), (2, 1), (2, 2)],
-            [(0, 0), (1, 0), (2, 0)],
-            [(0, 1), (1, 1), (2, 1)],
-            [(0, 2), (1, 2), (2, 2)],
-            [(0, 0), (1, 1), (2, 2)],
-            [(0, 2), (1, 1), (2, 0)],
-        ];
-        for line in &LINES {
-            let a = self.cells[line[0].0][line[0].1];
-            if a != CellOwner::Empty
-                && a == self.cells[line[1].0][line[1].1]
-                && a == self.cells[line[2].0][line[2].1]
-            {
-                return Some(a);
-            }
-        }
-        None
-    }
-
-    fn empty_cells(&self) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
-        for (r, row) in self.cells.iter().enumerate() {
-            for (c, &cell) in row.iter().enumerate() {
-                if cell == CellOwner::Empty {
-                    out.push((r, c));
-                }
-            }
-        }
-        out
-    }
-
-    fn would_win(cells: &[[CellOwner; 3]; 3], who: CellOwner, r: usize, c: usize) -> bool {
-        let mut next = *cells;
-        next[r][c] = who;
-        const LINES: [[(usize, usize); 3]; 8] = [
-            [(0, 0), (0, 1), (0, 2)],
-            [(1, 0), (1, 1), (1, 2)],
-            [(2, 0), (2, 1), (2, 2)],
-            [(0, 0), (1, 0), (2, 0)],
-            [(0, 1), (1, 1), (2, 1)],
-            [(0, 2), (1, 2), (2, 2)],
-            [(0, 0), (1, 1), (2, 2)],
-            [(0, 2), (1, 1), (2, 0)],
-        ];
-        LINES.iter().any(|line| {
-            next[line[0].0][line[0].1] == who
-                && next[line[1].0][line[1].1] == who
-                && next[line[2].0][line[2].1] == who
-        })
-    }
-
-    /// Picks the strongest legal empty cell:
-    /// 1) Immediate AI win, 2) Block immediate User win, 3) Center, 4) Corners, 5) Edges.
-    fn best_ai_move(&self) -> Option<(usize, usize)> {
-        let empties = self.empty_cells();
-        if empties.is_empty() {
-            return None;
-        }
-        for &(r, c) in &empties {
-            if Self::would_win(&self.cells, CellOwner::Ai, r, c) {
-                return Some((r, c));
-            }
-        }
-        for &(r, c) in &empties {
-            if Self::would_win(&self.cells, CellOwner::User, r, c) {
-                return Some((r, c));
-            }
-        }
-        let priority = [
-            (1, 1),
-            (0, 0),
-            (0, 2),
-            (2, 0),
-            (2, 2),
-            (0, 1),
-            (1, 0),
-            (1, 2),
-            (2, 1),
-        ];
-        priority
-            .into_iter()
-            .find(|cell| self.cells[cell.0][cell.1] == CellOwner::Empty)
-    }
 }
 
 fn collect_vision_strokes(req: &SketchAskRequest) -> Vec<VisionStrokeInfo> {
@@ -384,8 +240,6 @@ fn collect_vision_strokes(req: &SketchAskRequest) -> Vec<VisionStrokeInfo> {
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
-        let mut sum_x = 0.0f32;
-        let mut sum_y = 0.0f32;
         let mut path_len = 0.0f32;
 
         for (i, p) in s.points.iter().enumerate() {
@@ -394,8 +248,6 @@ fn collect_vision_strokes(req: &SketchAskRequest) -> Vec<VisionStrokeInfo> {
             min_y = min_y.min(vy);
             max_x = max_x.max(vx);
             max_y = max_y.max(vy);
-            sum_x += vx;
-            sum_y += vy;
             if i > 0 {
                 let prev: (f32, f32) = pts[i - 1];
                 path_len += (vx - prev.0).hypot(vy - prev.1);
@@ -407,14 +259,9 @@ fn collect_vision_strokes(req: &SketchAskRequest) -> Vec<VisionStrokeInfo> {
             continue;
         }
 
-        let n = pts.len() as f32;
         let first = pts[0];
         let last = *pts.last().unwrap();
-        let dx = (last.0 - first.0).abs();
-        let dy = (last.1 - first.1).abs();
-        let chord = dx.hypot(dy);
-        let diag = (max_x - min_x).hypot(max_y - min_y);
-        let closed_loop = pts.len() >= 8 && diag >= 18.0 && chord <= diag * 0.55;
+        let chord = (last.0 - first.0).hypot(last.1 - first.1);
 
         out.push(VisionStrokeInfo {
             author_is_ai: s.author_is_ai,
@@ -422,212 +269,12 @@ fn collect_vision_strokes(req: &SketchAskRequest) -> Vec<VisionStrokeInfo> {
             min_y,
             max_x,
             max_y,
-            mean_x: sum_x / n,
-            mean_y: sum_y / n,
-            dx,
-            dy,
             chord,
             straightness: chord / path_len.max(1.0),
-            closed_loop,
             pts,
         });
     }
     out
-}
-
-/// Deterministically detects the newest active hand-drawn `#` Tic-Tac-Toe board in vision space
-/// and classifies which of the 9 cells are already occupied by USER vs AI!
-fn detect_tictactoe_board(infos: &[VisionStrokeInfo]) -> Option<TicTacToeBoard> {
-    let mut verts: Vec<usize> = Vec::new();
-    let mut horizs: Vec<usize> = Vec::new();
-    for (idx, s) in infos.iter().enumerate() {
-        if s.author_is_ai {
-            continue;
-        }
-        if s.straightness >= 0.76 && s.chord >= 135.0 {
-            if s.dy >= s.dx * 1.4 {
-                verts.push(idx);
-            } else if s.dx >= s.dy * 1.4 {
-                horizs.push(idx);
-            }
-        }
-    }
-    if verts.len() < 2 || horizs.len() < 2 {
-        return None;
-    }
-
-    let mut best_board: Option<(usize, TicTacToeBoard)> = None;
-
-    for i in 0..verts.len() {
-        for j in (i + 1)..verts.len() {
-            let (vi1, vi2) = if infos[verts[i]].mean_x <= infos[verts[j]].mean_x {
-                (verts[i], verts[j])
-            } else {
-                (verts[j], verts[i])
-            };
-            let v1 = &infos[vi1];
-            let v2 = &infos[vi2];
-            let cell_w = v2.mean_x - v1.mean_x;
-            if !(36.0..=460.0).contains(&cell_w) {
-                continue;
-            }
-            let v_ov = v1.max_y.min(v2.max_y) - v1.min_y.max(v2.min_y);
-            let v_min_h = (v1.max_y - v1.min_y).min(v2.max_y - v2.min_y).max(1.0);
-            if v_ov < v_min_h * 0.45 {
-                continue;
-            }
-
-            for a in 0..horizs.len() {
-                for b in (a + 1)..horizs.len() {
-                    let (hi1, hi2) = if infos[horizs[a]].mean_y <= infos[horizs[b]].mean_y {
-                        (horizs[a], horizs[b])
-                    } else {
-                        (horizs[b], horizs[a])
-                    };
-                    let h1 = &infos[hi1];
-                    let h2 = &infos[hi2];
-                    let cell_h = h2.mean_y - h1.mean_y;
-                    if !(36.0..=460.0).contains(&cell_h) {
-                        continue;
-                    }
-                    let h_ov = h1.max_x.min(h2.max_x) - h1.min_x.max(h2.min_x);
-                    let h_min_w = (h1.max_x - h1.min_x).min(h2.max_x - h2.min_x).max(1.0);
-                    if h_ov < h_min_w * 0.45 {
-                        continue;
-                    }
-
-                    let h_left = h1.min_x.min(h2.min_x);
-                    let h_right = h1.max_x.max(h2.max_x);
-                    let v_top = v1.min_y.min(v2.min_y);
-                    let v_bot = v1.max_y.max(v2.max_y);
-
-                    if v1.mean_x < h_left - 35.0
-                        || v2.mean_x > h_right + 35.0
-                        || h1.mean_y < v_top - 35.0
-                        || h2.mean_y > v_bot + 35.0
-                    {
-                        continue;
-                    }
-
-                    let vx1 = v1.mean_x;
-                    let vx2 = v2.mean_x;
-                    let vy1 = h1.mean_y;
-                    let vy2 = h2.mean_y;
-                    let x0 = h_left.min(vx1 - cell_w * 0.85);
-                    let x3 = h_right.max(vx2 + cell_w * 0.85);
-                    let y0 = v_top.min(vy1 - cell_h * 0.85);
-                    let y3 = v_bot.max(vy2 + cell_h * 0.85);
-
-                    let col_cx = [
-                        (vx1 - cell_w * 0.52).max(x0 + 22.0).min(vx1 - 22.0),
-                        0.5 * (vx1 + vx2),
-                        (vx2 + cell_w * 0.52).min(x3 - 22.0).max(vx2 + 22.0),
-                    ];
-                    let row_cy = [
-                        (vy1 - cell_h * 0.52).max(y0 + 22.0).min(vy1 - 22.0),
-                        0.5 * (vy1 + vy2),
-                        (vy2 + cell_h * 0.52).min(y3 - 22.0).max(vy2 + 22.0),
-                    ];
-                    let mut centers = [[(0.0f32, 0.0f32); 3]; 3];
-                    for r in 0..3 {
-                        for c in 0..3 {
-                            centers[r][c] = (col_cx[c], row_cy[r]);
-                        }
-                    }
-
-                    let mut cells = [[CellOwner::Empty; 3]; 3];
-                    let mut user_circles = 0usize;
-                    let mut user_marks = 0usize;
-                    let mut ai_circles = 0usize;
-                    let mut ai_crosses = 0usize;
-                    let mut has_win_slash = false;
-                    let mut newest_idx = vi1.max(vi2).max(hi1).max(hi2);
-                    let slash_thresh = (cell_w.min(cell_h) * 1.80).max(165.0);
-
-                    for (s_idx, st) in infos.iter().enumerate() {
-                        if s_idx == vi1 || s_idx == vi2 || s_idx == hi1 || s_idx == hi2 {
-                            continue;
-                        }
-                        if st.mean_x < x0 - 35.0
-                            || st.mean_x > x3 + 35.0
-                            || st.mean_y < y0 - 35.0
-                            || st.mean_y > y3 + 35.0
-                        {
-                            continue;
-                        }
-                        newest_idx = newest_idx.max(s_idx);
-                        if st.straightness >= 0.80 && st.chord >= slash_thresh {
-                            has_win_slash = true;
-                            continue;
-                        }
-                        let col = if st.mean_x < vx1 {
-                            0
-                        } else if st.mean_x < vx2 {
-                            1
-                        } else {
-                            2
-                        };
-                        let row = if st.mean_y < vy1 {
-                            0
-                        } else if st.mean_y < vy2 {
-                            1
-                        } else {
-                            2
-                        };
-                        if !st.author_is_ai {
-                            cells[row][col] = CellOwner::User;
-                            user_marks += 1;
-                            if st.closed_loop {
-                                user_circles += 1;
-                            }
-                        } else {
-                            if cells[row][col] == CellOwner::Empty {
-                                cells[row][col] = CellOwner::Ai;
-                            }
-                            if st.closed_loop {
-                                ai_circles += 1;
-                            } else {
-                                ai_crosses += 1;
-                            }
-                        }
-                    }
-
-                    let ai_prefers_circle = if ai_circles + ai_crosses > 0 {
-                        ai_circles >= ai_crosses
-                    } else if user_marks > 0 {
-                        user_circles * 2 < user_marks
-                    } else {
-                        true
-                    };
-
-                    let board = TicTacToeBoard {
-                        vx1,
-                        vx2,
-                        vy1,
-                        vy2,
-                        x0,
-                        x3,
-                        y0,
-                        y3,
-                        centers,
-                        sym_r: (cell_w.min(cell_h) * 0.30).clamp(20.0, 42.0),
-                        cells,
-                        ai_prefers_circle,
-                        has_win_slash,
-                    };
-
-                    if best_board
-                        .as_ref()
-                        .is_none_or(|(best_idx, _)| newest_idx >= *best_idx)
-                    {
-                        best_board = Some((newest_idx, board));
-                    }
-                }
-            }
-        }
-    }
-
-    best_board.map(|(_, b)| b)
 }
 
 pub fn build_sketch_prompt(req: &SketchAskRequest) -> String {
@@ -669,47 +316,6 @@ pub fn build_sketch_prompt(req: &SketchAskRequest) -> String {
         }
     }
 
-    let infos = collect_vision_strokes(req);
-    let mut board_section = String::new();
-    if let Some(board) = detect_tictactoe_board(&infos) {
-        board_section.push_str("\nDETECTED 3x3 TIC-TAC-TOE BOARD STATE (authoritative):\n");
-        for r in 0..3 {
-            board_section.push_str(&format!("  Row {r}:"));
-            for c in 0..3 {
-                let (cx, cy) = board.centers[r][c];
-                let tag = match board.cells[r][c] {
-                    CellOwner::Empty => format!("EMPTY(cx={cx:.0},cy={cy:.0})"),
-                    CellOwner::User => "OCCUPIED_BY_USER(FORBIDDEN)".to_string(),
-                    CellOwner::Ai => "OCCUPIED_BY_AI(FORBIDDEN)".to_string(),
-                };
-                board_section.push_str(&format!(" [{r},{c}: {tag}]"));
-            }
-            board_section.push('\n');
-        }
-        let ai_op = if board.ai_prefers_circle {
-            "circle"
-        } else {
-            "cross"
-        };
-        if board.winner().is_some() || board.has_win_slash || board.empty_cells().is_empty() {
-            let outcome_desc = match board.winner() {
-                Some(CellOwner::User) => "the user won",
-                Some(CellOwner::Ai) => "you (AI) won",
-                _ => "the board is a draw / finished",
-            };
-            board_section.push_str(&format!(
-                "  GAME OVER ({outcome_desc}): Do NOT draw inside any board cell! Prefer returning a meaningful, natural `\"reply\"` overlay card (commenting on the game, key turning point, or offering a rematch), OR a thoughtful short message in open canvas space below y={:.0}.\n",
-                (board.y3 + 52.0).min(1220.0)
-            ));
-        } else if let Some((br, bc)) = board.best_ai_move() {
-            let (bx, by) = board.centers[br][bc];
-            board_section.push_str(&format!(
-                "  STRICT RULE: NEVER draw on any OCCUPIED cell! Play `{ai_op}` (`r`: {:.0}) ONLY inside an EMPTY cell (recommended optimal empty cell `[{br},{bc}]` at `cx`: {bx:.0}, `cy`: {by:.0}).\n",
-                board.sym_r
-            ));
-        }
-    }
-
     format!(
         "You are collaborating on an unlimited e-ink Sketchpad (`1000` wide x `1300` tall coordinate grid shown in the image).\n\
          - RED ink = the user's strokes.\n\
@@ -717,29 +323,29 @@ pub fn build_sketch_prompt(req: &SketchAskRequest) -> String {
          - Light blue lines mark every 100 units (`x` in `0..1000` left-to-right, `y` in `0..1300` top-to-bottom).\n\
          \n\
          Recent strokes in `0..1000 x 0..1300` grid coordinates:\n\
-         {stroke_summary}{board_section}\n\
+         {stroke_summary}\n\
          INSTRUCTIONS — JUDGE WHETHER TO SKETCH ON THE CANVAS OR SEND AN OVERLAY REPLY:\n\
          1. Inspect what the user drew or wrote, and choose the single best response mode:\n\
             - **SKETCH ON CANVAS (`\"mode\": \"sketch\"`, with `\"draw\": [...]`)** when:\n\
-              * Playing an active visual/board game (Tic-Tac-Toe move, Hangman, Dots & Boxes, Pictionary, Connect-4): make ONLY your single next legal/smart move inside an EMPTY cell/spot! Play whichever symbol (`O` via `circle` or `X` via `cross`) opposes the user's symbol (or make the opening move if the board is blank). If your move completes 3-in-a-row, also draw the winning strike-through `line`.\n\
-              * The user explicitly asked you to draw/sketch something, drew an incomplete diagram/flowchart/shape to complete, or wrote a short equation (`3x + 5 = 20`, `2 + 2 =`) expecting an inline drawn solution.\n\
+              * The user asked you to draw or sketch an idea, architecture diagram, flowchart, state machine, data structure, or visual note.\n\
+              * The user drew an incomplete diagram, flowchart, box-and-arrow layout, or shape to extend, annotate, or complete.\n\
+              * The user wrote a short equation or visual problem (`3x + 5 = 20`, `2 + 2 =`) expecting an inline drawn solution.\n\
             - **OVERLAY REPLY CARD (`\"mode\": \"reply\"`, with `\"question\"` + `\"reply\"`)** when:\n\
-              * The user wrote a handwritten question, brainstorm note, or asked for an explanation, design critique, architecture review, debugging advice, or multi-sentence answer where clean typeset text in a collapsible overlay card is much clearer than scribbling blocky letters on the canvas.\n\
-              * A board game is already finished (`GAME OVER`) and a meaningful, conversational comment (max 50 words) is better than generic canvas text.\n\
-         2. NEVER override or draw symbols (`circle`, `cross`, `text`, `rect`) on top of existing RED user strokes or occupied game cells!\n\
+              * The user wrote a handwritten question, brainstorm note, or asked for an explanation, design critique, architecture review, debugging advice, or multi-sentence answer where clean typeset text in a collapsible overlay card is clearer than block letters on the canvas.\n\
+         2. Place new shapes and labels in open space near the relevant sketch elements, and NEVER draw directly on top of existing RED user strokes.\n\
          3. Respond ONLY with a single valid JSON object in ONE of these two schemas (no markdown prose outside JSON):\n\
             Schema A (Sketch directly onto canvas):\n\
             {{\"mode\": \"sketch\", \"draw\": [\n\
-              {{\"op\": \"circle\", \"cx\": 500, \"cy\": 450, \"r\": 42, \"width\": 4.2}},\n\
-              {{\"op\": \"cross\", \"cx\": 320, \"cy\": 450, \"r\": 38, \"width\": 4.2}},\n\
-              {{\"op\": \"line\", \"x1\": 100, \"y1\": 200, \"x2\": 300, \"y2\": 200, \"width\": 4.0}},\n\
-              {{\"op\": \"arrow\", \"x1\": 300, \"y1\": 500, \"x2\": 460, \"y2\": 500, \"width\": 3.8}},\n\
               {{\"op\": \"rect\", \"x\": 470, \"y\": 460, \"w\": 180, \"h\": 80, \"width\": 3.8}},\n\
+              {{\"op\": \"arrow\", \"x1\": 300, \"y1\": 500, \"x2\": 460, \"y2\": 500, \"width\": 3.8}},\n\
+              {{\"op\": \"line\", \"x1\": 100, \"y1\": 200, \"x2\": 300, \"y2\": 200, \"width\": 4.0}},\n\
+              {{\"op\": \"circle\", \"cx\": 500, \"cy\": 300, \"r\": 42, \"width\": 4.0}},\n\
+              {{\"op\": \"cross\", \"cx\": 320, \"cy\": 300, \"r\": 28, \"width\": 3.8}},\n\
               {{\"op\": \"polyline\", \"points\": [[200,300],[240,260],[280,300]], \"smooth\": true, \"closed\": false, \"width\": 3.8}},\n\
               {{\"op\": \"text\", \"x\": 480, \"y\": 488, \"text\": \"CACHE\", \"size\": 26}}\n\
             ]}}\n\
             Schema B (Collapsible typeset overlay reply card):\n\
-            {{\"mode\": \"reply\", \"question\": \"<concise 3-12 word summary of user's handwritten prompt/board>\", \"reply\": \"<direct, insightful, meaningful plain-text response, max 60 words>\"}}\n\
+            {{\"mode\": \"reply\", \"question\": \"<concise 3-12 word summary of user's handwritten prompt or diagram>\", \"reply\": \"<direct, insightful, meaningful plain-text response, max 60 words>\"}}\n\
          Output ONLY valid JSON."
     )
 }
@@ -772,11 +378,6 @@ pub fn parse_sketch_ai_strokes(raw: &str, req: &SketchAskRequest) -> Result<Vec<
     let scale_w = (req.view_w.max(100.0) / VISION_W as f32).clamp(0.25, 4.0);
     let map = |vx: f32, vy: f32| map_vision_to_world(vx, vy, req);
     let infos = collect_vision_strokes(req);
-    let ttt_board = detect_tictactoe_board(&infos);
-    let board_game_over = ttt_board
-        .as_ref()
-        .is_some_and(|b| b.winner().is_some() || b.has_win_slash || b.empty_cells().is_empty());
-    let mut ttt_move_placed: Option<(usize, usize)> = None;
     let mut out = Vec::new();
 
     for item in ops {
@@ -796,25 +397,6 @@ pub fn parse_sketch_ai_strokes(raw: &str, req: &SketchAskRequest) -> Result<Vec<
                 let Some((x1, y1, x2, y2)) = endpoints_field(item) else {
                     continue;
                 };
-                if let Some(board) = &ttt_board {
-                    let mid_x = 0.5 * (x1 + x2);
-                    let mid_y = 0.5 * (y1 + y2);
-                    let len = (x2 - x1).hypot(y2 - y1);
-                    if board.contains_point(mid_x, mid_y, 20.0) {
-                        if board_game_over {
-                            continue;
-                        }
-                        // Only allow a strike-through line inside the board if AI's move actually wins!
-                        if len >= 140.0 {
-                            let won = ttt_move_placed.is_some_and(|(mr, mc)| {
-                                TicTacToeBoard::would_win(&board.cells, CellOwner::Ai, mr, mc)
-                            });
-                            if !won {
-                                continue;
-                            }
-                        }
-                    }
-                }
                 out.push(crate::ink::line_mapped(x1, y1, x2, y2, width, map));
             }
             "arrow" => {
@@ -827,55 +409,16 @@ pub fn parse_sketch_ai_strokes(raw: &str, req: &SketchAskRequest) -> Result<Vec<
                 let Some((raw_cx, raw_cy)) = center_field(item) else {
                     continue;
                 };
-                let mut rx = f32_field(item, "rx")
+                let rx = f32_field(item, "rx")
                     .or_else(|| f32_field(item, "r"))
                     .or_else(|| f32_field(item, "radius"))
                     .or_else(|| f32_field(item, "size"))
                     .unwrap_or(40.0);
-                let mut ry = f32_field(item, "ry")
+                let ry = f32_field(item, "ry")
                     .or_else(|| f32_field(item, "r"))
                     .or_else(|| f32_field(item, "radius"))
                     .unwrap_or(rx);
-
-                let (cx, cy) = if let Some(board) = &ttt_board {
-                    if board.contains_point(raw_cx, raw_cy, 65.0) {
-                        if board_game_over || ttt_move_placed.is_some() {
-                            continue;
-                        }
-                        let (r, c) = board.cell_at(raw_cx, raw_cy);
-                        let (tr, tc) = if board.cells[r][c] == CellOwner::Empty {
-                            (r, c)
-                        } else if let Some(best) = board.best_ai_move() {
-                            println!(
-                                "[sketch-ai] blocked circle override on occupied cell ({r},{c}); relocated to empty cell ({},{})",
-                                best.0, best.1
-                            );
-                            best
-                        } else {
-                            continue;
-                        };
-                        ttt_move_placed = Some((tr, tc));
-                        let (ccx, ccy) = board.centers[tr][tc];
-                        let final_x = if (tr, tc) == (r, c) {
-                            0.72 * ccx + 0.28 * raw_cx
-                        } else {
-                            ccx
-                        };
-                        let final_y = if (tr, tc) == (r, c) {
-                            0.72 * ccy + 0.28 * raw_cy
-                        } else {
-                            ccy
-                        };
-                        rx = rx.clamp(board.sym_r * 0.65, board.sym_r * 1.15);
-                        ry = ry.clamp(board.sym_r * 0.65, board.sym_r * 1.15);
-                        (final_x, final_y)
-                    } else {
-                        nudge_away_from_user_ink(raw_cx, raw_cy, rx.max(ry), &infos)
-                    }
-                } else {
-                    nudge_away_from_user_ink(raw_cx, raw_cy, rx.max(ry), &infos)
-                };
-
+                let (cx, cy) = nudge_away_from_user_ink(raw_cx, raw_cy, rx.max(ry), &infos);
                 if (rx - ry).abs() <= f32::EPSILON {
                     out.push(crate::ink::circle_mapped(cx, cy, rx, width, map));
                 } else {
@@ -886,49 +429,11 @@ pub fn parse_sketch_ai_strokes(raw: &str, req: &SketchAskRequest) -> Result<Vec<
                 let Some((raw_cx, raw_cy)) = center_field(item) else {
                     continue;
                 };
-                let mut r = f32_field(item, "r")
+                let r = f32_field(item, "r")
                     .or_else(|| f32_field(item, "radius"))
                     .or_else(|| f32_field(item, "size"))
                     .unwrap_or(36.0);
-
-                let (cx, cy) = if let Some(board) = &ttt_board {
-                    if board.contains_point(raw_cx, raw_cy, 65.0) {
-                        if board_game_over || ttt_move_placed.is_some() {
-                            continue;
-                        }
-                        let (row, col) = board.cell_at(raw_cx, raw_cy);
-                        let (tr, tc) = if board.cells[row][col] == CellOwner::Empty {
-                            (row, col)
-                        } else if let Some(best) = board.best_ai_move() {
-                            println!(
-                                "[sketch-ai] blocked cross override on occupied cell ({row},{col}); relocated to empty cell ({},{})",
-                                best.0, best.1
-                            );
-                            best
-                        } else {
-                            continue;
-                        };
-                        ttt_move_placed = Some((tr, tc));
-                        let (ccx, ccy) = board.centers[tr][tc];
-                        let final_x = if (tr, tc) == (row, col) {
-                            0.72 * ccx + 0.28 * raw_cx
-                        } else {
-                            ccx
-                        };
-                        let final_y = if (tr, tc) == (row, col) {
-                            0.72 * ccy + 0.28 * raw_cy
-                        } else {
-                            ccy
-                        };
-                        r = r.clamp(board.sym_r * 0.65, board.sym_r * 1.12);
-                        (final_x, final_y)
-                    } else {
-                        nudge_away_from_user_ink(raw_cx, raw_cy, r, &infos)
-                    }
-                } else {
-                    nudge_away_from_user_ink(raw_cx, raw_cy, r, &infos)
-                };
-
+                let (cx, cy) = nudge_away_from_user_ink(raw_cx, raw_cy, r, &infos);
                 out.extend(crate::ink::cross_mapped(cx, cy, r, width, map));
             }
             "rect" | "rectangle" | "box" => {
@@ -960,16 +465,6 @@ pub fn parse_sketch_ai_strokes(raw: &str, req: &SketchAskRequest) -> Result<Vec<
                     }
                 }
                 if pts.len() >= 2 {
-                    if let Some(board) = &ttt_board {
-                        let mx = pts.iter().map(|p| p.0).sum::<f32>() / pts.len() as f32;
-                        let my = pts.iter().map(|p| p.1).sum::<f32>() / pts.len() as f32;
-                        if board.contains_point(mx, my, 30.0) {
-                            let (r, c) = board.cell_at(mx, my);
-                            if board_game_over || board.cells[r][c] != CellOwner::Empty {
-                                continue;
-                            }
-                        }
-                    }
                     let closed = item
                         .get("closed")
                         .and_then(|v| v.as_bool())
@@ -1374,8 +869,6 @@ pub fn make_immediate_response(
 
 #[cfg(test)]
 mod tests {
-    use std::f32::consts::TAU;
-
     use kainote_protocol::StrokePoint;
 
     use super::*;
@@ -1419,7 +912,7 @@ mod tests {
             {"op": "circle", "cx": 500, "cy": 650, "r": 45, "width": 4.2},
             {"op": "cross", "cx": 300, "cy": 450, "r": 36},
             {"op": "arrow", "x1": 200, "y1": 800, "x2": 500, "y2": 800},
-            {"op": "text", "x": 350, "y": 950, "text": "WIN!", "size": 30}
+            {"op": "text", "x": 350, "y": 950, "text": "NODE A", "size": 30}
           ]
         }
         ```"#;
@@ -1428,114 +921,6 @@ mod tests {
         assert!(strokes
             .iter()
             .all(|s| s.author_is_ai && !s.points.is_empty()));
-    }
-
-    #[test]
-    fn prevents_ai_circle_from_overriding_user_x_in_tictactoe() {
-        let line = |id: &str, x0: f32, y0: f32, x1: f32, y1: f32, is_ai: bool| Stroke {
-            id: id.into(),
-            page: 0,
-            tool: ToolKind::Pen,
-            width: 4.0,
-            points: vec![
-                StrokePoint {
-                    x: x0,
-                    y: y0,
-                    pressure: 0.8,
-                },
-                StrokePoint {
-                    x: x1,
-                    y: y1,
-                    pressure: 0.8,
-                },
-            ],
-            timestamp_ms: 1,
-            author_is_ai: is_ai,
-        };
-
-        // Reproduce the exact `7f2035ea` game state in 1000x1300 vision space (`view_w=1000, view_h=1300`):
-        // - Grid: vx1=258, vx2=460; vy1=405, vy2=505
-        // - AI `O` at (0,0) and (0,1)
-        // - User `X` at (1,1), (2,2), and (0,2) -> User threatens diagonal win at (2,0)!
-        let mut circle_00 = Vec::new();
-        let mut circle_01 = Vec::new();
-        for i in 0..=16 {
-            let a = (i as f32 / 16.0) * TAU;
-            circle_00.push(StrokePoint {
-                x: 205.0 + 28.0 * a.cos(),
-                y: 345.0 + 28.0 * a.sin(),
-                pressure: 0.8,
-            });
-            circle_01.push(StrokePoint {
-                x: 360.0 + 28.0 * a.cos(),
-                y: 345.0 + 28.0 * a.sin(),
-                pressure: 0.8,
-            });
-        }
-        let req = SketchAskRequest {
-            doc_id: "ttt".into(),
-            view_x: 0.0,
-            view_y: 0.0,
-            view_w: 1000.0,
-            view_h: 1300.0,
-            strokes: vec![
-                line("v1", 258.0, 285.0, 258.0, 650.0, false),
-                line("v2", 460.0, 275.0, 460.0, 660.0, false),
-                line("h1", 135.0, 405.0, 605.0, 405.0, false),
-                line("h2", 160.0, 505.0, 590.0, 505.0, false),
-                Stroke {
-                    id: "ai0".into(),
-                    page: 0,
-                    tool: ToolKind::Pen,
-                    width: 4.0,
-                    points: circle_00,
-                    timestamp_ms: 2,
-                    author_is_ai: true,
-                },
-                Stroke {
-                    id: "ai1".into(),
-                    page: 0,
-                    tool: ToolKind::Pen,
-                    width: 4.0,
-                    points: circle_01,
-                    timestamp_ms: 3,
-                    author_is_ai: true,
-                },
-                // User X at center (1,1)
-                line("ux_c1", 345.0, 440.0, 385.0, 480.0, false),
-                line("ux_c2", 385.0, 440.0, 345.0, 480.0, false),
-                // User X at bottom-right (2,2)
-                line("ux_br1", 520.0, 520.0, 565.0, 570.0, false),
-                line("ux_br2", 565.0, 520.0, 520.0, 570.0, false),
-                // User X at top-right (0,2)
-                line("ux_tr1", 515.0, 330.0, 555.0, 380.0, false),
-                line("ux_tr2", 555.0, 330.0, 515.0, 380.0, false),
-            ],
-        };
-
-        let prompt = build_sketch_prompt(&req);
-        assert!(prompt.contains("[2,2: OCCUPIED_BY_USER(FORBIDDEN)]"));
-
-        // Even if the LLM erroneously attempts to draw a circle on top of User's bottom-right X at (545, 590):
-        let bad_ai_json = r#"{"draw":[{"op":"circle","cx":545,"cy":590,"r":38}]}"#;
-        let strokes = parse_sketch_ai_strokes(bad_ai_json, &req).unwrap();
-        assert_eq!(strokes.len(), 1);
-        let mean_x =
-            strokes[0].points.iter().map(|p| p.x).sum::<f32>() / strokes[0].points.len() as f32;
-        let mean_y =
-            strokes[0].points.iter().map(|p| p.y).sum::<f32>() / strokes[0].points.len() as f32;
-        // Must NOT be in occupied bottom-right (2,2) (`y > 505`); must relocate to an empty
-        // immediate-threat-blocking cell (`(1,2)` blocks User's `(0,2)+(2,2)` column threat, or `(2,0)` blocks diagonal)!
-        assert!(
-            !(mean_x > 460.0 && mean_y > 505.0),
-            "must never land in occupied cell (2,2), got ({mean_x}, {mean_y})"
-        );
-        let in_12 = mean_x > 460.0 && (405.0..505.0).contains(&mean_y);
-        let in_20 = mean_x < 258.0 && mean_y > 505.0;
-        assert!(
-            in_12 || in_20,
-            "expected empty threat-blocking cell (1,2) or (2,0), got ({mean_x}, {mean_y})"
-        );
     }
 
     #[test]

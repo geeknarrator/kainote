@@ -56,7 +56,6 @@ fn parse_http_url(raw: &str) -> Option<ParsedHttpUrl> {
     if scheme != "http" && scheme != "https" {
         return None;
     }
-
     let (authority, path_and_query) = match rest.find(['/', '?']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
@@ -64,44 +63,37 @@ fn parse_http_url(raw: &str) -> Option<ParsedHttpUrl> {
     if authority.is_empty() || authority.contains('@') {
         return None;
     }
-
+    let parse_opt_port = |p: &str| -> Option<Option<u16>> {
+        if p.is_empty() {
+            Some(None)
+        } else {
+            p.parse::<u16>().ok().map(Some)
+        }
+    };
     let (host_raw, port) = if authority.starts_with('[') {
         let close = authority.find(']')?;
-        let host_part = &authority[..=close];
         let after = &authority[close + 1..];
-        let parsed_port = if let Some(p_str) = after.strip_prefix(':') {
-            if p_str.is_empty() {
-                None
-            } else {
-                Some(p_str.parse::<u16>().ok()?)
-            }
+        let p = if let Some(p_str) = after.strip_prefix(':') {
+            parse_opt_port(p_str)?
         } else if after.is_empty() {
             None
         } else {
             return None;
         };
-        (host_part, parsed_port)
+        (&authority[..=close], p)
     } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-        if p_str.is_empty() {
-            (h, None)
-        } else {
-            (h, Some(p_str.parse::<u16>().ok()?))
-        }
+        (h, parse_opt_port(p_str)?)
     } else {
         (authority, None)
     };
-
     let host = host_raw.trim().to_ascii_lowercase();
     if host.is_empty() {
         return None;
     }
-
-    let (raw_path, query) = if let Some((p, q)) = path_and_query.split_once('?') {
-        (p, Some(q.to_string()))
-    } else {
-        (path_and_query, None)
+    let (raw_path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q.to_string())),
+        None => (path_and_query, None),
     };
-
     let path = normalize_url_path(if raw_path.is_empty() { "/" } else { raw_path });
     Some(ParsedHttpUrl {
         scheme,
@@ -140,94 +132,76 @@ pub fn resolve_url(base_url: Option<&str>, href: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let lower_head = trimmed.get(..12).unwrap_or(trimmed).to_ascii_lowercase();
-    if lower_head.starts_with("data:")
-        || lower_head.starts_with("javascript:")
-        || lower_head.starts_with("mailto:")
-        || lower_head.starts_with("tel:")
-        || lower_head.starts_with("blob:")
-        || lower_head.starts_with("file:")
+    let head = trimmed.get(..12).unwrap_or(trimmed).to_ascii_lowercase();
+    if ["data:", "javascript:", "mailto:", "tel:", "blob:", "file:"]
+        .iter()
+        .any(|p| head.starts_with(p))
     {
         return None;
     }
-
-    if lower_head.starts_with("http://") || lower_head.starts_with("https://") {
-        let parsed = parse_http_url(trimmed)?;
-        return Some(format_http_url(&parsed, false));
+    if head.starts_with("http://") || head.starts_with("https://") {
+        return parse_http_url(trimmed).map(|p| format_http_url(&p, false));
     }
-
     let base = parse_http_url(base_url?)?;
-    if let Some(after_slashes) = trimmed.strip_prefix("//") {
-        let candidate = format!("{}://{after_slashes}", base.scheme);
-        let parsed = parse_http_url(&candidate)?;
-        return Some(format_http_url(&parsed, false));
+    if let Some(after) = trimmed.strip_prefix("//") {
+        return parse_http_url(&format!("{}://{after}", base.scheme))
+            .map(|p| format_http_url(&p, false));
     }
-
     let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
     if without_frag.is_empty() {
         return Some(format_http_url(&base, false));
     }
-
     let (rel_path, query) = match without_frag.split_once('?') {
         Some((p, q)) => (p, Some(q.to_string())),
         None => (without_frag, None),
     };
-
-    let combined_path = if rel_path.starts_with('/') {
+    let path = if rel_path.starts_with('/') {
         normalize_url_path(rel_path)
     } else if rel_path.is_empty() {
         base.path.clone()
     } else {
-        let dir = match base.path.rfind('/') {
-            Some(idx) => &base.path[..=idx],
-            None => "/",
-        };
+        let dir = base.path.rfind('/').map_or("/", |idx| &base.path[..=idx]);
         normalize_url_path(&format!("{dir}{rel_path}"))
-    };
-
-    let resolved_query = if query.is_some() {
-        query
-    } else if rel_path.is_empty() {
-        base.query
-    } else {
-        None
     };
     let resolved = ParsedHttpUrl {
         scheme: base.scheme,
         host: base.host,
         port: base.port,
-        path: combined_path,
-        query: resolved_query,
+        path,
+        query: if query.is_some() {
+            query
+        } else if rel_path.is_empty() {
+            base.query
+        } else {
+            None
+        },
     };
     Some(format_http_url(&resolved, false))
 }
 
 fn is_x_host(host: &str) -> bool {
-    matches!(
-        host,
-        "x.com"
-            | "www.x.com"
-            | "mobile.x.com"
-            | "twitter.com"
-            | "www.twitter.com"
-            | "mobile.twitter.com"
-    )
+    let bare = host
+        .strip_prefix("www.")
+        .or_else(|| host.strip_prefix("mobile."))
+        .unwrap_or(host);
+    bare == "x.com" || bare == "twitter.com"
 }
 
-fn is_tracking_param(key_lower: &str, host: &str) -> bool {
-    if key_lower.starts_with("utm_") {
-        return true;
-    }
-    if matches!(
-        key_lower,
-        "ref" | "ref_src" | "ref_url" | "fbclid" | "gclid" | "mc_cid" | "mc_eid" | "igshid" | "spm"
-    ) {
-        return true;
-    }
-    if is_x_host(host) && matches!(key_lower, "s" | "t") {
-        return true;
-    }
-    false
+fn is_tracking_param(k: &str, host: &str) -> bool {
+    k.starts_with("utm_")
+        || matches!(
+            k,
+            "ref"
+                | "ref_src"
+                | "ref_url"
+                | "fbclid"
+                | "gclid"
+                | "mc_cid"
+                | "mc_eid"
+                | "igshid"
+                | "spm"
+        )
+        || (is_x_host(host) && matches!(k, "s" | "t"))
 }
 
 fn format_http_url(parsed: &ParsedHttpUrl, canonicalize: bool) -> String {
@@ -236,60 +210,44 @@ fn format_http_url(parsed: &ParsedHttpUrl, canonicalize: bool) -> String {
         ("http", Some(80)) | ("https", Some(443)) | (_, None)
     );
     let port_part = match (omit_port, parsed.port) {
-        (true, _) | (_, None) => String::new(),
         (false, Some(p)) => format!(":{p}"),
-    };
-
-    let path = if canonicalize && parsed.path.len() > 1 {
-        let trimmed = parsed.path.trim_end_matches('/');
-        if trimmed.is_empty() {
-            "/".to_string()
-        } else {
-            trimmed.to_string()
-        }
-    } else {
-        parsed.path.clone()
-    };
-
-    let query_part = match &parsed.query {
-        Some(q) if !q.is_empty() => {
-            if canonicalize {
-                let mut kept: Vec<(&str, Option<&str>)> = Vec::new();
-                for pair in q.split('&') {
-                    if pair.is_empty() {
-                        continue;
-                    }
-                    let (k, v) = match pair.split_once('=') {
-                        Some((k, v)) => (k, Some(v)),
-                        None => (pair, None),
-                    };
-                    let k_lower = k.to_ascii_lowercase();
-                    if is_tracking_param(&k_lower, &parsed.host) {
-                        continue;
-                    }
-                    kept.push((k, v));
-                }
-                kept.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
-                if kept.is_empty() {
-                    String::new()
-                } else {
-                    let encoded = kept
-                        .into_iter()
-                        .map(|(k, v)| match v {
-                            Some(val) => format!("{k}={val}"),
-                            None => k.to_string(),
-                        })
-                        .collect::<Vec<_>>()
-                        .join("&");
-                    format!("?{encoded}")
-                }
-            } else {
-                format!("?{q}")
-            }
-        }
         _ => String::new(),
     };
-
+    let path = if canonicalize && parsed.path.len() > 1 {
+        let t = parsed.path.trim_end_matches('/');
+        if t.is_empty() {
+            "/"
+        } else {
+            t
+        }
+    } else {
+        parsed.path.as_str()
+    };
+    let query_part = match parsed.query.as_deref().filter(|q| !q.is_empty()) {
+        Some(q) if canonicalize => {
+            let mut kept: Vec<(&str, Option<&str>)> = q
+                .split('&')
+                .filter(|p| !p.is_empty())
+                .map(|p| match p.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (p, None),
+                })
+                .filter(|(k, _)| !is_tracking_param(&k.to_ascii_lowercase(), &parsed.host))
+                .collect();
+            kept.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+            if kept.is_empty() {
+                String::new()
+            } else {
+                let enc: Vec<String> = kept
+                    .into_iter()
+                    .map(|(k, v)| v.map_or_else(|| k.to_string(), |val| format!("{k}={val}")))
+                    .collect();
+                format!("?{}", enc.join("&"))
+            }
+        }
+        Some(q) => format!("?{q}"),
+        None => String::new(),
+    };
     format!(
         "{}://{}{}{}{}",
         parsed.scheme, parsed.host, port_part, path, query_part
@@ -302,56 +260,49 @@ pub fn canonicalize_url(raw: &str, canonical_hint: Option<&str>) -> String {
         .filter(|h| !h.is_empty())
         .and_then(|hint| resolve_url(Some(raw), hint).or_else(|| resolve_url(None, hint)))
         .unwrap_or_else(|| raw.trim().to_string());
-
-    if let Some(parsed) = parse_http_url(&effective) {
-        format_http_url(&parsed, true)
-    } else {
-        effective
-    }
+    parse_http_url(&effective).map_or(effective, |p| format_http_url(&p, true))
 }
 
 pub fn is_shortener_url(url: &str) -> bool {
-    let Some(parsed) = parse_http_url(url) else {
-        return false;
-    };
-    let host = parsed.host.strip_prefix("www.").unwrap_or(&parsed.host);
-    matches!(host, "t.co" | "bit.ly" | "tinyurl.com")
+    parse_http_url(url).is_some_and(|p| {
+        matches!(
+            p.host.strip_prefix("www.").unwrap_or(&p.host),
+            "t.co" | "bit.ly" | "tinyurl.com"
+        )
+    })
 }
 
-pub fn resolve_short_url_with<F>(url: &str, resolver: F) -> String
-where
-    F: FnOnce(&str) -> Option<String>,
-{
-    let trimmed = url.trim();
-    if !is_shortener_url(trimmed) {
-        return trimmed.to_string();
+pub fn resolve_short_url_with<F: FnOnce(&str) -> Option<String>>(url: &str, resolver: F) -> String {
+    let t = url.trim();
+    if !is_shortener_url(t) {
+        return t.to_string();
     }
-    match resolver(trimmed) {
-        Some(resolved) if !resolved.trim().is_empty() => resolved.trim().to_string(),
-        _ => trimmed.to_string(),
-    }
+    resolver(t)
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| t.to_string())
 }
 
 #[cfg(test)]
 pub fn resolve_short_url(url: &str) -> String {
-    resolve_short_url_with(url, |short_url| {
+    resolve_short_url_with(url, |u| {
         let limits = FetchLimits {
             max_bytes: 64 * 1024,
             ..FetchLimits::default()
         };
-        fetch(short_url, limits).ok().map(|resp| resp.final_url)
+        fetch(u, limits).ok().map(|r| r.final_url)
     })
 }
 
 fn strip_arxiv_version(id: &str) -> &str {
-    if let Some(v_pos) = id.rfind('v') {
-        let suffix = &id[v_pos + 1..];
-        if !suffix.is_empty()
-            && suffix.bytes().all(|b| b.is_ascii_digit())
-            && v_pos > 0
-            && id.as_bytes()[v_pos - 1].is_ascii_digit()
+    if let Some(v) = id.rfind('v') {
+        let suf = &id[v + 1..];
+        if v > 0
+            && !suf.is_empty()
+            && suf.bytes().all(|b| b.is_ascii_digit())
+            && id.as_bytes()[v - 1].is_ascii_digit()
         {
-            return &id[..v_pos];
+            return &id[..v];
         }
     }
     id
@@ -361,122 +312,96 @@ fn is_x_url(url: &str) -> bool {
     parse_http_url(url).is_some_and(|p| is_x_host(&p.host))
 }
 
-fn primary_outbound_url(cand: &Candidate) -> Option<String> {
-    for link in &cand.links {
-        if !is_x_url(link) {
-            return Some(link.clone());
-        }
-    }
-    cand.url.as_ref().filter(|u| !is_x_url(u)).cloned()
-}
-
 fn candidate_identity_keys(cand: &Candidate) -> Vec<String> {
     let mut keys = Vec::new();
-    let mut push_unique = |k: String| {
+    let mut push = |k: String| {
         if !k.is_empty() && !keys.contains(&k) {
             keys.push(k);
         }
     };
-
-    push_unique(cand.key.clone());
-    if let Some(arxiv_id) = cand.key.strip_prefix("arxiv:") {
-        push_unique(format!("arxiv:{}", strip_arxiv_version(arxiv_id)));
+    push(cand.key.clone());
+    if let Some(id) = cand.key.strip_prefix("arxiv:") {
+        push(format!("arxiv:{}", strip_arxiv_version(id)));
     }
-
-    if let Some(ref u) = cand.url {
+    let mut add_url = |u: &str| {
         if !is_x_url(u) {
-            push_unique(format!("url:{u}"));
+            push(format!("url:{u}"));
             if u.contains("arxiv.org") {
                 if let Some(id) = extract_arxiv_id(u) {
-                    push_unique(format!("arxiv:{id}"));
-                    push_unique(format!("arxiv:{}", strip_arxiv_version(&id)));
+                    push(format!("arxiv:{id}"));
+                    push(format!("arxiv:{}", strip_arxiv_version(&id)));
                 }
             }
         }
+    };
+    if let Some(ref u) = cand.url {
+        add_url(u);
     }
-
-    if let Some(primary) = primary_outbound_url(cand) {
-        push_unique(format!("url:{primary}"));
-        if primary.contains("arxiv.org") {
-            if let Some(id) = extract_arxiv_id(&primary) {
-                push_unique(format!("arxiv:{id}"));
-                push_unique(format!("arxiv:{}", strip_arxiv_version(&id)));
-            }
-        }
+    if let Some(primary) = cand
+        .links
+        .iter()
+        .find(|l| !is_x_url(l))
+        .or(cand.url.as_ref().filter(|u| !is_x_url(u)))
+    {
+        add_url(primary);
     }
-
     keys
 }
 
 fn format_bookmark_prefix(author: Option<&str>, tweet_text: &str) -> String {
     let clean = tweet_text.trim();
     if let Some(a) = author.map(str::trim).filter(|s| !s.is_empty()) {
-        let handle = if a.starts_with('@') || a.contains(' ') {
+        let h = if a.starts_with('@') || a.contains(' ') {
             a.to_string()
         } else {
             format!("@{a}")
         };
-        format!("> Bookmarked: {handle} — {clean}")
+        format!("> Bookmarked: {h} — {clean}")
     } else {
         format!("> Bookmarked: {clean}")
     }
 }
 
 fn merge_candidates(existing: &mut Candidate, incoming: Candidate) {
-    let existing_is_x = existing.key.starts_with("x:") || existing.source == "X BOOKMARK";
-    let incoming_is_x = incoming.key.starts_with("x:") || incoming.source == "X BOOKMARK";
-
-    // Preserve `"X BOOKMARK"` badge when either side is a bookmark; otherwise prefer specific
-    // feed/arXiv badges over generic `"SEARCH"`.
+    let ex_x = existing.key.starts_with("x:") || existing.source == "X BOOKMARK";
+    let in_x = incoming.key.starts_with("x:") || incoming.source == "X BOOKMARK";
     if (incoming.skip_triage && !existing.skip_triage)
         || (existing.source == "SEARCH" && incoming.source != "SEARCH")
     {
         existing.source = incoming.source.clone();
     }
-    existing.skip_triage = existing.skip_triage || incoming.skip_triage;
-
-    // Prefer canonical article/arXiv key & URL over an X status wrapper so seen-tracking
-    // covers the underlying primary source on future runs.
+    existing.skip_triage |= incoming.skip_triage;
     if existing.key.starts_with("x:") && !incoming.key.starts_with("x:") {
         existing.key = incoming.key.clone();
     }
-    match (&existing.url, &incoming.url) {
-        (None, Some(u)) => existing.url = Some(u.clone()),
-        (Some(eu), Some(iu)) if is_x_url(eu) && !is_x_url(iu) => {
+    if let Some(ref iu) = incoming.url {
+        if existing
+            .url
+            .as_deref()
+            .is_none_or(|eu| is_x_url(eu) && !is_x_url(iu))
+        {
             existing.url = Some(iu.clone());
         }
-        _ => {}
     }
-
-    // Prefer real article title/author/published metadata when merging an X post with an article.
-    if incoming.title.is_some() && (existing.title.is_none() || (existing_is_x && !incoming_is_x)) {
+    let prefer_inc = ex_x && !in_x;
+    if incoming.title.is_some() && (existing.title.is_none() || prefer_inc) {
         existing.title = incoming.title;
     }
-    let existing_author_snapshot = existing.author.clone();
-    if incoming.author.is_some() && (existing.author.is_none() || (existing_is_x && !incoming_is_x))
-    {
+    let prev_author = existing.author.clone();
+    if incoming.author.is_some() && (existing.author.is_none() || prefer_inc) {
         existing.author = incoming.author.clone();
     }
-    if incoming.published.is_some()
-        && (existing.published.is_none() || (existing_is_x && !incoming_is_x))
-    {
+    if incoming.published.is_some() && (existing.published.is_none() || prefer_inc) {
         existing.published = incoming.published;
     }
-
-    // Merge text: if one side is a bookmark post and the other is the article summary/body,
-    // keep the bookmark note above the article text per §5.4.
-    if existing_is_x && !incoming_is_x && !incoming.text.trim().is_empty() {
+    if ex_x && !in_x && !incoming.text.trim().is_empty() {
         if existing.text.trim().is_empty() {
             existing.text = incoming.text;
         } else if !existing.text.starts_with("> Bookmarked:") {
-            let note = format_bookmark_prefix(existing_author_snapshot.as_deref(), &existing.text);
+            let note = format_bookmark_prefix(prev_author.as_deref(), &existing.text);
             existing.text = format!("{note}\n\n{}", incoming.text.trim());
         }
-    } else if !existing_is_x
-        && incoming_is_x
-        && incoming.skip_triage
-        && !incoming.text.trim().is_empty()
-    {
+    } else if !ex_x && in_x && incoming.skip_triage && !incoming.text.trim().is_empty() {
         if existing.text.trim().is_empty() {
             existing.text = incoming.text;
         } else if !existing.text.starts_with("> Bookmarked:") {
@@ -486,7 +411,6 @@ fn merge_candidates(existing: &mut Candidate, incoming: Candidate) {
     } else if incoming.text.len() > existing.text.len() {
         existing.text = incoming.text;
     }
-
     for link in incoming.links {
         if !existing.links.contains(&link) {
             existing.links.push(link);
@@ -509,17 +433,14 @@ where
 {
     let mut out: Vec<Candidate> = Vec::new();
     let mut key_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut expand_canon =
+        |raw: &str| canonicalize_url(&resolve_short_url_with(raw, &mut short_resolver), None);
 
     for mut cand in candidates {
-        if let Some(raw_url) = cand.url.take() {
-            let expanded = resolve_short_url_with(&raw_url, &mut short_resolver);
-            cand.url = Some(canonicalize_url(&expanded, None));
-        }
-
+        cand.url = cand.url.take().map(|u| expand_canon(&u));
         let mut clean_links = Vec::with_capacity(cand.links.len());
         for raw_link in cand.links {
-            let expanded = resolve_short_url_with(&raw_link, &mut short_resolver);
-            let canon = canonicalize_url(&expanded, None);
+            let canon = expand_canon(&raw_link);
             if !canon.is_empty() && !clean_links.contains(&canon) {
                 clean_links.push(canon);
             }
@@ -527,13 +448,11 @@ where
         cand.links = clean_links;
 
         if cand.key.starts_with("url:") {
-            if let Some(ref u) = cand.url {
-                cand.key = format!("url:{u}");
-            } else {
-                let raw_k = &cand.key[4..];
-                let expanded = resolve_short_url_with(raw_k, &mut short_resolver);
-                cand.key = format!("url:{}", canonicalize_url(&expanded, None));
-            }
+            let u = cand
+                .url
+                .clone()
+                .unwrap_or_else(|| expand_canon(&cand.key[4..]));
+            cand.key = format!("url:{u}");
         } else if cand.key.is_empty() {
             if let Some(ref u) = cand.url {
                 cand.key = format!("url:{u}");
@@ -544,12 +463,10 @@ where
         if aliases.iter().any(|k| state.is_seen(k)) {
             continue;
         }
-
-        if let Some(existing_idx) = aliases.iter().find_map(|k| key_to_idx.get(k).copied()) {
-            merge_candidates(&mut out[existing_idx], cand);
-            let updated_aliases = candidate_identity_keys(&out[existing_idx]);
-            for k in updated_aliases {
-                key_to_idx.insert(k, existing_idx);
+        if let Some(idx) = aliases.iter().find_map(|k| key_to_idx.get(k).copied()) {
+            merge_candidates(&mut out[idx], cand);
+            for k in candidate_identity_keys(&out[idx]) {
+                key_to_idx.insert(k, idx);
             }
         } else {
             let idx = out.len();
@@ -559,17 +476,16 @@ where
             out.push(cand);
         }
     }
-
     out
 }
 
 pub fn dedupe_candidates(candidates: Vec<Candidate>, state: &ReaderStateFile) -> Vec<Candidate> {
-    dedupe_candidates_with(candidates, state, |short_url| {
+    dedupe_candidates_with(candidates, state, |u| {
         let limits = FetchLimits {
             max_bytes: 64 * 1024,
             ..FetchLimits::default()
         };
-        fetch(short_url, limits).ok().map(|resp| resp.final_url)
+        fetch(u, limits).ok().map(|r| r.final_url)
     })
 }
 
@@ -585,18 +501,16 @@ pub fn decode_entities(s: &str) -> String {
     let mut rest = s;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
-        let after_amp = &rest[amp + 1..];
-        let max_scan = after_amp.len().min(14);
-        if let Some(semi) = after_amp[..max_scan].find(';') {
-            let entity = &after_amp[..semi];
-            if let Some(decoded) = decode_single_entity(entity) {
-                out.push_str(decoded.as_str());
-                rest = &after_amp[semi + 1..];
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after[..after.len().min(14)].find(';') {
+            if let Some(dec) = decode_single_entity(&after[..semi]) {
+                out.push_str(&dec);
+                rest = &after[semi + 1..];
                 continue;
             }
         }
         out.push('&');
-        rest = after_amp;
+        rest = after;
     }
     out.push_str(rest);
     out
@@ -607,51 +521,47 @@ fn decode_single_entity(entity: &str) -> Option<String> {
         .strip_prefix("#x")
         .or_else(|| entity.strip_prefix("#X"))
     {
-        let code = u32::from_str_radix(hex, 16).ok()?;
-        let ch = char::from_u32(code)?;
-        return Some(ch.to_string());
+        return u32::from_str_radix(hex, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string());
     }
     if let Some(dec) = entity.strip_prefix('#') {
-        let code = dec.parse::<u32>().ok()?;
-        let ch = char::from_u32(code)?;
-        return Some(ch.to_string());
+        return dec
+            .parse::<u32>()
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string());
     }
-    const ENTITIES: &[(&str, &str)] = &[
-        ("amp", "&"),
-        ("lt", "<"),
-        ("gt", ">"),
-        ("quot", "\""),
-        ("apos", "'"),
-        ("#39", "'"),
-        ("nbsp", " "),
-        ("mdash", "—"),
-        ("ndash", "–"),
-        ("rsquo", "'"),
-        ("lsquo", "'"),
-        ("rdquo", "\""),
-        ("ldquo", "\""),
-        ("hellip", "..."),
-        ("le", "≤"),
-        ("ge", "≥"),
-        ("ne", "≠"),
-        ("times", "×"),
-        ("minus", "−"),
-        ("plusmn", "±"),
-        ("rarr", "→"),
-        ("larr", "←"),
-        ("harr", "↔"),
-        ("rArr", "⇒"),
-        ("infin", "∞"),
-        ("approx", "≈"),
-        ("sim", "∼"),
-        ("bull", "•"),
-        ("middot", "·"),
-        ("copy", "©"),
-    ];
-    ENTITIES
-        .iter()
-        .find(|&&(k, _)| k == entity)
-        .map(|&(_, v)| v.to_string())
+    let s = match entity {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" | "rdquo" | "ldquo" => "\"",
+        "apos" | "rsquo" | "lsquo" => "'",
+        "nbsp" => " ",
+        "mdash" => "—",
+        "ndash" => "–",
+        "hellip" => "...",
+        "le" => "≤",
+        "ge" => "≥",
+        "ne" => "≠",
+        "times" => "×",
+        "minus" => "−",
+        "plusmn" => "±",
+        "rarr" => "→",
+        "larr" => "←",
+        "harr" => "↔",
+        "rArr" => "⇒",
+        "infin" => "∞",
+        "approx" => "≈",
+        "sim" => "∼",
+        "bull" => "•",
+        "middot" => "·",
+        "copy" => "©",
+        _ => return None,
+    };
+    Some(s.to_string())
 }
 
 fn parse_html_tag(s: &str) -> Option<(usize, &str)> {
@@ -659,36 +569,27 @@ fn parse_html_tag(s: &str) -> Option<(usize, &str)> {
     if bytes.len() < 3 || bytes[0] != b'<' {
         return None;
     }
-    if let Some(after_open) = s.strip_prefix("<!--") {
-        let close_off = after_open.find("-->")?;
-        let rel_end = 4 + close_off + 2;
-        return Some((rel_end, &s[1..rel_end]));
+    if let Some(after) = s.strip_prefix("<!--") {
+        let end = 4 + after.find("-->")? + 2;
+        return Some((end, &s[1..end]));
     }
-    if let Some(after_cdata) = s.strip_prefix("<![CDATA[") {
-        let close_off = after_cdata.find("]]>")?;
-        let rel_end = 9 + close_off + 2;
-        return Some((rel_end, &s[1..rel_end]));
+    if let Some(after) = s.strip_prefix("<![CDATA[") {
+        let end = 9 + after.find("]]>")? + 2;
+        return Some((end, &s[1..end]));
     }
     let b1 = bytes[1];
-    let valid_start = if b1.is_ascii_alphabetic() {
-        true
-    } else if b1 == b'/' {
-        bytes.get(2).is_some_and(|b2| b2.is_ascii_alphabetic())
-    } else if b1 == b'!' || b1 == b'?' {
-        bytes
-            .get(2)
-            .is_some_and(|b2| b2.is_ascii_alphabetic() || *b2 == b'[')
-    } else {
-        false
-    };
-    if !valid_start {
+    let valid = b1.is_ascii_alphabetic()
+        || (b1 == b'/' && bytes.get(2).is_some_and(u8::is_ascii_alphabetic))
+        || ((b1 == b'!' || b1 == b'?')
+            && bytes
+                .get(2)
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'['));
+    if !valid {
         return None;
     }
-
-    let scan_limit = bytes.len().min(8192);
     let mut in_quote: Option<u8> = None;
-    for (offset, &b) in bytes[1..scan_limit].iter().enumerate() {
-        let idx = offset + 1;
+    for (off, &b) in bytes[1..bytes.len().min(8192)].iter().enumerate() {
+        let idx = off + 1;
         if let Some(q) = in_quote {
             if b == q {
                 in_quote = None;
@@ -704,43 +605,79 @@ fn parse_html_tag(s: &str) -> Option<(usize, &str)> {
     None
 }
 
-fn is_void_tag(name: &str) -> bool {
-    const VOIDS: &[&str] = &[
-        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
-        "source", "track", "wbr",
-    ];
-    VOIDS.contains(&name)
-}
-
 fn split_tag_name_and_rest(raw_tag: &str) -> (bool, String, &str, bool) {
     let trimmed = raw_tag.trim();
     let is_close = trimmed.starts_with('/');
-    let after_slash = trimmed.trim_start_matches('/');
-    let name_end = after_slash
+    let after = trimmed.trim_start_matches('/');
+    let name_end = after
         .find(|c: char| c.is_whitespace() || c == '/')
-        .unwrap_or(after_slash.len());
-    let name = after_slash[..name_end].to_ascii_lowercase();
-    let rest = &after_slash[name_end..];
-    let self_close = is_void_tag(&name) || rest.trim_end().ends_with('/');
+        .unwrap_or(after.len());
+    let name = after[..name_end].to_ascii_lowercase();
+    let rest = &after[name_end..];
+    let is_void = matches!(
+        name.as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    );
     (
         is_close,
         name,
         rest.trim_end_matches('/').trim(),
-        self_close,
+        is_void || rest.trim_end().ends_with('/'),
     )
 }
 
-fn parse_attrs(attr_str: &str) -> Vec<(String, String)> {
-    let mut attrs = Vec::new();
-    let bytes = attr_str.as_bytes();
-    let mut i = 0usize;
+struct HtmlTag<'a> {
+    lt_idx: usize,
+    after_tag: usize,
+    is_close: bool,
+    name: String,
+    attr_str: &'a str,
+    self_close: bool,
+}
 
+fn next_html_tag(s: &str, mut pos: usize) -> Option<HtmlTag<'_>> {
+    while pos < s.len() {
+        let lt_idx = pos + s[pos..].find('<')?;
+        let Some((rel_end, raw_tag)) = parse_html_tag(&s[lt_idx..]) else {
+            pos = lt_idx + 1;
+            continue;
+        };
+        let after_tag = lt_idx + rel_end + 1;
+        if raw_tag.starts_with("!--") || raw_tag.starts_with('!') || raw_tag.starts_with('?') {
+            pos = after_tag;
+            continue;
+        }
+        let (is_close, name, attr_str, self_close) = split_tag_name_and_rest(raw_tag);
+        return Some(HtmlTag {
+            lt_idx,
+            after_tag,
+            is_close,
+            name,
+            attr_str,
+            self_close,
+        });
+    }
+    None
+}
+
+fn parse_attrs(attr_str: &str) -> Vec<(String, String)> {
+    let (mut attrs, bytes, mut i) = (Vec::new(), attr_str.as_bytes(), 0usize);
     while i < bytes.len() {
         while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
             i += 1;
-        }
-        if i >= bytes.len() {
-            break;
         }
         let key_start = i;
         while i < bytes.len()
@@ -754,7 +691,7 @@ fn parse_attrs(attr_str: &str) -> Vec<(String, String)> {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if i < bytes.len() && bytes[i] == b'=' {
+        let val = if i < bytes.len() && bytes[i] == b'=' {
             i += 1;
             while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                 i += 1;
@@ -762,30 +699,25 @@ fn parse_attrs(attr_str: &str) -> Vec<(String, String)> {
             if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
                 let q = bytes[i];
                 i += 1;
-                let val_start = i;
+                let start = i;
                 while i < bytes.len() && bytes[i] != q {
                     i += 1;
                 }
-                let val = decode_entities(&attr_str[val_start..i]);
-                if i < bytes.len() && bytes[i] == q {
-                    i += 1;
-                }
-                if !key.is_empty() {
-                    attrs.push((key, val));
-                }
+                let v = decode_entities(&attr_str[start..i]);
+                i += usize::from(i < bytes.len() && bytes[i] == q);
+                v
             } else {
-                let val_start = i;
+                let start = i;
                 while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
                     i += 1;
                 }
-                let raw_val = attr_str[val_start..i].trim_end_matches('/');
-                let val = decode_entities(raw_val);
-                if !key.is_empty() {
-                    attrs.push((key, val));
-                }
+                decode_entities(attr_str[start..i].trim_end_matches('/'))
             }
-        } else if !key.is_empty() {
-            attrs.push((key, String::new()));
+        } else {
+            String::new()
+        };
+        if !key.is_empty() {
+            attrs.push((key, val));
         }
     }
     attrs
@@ -798,148 +730,126 @@ fn get_attr<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-fn find_closing_raw_tag(s: &str, tag_name_lower: &str) -> Option<(usize, usize)> {
-    let close_pat = format!("</{tag_name_lower}");
+fn find_closing_raw_tag(s: &str, tag_lower: &str) -> Option<(usize, usize)> {
+    let pat = format!("</{tag_lower}");
     let lower = s.to_ascii_lowercase();
-    let mut search_from = 0usize;
-    while let Some(rel) = lower[search_from..].find(&close_pat) {
-        let start = search_from + rel;
-        let after_name = start + close_pat.len();
-        if let Some(rem) = lower.get(after_name..) {
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find(&pat) {
+        let start = from + rel;
+        let after = start + pat.len();
+        if let Some(rem) = lower.get(after..) {
             let trimmed = rem.trim_start();
             if trimmed.starts_with('>') {
-                let consumed_ws = rem.len() - trimmed.len();
-                let end = after_name + consumed_ws + 1;
-                return Some((start, end));
+                return Some((start, after + (rem.len() - trimmed.len()) + 1));
             }
         }
-        search_from = after_name;
+        from = after;
     }
     None
 }
 
-fn find_balanced_element_end(s: &str, tag_name_lower: &str, after_open: usize) -> (usize, usize) {
-    let bytes = s.as_bytes();
-    let mut pos = after_open;
+fn find_balanced_element_end(s: &str, tag_lower: &str, mut pos: usize) -> (usize, usize) {
     let mut depth = 1usize;
-
-    while pos < bytes.len() {
-        let Some(rel_lt) = s[pos..].find('<') else {
-            break;
-        };
-        let lt_idx = pos + rel_lt;
-        if let Some((rel_end, raw_tag)) = parse_html_tag(&s[lt_idx..]) {
-            if !raw_tag.starts_with("!--") && !raw_tag.starts_with('!') && !raw_tag.starts_with('?')
-            {
-                let (is_close, name, _, self_close) = split_tag_name_and_rest(raw_tag);
-                if name == tag_name_lower {
-                    if is_close {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            return (lt_idx, lt_idx + rel_end + 1);
-                        }
-                    } else if !self_close {
-                        depth += 1;
-                    }
+    while let Some(tag) = next_html_tag(s, pos) {
+        if tag.name == tag_lower {
+            if tag.is_close {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return (tag.lt_idx, tag.after_tag);
                 }
+            } else if !tag.self_close {
+                depth += 1;
             }
-            pos = lt_idx + rel_end + 1;
-        } else {
-            pos = lt_idx + 1;
         }
+        pos = tag.after_tag;
     }
-
     (s.len(), s.len())
 }
 
 fn is_boilerplate_token(tok: &str) -> bool {
     let t = tok.trim().to_ascii_lowercase();
-    if t.is_empty() {
-        return false;
-    }
-    // Layout modifier classes on wrapper containers (e.g. `has-sidebar`, `no-sidebar`, `comments-open`)
-    // describe page state rather than marking the container itself as boilerplate.
-    if t.starts_with("has-")
-        || t.starts_with("no-")
-        || t.starts_with("with-")
-        || t.starts_with("without-")
+    if t.is_empty()
+        || ["has-", "no-", "with-", "without-"]
+            .iter()
+            .any(|p| t.starts_with(p))
         || t.ends_with("-open")
         || t.ends_with("-closed")
     {
         return false;
     }
-
-    const EXACT: &[&str] = &[
-        "social-share",
-        "social_share",
-        "post-share",
-        "share_buttons",
-        "share-buttons",
-        "related-posts",
-        "related_posts",
-        "related-articles",
-        "related_articles",
-        "comment-section",
-        "comment_section",
-        "comment-list",
-        "comment-area",
-        "ad",
-        "ads",
-        "ad-slot",
-        "ad_slot",
-        "ad-container",
-        "ad_container",
-        "ad-banner",
-        "ad-unit",
-        "site-header",
-        "site_header",
-        "site-nav",
-        "site_nav",
-        "top-nav",
-        "main-nav",
-        "sign-up",
-    ];
-    if EXACT.contains(&t.as_str()) || t.starts_with("share-") || t.starts_with("share_") {
+    if matches!(
+        t.as_str(),
+        "social-share"
+            | "social_share"
+            | "post-share"
+            | "share_buttons"
+            | "share-buttons"
+            | "related-posts"
+            | "related_posts"
+            | "related-articles"
+            | "related_articles"
+            | "comment-section"
+            | "comment_section"
+            | "comment-list"
+            | "comment-area"
+            | "ad"
+            | "ads"
+            | "ad-slot"
+            | "ad_slot"
+            | "ad-container"
+            | "ad_container"
+            | "ad-banner"
+            | "ad-unit"
+            | "site-header"
+            | "site_header"
+            | "site-nav"
+            | "site_nav"
+            | "top-nav"
+            | "main-nav"
+            | "sign-up"
+    ) || t.starts_with("share-")
+        || t.starts_with("share_")
+    {
         return true;
     }
-
-    const SEGS: &[&str] = &[
-        "cookie",
-        "cookies",
-        "consent",
-        "gdpr",
-        "banner",
-        "newsletter",
-        "subscribe",
-        "signup",
-        "share",
-        "recommended",
-        "comments",
-        "disqus",
-        "advert",
-        "advertisement",
-        "sponsored",
-        "promo",
-        "sidebar",
-        "breadcrumb",
-        "breadcrumbs",
-        "navbar",
-        "menu",
-        "popup",
-        "modal",
-        "paywall",
-    ];
-    t.split(['-', '_']).any(|seg| SEGS.contains(&seg))
+    t.split(['-', '_']).any(|seg| {
+        matches!(
+            seg,
+            "cookie"
+                | "cookies"
+                | "consent"
+                | "gdpr"
+                | "banner"
+                | "newsletter"
+                | "subscribe"
+                | "signup"
+                | "share"
+                | "recommended"
+                | "comments"
+                | "disqus"
+                | "advert"
+                | "advertisement"
+                | "sponsored"
+                | "promo"
+                | "sidebar"
+                | "breadcrumb"
+                | "breadcrumbs"
+                | "navbar"
+                | "menu"
+                | "popup"
+                | "modal"
+                | "paywall"
+        )
+    })
 }
 
 fn is_boilerplate_element(tag_name: &str, attrs: &[(String, String)]) -> bool {
     if matches!(tag_name, "html" | "body" | "main" | "article") {
         return false;
     }
-
-    if let Some(role) = get_attr(attrs, "role") {
-        for r in role.split_whitespace() {
-            if matches!(
+    if get_attr(attrs, "role").is_some_and(|role| {
+        role.split_whitespace().any(|r| {
+            matches!(
                 r.to_ascii_lowercase().as_str(),
                 "navigation"
                     | "banner"
@@ -950,33 +860,26 @@ fn is_boilerplate_element(tag_name: &str, attrs: &[(String, String)]) -> bool {
                     | "menu"
                     | "menubar"
                     | "search"
-            ) {
-                return true;
-            }
-        }
+            )
+        })
+    }) {
+        return true;
     }
-
-    for attr_name in ["id", "class", "aria-label"] {
-        if let Some(val) = get_attr(attrs, attr_name) {
-            for tok in val.split_whitespace() {
-                if is_boilerplate_token(tok) {
-                    return true;
-                }
-            }
-        }
-    }
-
-    false
+    ["id", "class", "aria-label"]
+        .iter()
+        .filter_map(|a| get_attr(attrs, a))
+        .flat_map(str::split_whitespace)
+        .any(is_boilerplate_token)
 }
 
-fn has_class(attrs: &[(String, String)], target_case_insensitive: &str) -> bool {
-    let Some(cls) = get_attr(attrs, "class") else {
-        return false;
-    };
-    cls.split_whitespace()
-        .any(|c| c.eq_ignore_ascii_case(target_case_insensitive))
+fn has_class(attrs: &[(String, String)], target: &str) -> bool {
+    get_attr(attrs, "class").is_some_and(|cls| {
+        cls.split_whitespace()
+            .any(|c| c.eq_ignore_ascii_case(target))
+    })
 }
 
+#[derive(Default)]
 struct HtmlMeta {
     title: Option<String>,
     canonical_hint: Option<String>,
@@ -985,114 +888,80 @@ struct HtmlMeta {
 }
 
 fn extract_html_metadata(html: &str) -> HtmlMeta {
-    let mut meta = HtmlMeta {
-        title: None,
-        canonical_hint: None,
-        author: None,
-        published: None,
-    };
-    let mut og_title: Option<String> = None;
-
-    let bytes = html.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let Some(rel_lt) = html[pos..].find('<') else {
-            break;
-        };
-        let lt_idx = pos + rel_lt;
-        let Some((rel_end, raw_tag)) = parse_html_tag(&html[lt_idx..]) else {
-            pos = lt_idx + 1;
-            continue;
-        };
-        let after_tag = lt_idx + rel_end + 1;
-        if raw_tag.starts_with("!--") || raw_tag.starts_with('!') || raw_tag.starts_with('?') {
-            pos = after_tag;
+    let (mut meta, mut og_title, mut pos) = (HtmlMeta::default(), None, 0usize);
+    while let Some(tag) = next_html_tag(html, pos) {
+        pos = tag.after_tag;
+        if tag.is_close {
             continue;
         }
-        let (is_close, name, attr_str, _) = split_tag_name_and_rest(raw_tag);
-        if !is_close {
-            match name.as_str() {
-                "title" if meta.title.is_none() => {
-                    if let Some((close_start, close_end)) =
-                        find_closing_raw_tag(&html[after_tag..], "title")
-                    {
-                        let inner = &html[after_tag..after_tag + close_start];
-                        let clean = normalize_ws(&decode_entities(inner));
-                        if !clean.is_empty() {
-                            meta.title = Some(clean);
-                        }
-                        pos = after_tag + close_end;
-                        continue;
+        match tag.name.as_str() {
+            "title" if meta.title.is_none() => {
+                if let Some((cs, ce)) = find_closing_raw_tag(&html[tag.after_tag..], "title") {
+                    let clean =
+                        normalize_ws(&decode_entities(&html[tag.after_tag..tag.after_tag + cs]));
+                    if !clean.is_empty() {
+                        meta.title = Some(clean);
                     }
+                    pos = tag.after_tag + ce;
                 }
-                "link" if meta.canonical_hint.is_none() => {
-                    let attrs = parse_attrs(attr_str);
-                    let is_canon = get_attr(&attrs, "rel").is_some_and(|rel| {
-                        rel.split_whitespace()
-                            .any(|t| t.eq_ignore_ascii_case("canonical"))
-                    });
-                    if is_canon {
-                        if let Some(href) = get_attr(&attrs, "href")
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            meta.canonical_hint = Some(href.to_string());
-                        }
-                    }
-                }
-                "meta" => {
-                    let attrs = parse_attrs(attr_str);
-                    let key = get_attr(&attrs, "name")
-                        .or_else(|| get_attr(&attrs, "property"))
-                        .map(|s| s.trim().to_ascii_lowercase());
-                    let content = get_attr(&attrs, "content")
-                        .map(normalize_ws)
-                        .filter(|c| !c.is_empty());
-                    if let (Some(k), Some(val)) = (key, content) {
-                        match k.as_str() {
-                            "author" | "dc.creator" | "dcterms.creator" | "byl"
-                                if meta.author.is_none() =>
-                            {
-                                meta.author = Some(val);
-                            }
-                            "article:author"
-                                if meta.author.is_none() && !val.starts_with("http") =>
-                            {
-                                meta.author = Some(val);
-                            }
-                            "article:published_time"
-                            | "og:published_time"
-                            | "pubdate"
-                            | "publish_date"
-                            | "date"
-                            | "dc.date"
-                            | "dcterms.issued"
-                                if meta.published.is_none() =>
-                            {
-                                meta.published = Some(val);
-                            }
-                            "og:title" | "twitter:title" if og_title.is_none() => {
-                                og_title = Some(val);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                "time" if meta.published.is_none() => {
-                    let attrs = parse_attrs(attr_str);
-                    if let Some(dt) = get_attr(&attrs, "datetime")
+            }
+            "link" if meta.canonical_hint.is_none() => {
+                let attrs = parse_attrs(tag.attr_str);
+                let is_canon = get_attr(&attrs, "rel").is_some_and(|r| {
+                    r.split_whitespace()
+                        .any(|t| t.eq_ignore_ascii_case("canonical"))
+                });
+                if is_canon {
+                    meta.canonical_hint = get_attr(&attrs, "href")
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                    {
-                        meta.published = Some(dt.to_string());
+                        .map(str::to_string);
+                }
+            }
+            "meta" => {
+                let attrs = parse_attrs(tag.attr_str);
+                let key = get_attr(&attrs, "name")
+                    .or_else(|| get_attr(&attrs, "property"))
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let val = get_attr(&attrs, "content")
+                    .map(normalize_ws)
+                    .filter(|c| !c.is_empty());
+                if let (Some(k), Some(v)) = (key, val) {
+                    match k.as_str() {
+                        "author" | "dc.creator" | "dcterms.creator" | "byl"
+                            if meta.author.is_none() =>
+                        {
+                            meta.author = Some(v)
+                        }
+                        "article:author" if meta.author.is_none() && !v.starts_with("http") => {
+                            meta.author = Some(v)
+                        }
+                        "article:published_time"
+                        | "og:published_time"
+                        | "pubdate"
+                        | "publish_date"
+                        | "date"
+                        | "dc.date"
+                        | "dcterms.issued"
+                            if meta.published.is_none() =>
+                        {
+                            meta.published = Some(v)
+                        }
+                        "og:title" | "twitter:title" if og_title.is_none() => og_title = Some(v),
+                        _ => {}
                     }
                 }
-                _ => {}
             }
+            "time" if meta.published.is_none() => {
+                let attrs = parse_attrs(tag.attr_str);
+                meta.published = get_attr(&attrs, "datetime")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+            _ => {}
         }
-        pos = after_tag;
     }
-
     if meta.title.is_none() {
         meta.title = og_title;
     }
@@ -1100,39 +969,20 @@ fn extract_html_metadata(html: &str) -> HtmlMeta {
 }
 
 fn find_largest_element_inner<'a>(html: &'a str, tag_lower: &str) -> Option<&'a str> {
-    let mut best: Option<&'a str> = None;
-    let bytes = html.as_bytes();
-    let mut pos = 0usize;
-
-    while pos < bytes.len() {
-        let Some(rel_lt) = html[pos..].find('<') else {
-            break;
-        };
-        let lt_idx = pos + rel_lt;
-        let Some((rel_end, raw_tag)) = parse_html_tag(&html[lt_idx..]) else {
-            pos = lt_idx + 1;
-            continue;
-        };
-        let after_open = lt_idx + rel_end + 1;
-        if !raw_tag.starts_with("!--") && !raw_tag.starts_with('!') && !raw_tag.starts_with('?') {
-            let (is_close, name, attr_str, self_close) = split_tag_name_and_rest(raw_tag);
-            if !is_close && !self_close && name == tag_lower {
-                let attrs = parse_attrs(attr_str);
-                let (inner_end, after_close) =
-                    find_balanced_element_end(html, tag_lower, after_open);
-                if !is_boilerplate_element(&name, &attrs) {
-                    let slice = &html[after_open..inner_end];
-                    if best.is_none_or(|prev| slice.len() > prev.len()) {
-                        best = Some(slice);
-                    }
+    let (mut best, mut pos): (Option<&'a str>, usize) = (None, 0);
+    while let Some(tag) = next_html_tag(html, pos) {
+        pos = tag.after_tag;
+        if !tag.is_close && !tag.self_close && tag.name == tag_lower {
+            let (end, after_close) = find_balanced_element_end(html, tag_lower, tag.after_tag);
+            if !is_boilerplate_element(&tag.name, &parse_attrs(tag.attr_str)) {
+                let slice = &html[tag.after_tag..end];
+                if best.is_none_or(|prev| slice.len() > prev.len()) {
+                    best = Some(slice);
                 }
-                pos = after_close;
-                continue;
             }
+            pos = after_close;
         }
-        pos = after_open;
     }
-
     best
 }
 
@@ -1140,7 +990,6 @@ fn select_readable_scope(html: &str) -> &str {
     let article = find_largest_element_inner(html, "article");
     let main = find_largest_element_inner(html, "main");
     let body = find_largest_element_inner(html, "body");
-
     match (article, main, body) {
         (Some(a), Some(m), _) => {
             if a.len() >= m.len() / 2 {
@@ -1174,81 +1023,90 @@ fn extract_tex_from_math_subtree(
     sub_html: &str,
     outer_attrs: &[(String, String)],
 ) -> (Option<String>, bool) {
+    let is_block = |a: &[(String, String)]| {
+        get_attr(a, "display")
+            .is_some_and(|d| d.eq_ignore_ascii_case("block") || d.eq_ignore_ascii_case("true"))
+    };
     let mut is_display = has_class(outer_attrs, "katex-display")
         || has_class(outer_attrs, "MathJax_Display")
-        || get_attr(outer_attrs, "display")
-            .is_some_and(|d| d.eq_ignore_ascii_case("block") || d.eq_ignore_ascii_case("true"));
-
-    let mut alttext_fallback = get_attr(outer_attrs, "alttext")
+        || is_block(outer_attrs);
+    let mut alttext = get_attr(outer_attrs, "alttext")
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let bytes = sub_html.as_bytes();
     let mut pos = 0usize;
-    while pos < bytes.len() {
-        let Some(rel_lt) = sub_html[pos..].find('<') else {
-            break;
-        };
-        let lt_idx = pos + rel_lt;
-        let Some((rel_end, raw_tag)) = parse_html_tag(&sub_html[lt_idx..]) else {
-            pos = lt_idx + 1;
+    while let Some(tag) = next_html_tag(sub_html, pos) {
+        pos = tag.after_tag;
+        if tag.is_close {
             continue;
-        };
-        let after_open = lt_idx + rel_end + 1;
-        if !raw_tag.starts_with("!--") && !raw_tag.starts_with('!') && !raw_tag.starts_with('?') {
-            let (is_close, name, attr_str, self_close) = split_tag_name_and_rest(raw_tag);
-            if !is_close {
-                let attrs = parse_attrs(attr_str);
-                if name == "math" {
-                    if get_attr(&attrs, "display").is_some_and(|d| {
-                        d.eq_ignore_ascii_case("block") || d.eq_ignore_ascii_case("true")
-                    }) {
-                        is_display = true;
-                    }
-                    if alttext_fallback.is_none() {
-                        alttext_fallback = get_attr(&attrs, "alttext")
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                    }
-                } else if name == "annotation" && !self_close {
-                    let is_tex = get_attr(&attrs, "encoding").is_none_or(|enc| {
-                        let e = enc.to_ascii_lowercase();
-                        e.contains("tex")
-                    });
-                    let (inner_end, after_close) =
-                        find_balanced_element_end(sub_html, "annotation", after_open);
-                    if is_tex {
-                        let raw_tex = decode_entities(&sub_html[after_open..inner_end]);
-                        let clean_tex = raw_tex.trim();
-                        if !clean_tex.is_empty() {
-                            return (Some(clean_tex.to_string()), is_display);
-                        }
-                    }
-                    pos = after_close;
-                    continue;
+        }
+        let attrs = parse_attrs(tag.attr_str);
+        if tag.name == "math" {
+            is_display |= is_block(&attrs);
+            if alttext.is_none() {
+                alttext = get_attr(&attrs, "alttext")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+        } else if tag.name == "annotation" && !tag.self_close {
+            let is_tex =
+                get_attr(&attrs, "encoding").is_none_or(|e| e.to_ascii_lowercase().contains("tex"));
+            let (end, after_close) =
+                find_balanced_element_end(sub_html, "annotation", tag.after_tag);
+            if is_tex {
+                let raw = decode_entities(&sub_html[tag.after_tag..end]);
+                if !raw.trim().is_empty() {
+                    return (Some(raw.trim().to_string()), is_display);
                 }
             }
+            pos = after_close;
         }
-        pos = after_open;
     }
-
-    (alttext_fallback, is_display)
+    (alttext, is_display)
 }
 
 fn parse_px_dimension(val: Option<&str>) -> Option<u32> {
     let raw = val?.trim();
-    if raw.ends_with('%') {
-        return None;
-    }
-    let digits = raw.trim_end_matches("px").trim();
-    digits.parse::<u32>().ok()
+    (!raw.ends_with('%')).then(|| raw.trim_end_matches("px").trim().parse::<u32>().ok())?
 }
 
-fn is_blocked_image_url(url: &str) -> bool {
+fn resolve_and_filter_image(
+    attrs: &[(String, String)],
+    base_url: Option<&str>,
+    override_caption: Option<&str>,
+) -> Option<MediaRef> {
+    if is_boilerplate_element("img", attrs) {
+        return None;
+    }
+    if get_attr(attrs, "class").is_some_and(|c| {
+        let cl = c.to_ascii_lowercase();
+        ["avatar", "emoji", "wp-smiley", "tracking"]
+            .iter()
+            .any(|p| cl.contains(p))
+    }) {
+        return None;
+    }
+    let raw_src = get_attr(attrs, "src")
+        .filter(|s| !s.trim().is_empty() && !s.trim().to_ascii_lowercase().starts_with("data:"))
+        .or_else(|| get_attr(attrs, "data-src"))?
+        .trim();
+    if raw_src.is_empty() {
+        return None;
+    }
+    let url = if let Some(u) = resolve_url(base_url, raw_src) {
+        u
+    } else if base_url.is_none()
+        && !raw_src.contains(':')
+        && (raw_src.starts_with('/') || !raw_src.starts_with('#'))
+    {
+        raw_src.to_string()
+    } else {
+        return None;
+    };
     let lower = url.to_ascii_lowercase();
-    [
+    if [
         "/ads/",
         "/ad/",
         "/avatar",
@@ -1262,81 +1120,32 @@ fn is_blocked_image_url(url: &str) -> bool {
         "beacon",
     ]
     .iter()
-    .any(|pat| lower.contains(pat))
-}
-
-fn resolve_and_filter_image(
-    attrs: &[(String, String)],
-    base_url: Option<&str>,
-    override_caption: Option<&str>,
-) -> Option<MediaRef> {
-    if is_boilerplate_element("img", attrs) {
-        return None;
-    }
-    if let Some(cls) = get_attr(attrs, "class") {
-        let cls_lower = cls.to_ascii_lowercase();
-        if cls_lower.contains("avatar")
-            || cls_lower.contains("emoji")
-            || cls_lower.contains("wp-smiley")
-            || cls_lower.contains("tracking")
-        {
-            return None;
-        }
-    }
-
-    let raw_src = get_attr(attrs, "src")
-        .filter(|s| !s.trim().is_empty() && !s.trim().to_ascii_lowercase().starts_with("data:"))
-        .or_else(|| get_attr(attrs, "data-src"))?
-        .trim();
-    if raw_src.is_empty() {
-        return None;
-    }
-
-    let resolved_url = if let Some(u) = resolve_url(base_url, raw_src) {
-        u
-    } else if base_url.is_none()
-        && !raw_src.contains(':')
-        && (raw_src.starts_with('/') || !raw_src.starts_with('#'))
+    .any(|p| lower.contains(p))
     {
-        raw_src.to_string()
-    } else {
-        return None;
-    };
-
-    if is_blocked_image_url(&resolved_url) {
         return None;
     }
-
     let width = parse_px_dimension(get_attr(attrs, "width"));
     let height = parse_px_dimension(get_attr(attrs, "height"));
     if width.is_some_and(|w| w < 200) || height.is_some_and(|h| h < 200) {
         return None;
     }
-
     let alt = override_caption
+        .or_else(|| get_attr(attrs, "alt"))
         .map(normalize_ws)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            get_attr(attrs, "alt")
-                .map(normalize_ws)
-                .filter(|s| !s.is_empty())
-        });
-
+        .filter(|s| !s.is_empty());
     Some(MediaRef {
-        url: resolved_url,
+        url,
         alt,
         width,
         height,
     })
 }
 
-fn plain_inline_text(html_fragment: &str) -> String {
-    let mut out = String::new();
-    let bytes = html_fragment.as_bytes();
-    let mut i = 0usize;
+fn plain_inline_text(frag: &str) -> String {
+    let (mut out, bytes, mut i) = (String::new(), frag.as_bytes(), 0usize);
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            if let Some((rel_end, raw_tag)) = parse_html_tag(&html_fragment[i..]) {
+            if let Some((rel_end, raw_tag)) = parse_html_tag(&frag[i..]) {
                 if !raw_tag.starts_with("!--") {
                     let (is_close, name, attr_str, self_close) = split_tag_name_and_rest(raw_tag);
                     if !is_close {
@@ -1345,10 +1154,11 @@ fn plain_inline_text(html_fragment: &str) -> String {
                             || has_class(&attrs, "katex")
                             || has_class(&attrs, "katex-display")
                         {
-                            let (inner_end, after_close) =
-                                find_balanced_element_end(html_fragment, &name, i + rel_end + 1);
-                            let sub = &html_fragment[i + rel_end + 1..inner_end];
-                            if let (Some(tex), _) = extract_tex_from_math_subtree(sub, &attrs) {
+                            let (end, after_close) =
+                                find_balanced_element_end(frag, &name, i + rel_end + 1);
+                            if let (Some(tex), _) =
+                                extract_tex_from_math_subtree(&frag[i + rel_end + 1..end], &attrs)
+                            {
                                 append_inline_piece(&mut out, &format!("${tex}$"), false, false);
                             }
                             i = after_close;
@@ -1365,187 +1175,114 @@ fn plain_inline_text(html_fragment: &str) -> String {
                 continue;
             }
         }
-        let search_from = if bytes[i] == b'<' { i + 1 } else { i };
-        let next_lt = html_fragment[search_from..]
-            .find('<')
-            .map(|p| search_from + p)
-            .unwrap_or(bytes.len());
-        let decoded = decode_entities(&html_fragment[i..next_lt]);
-        let lead = decoded.chars().next().is_some_and(char::is_whitespace);
-        let trail = decoded.chars().last().is_some_and(char::is_whitespace);
-        let collapsed = normalize_ws(&decoded);
-        append_inline_piece(&mut out, &collapsed, lead, trail);
+        let from = i + usize::from(bytes[i] == b'<');
+        let next_lt = frag[from..].find('<').map_or(bytes.len(), |p| from + p);
+        let dec = decode_entities(&frag[i..next_lt]);
+        append_inline_piece(
+            &mut out,
+            &normalize_ws(&dec),
+            dec.chars().next().is_some_and(char::is_whitespace),
+            dec.chars().last().is_some_and(char::is_whitespace),
+        );
         i = next_lt;
     }
     normalize_ws(&out)
 }
 
 fn inspect_figure_inner(fig_html: &str, base_url: Option<&str>) -> (Option<String>, bool) {
-    let mut caption: Option<String> = None;
-    let mut has_surviving_img = false;
-
-    let bytes = fig_html.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let Some(rel_lt) = fig_html[pos..].find('<') else {
-            break;
-        };
-        let lt_idx = pos + rel_lt;
-        let Some((rel_end, raw_tag)) = parse_html_tag(&fig_html[lt_idx..]) else {
-            pos = lt_idx + 1;
+    let (mut caption, mut has_img, mut pos) = (None, false, 0usize);
+    while let Some(tag) = next_html_tag(fig_html, pos) {
+        pos = tag.after_tag;
+        if tag.is_close {
             continue;
-        };
-        let after_open = lt_idx + rel_end + 1;
-        if !raw_tag.starts_with("!--") && !raw_tag.starts_with('!') && !raw_tag.starts_with('?') {
-            let (is_close, name, attr_str, self_close) = split_tag_name_and_rest(raw_tag);
-            if !is_close {
-                let attrs = parse_attrs(attr_str);
-                if name == "figcaption" && !self_close && caption.is_none() {
-                    let (inner_end, after_close) =
-                        find_balanced_element_end(fig_html, "figcaption", after_open);
-                    let text = plain_inline_text(&fig_html[after_open..inner_end]);
-                    if !text.is_empty() {
-                        caption = Some(text);
-                    }
-                    pos = after_close;
-                    continue;
-                } else if name == "img"
-                    && resolve_and_filter_image(&attrs, base_url, None).is_some()
-                {
-                    has_surviving_img = true;
-                }
-            }
         }
-        pos = after_open;
+        if tag.name == "figcaption" && !tag.self_close && caption.is_none() {
+            let (end, after_close) =
+                find_balanced_element_end(fig_html, "figcaption", tag.after_tag);
+            let text = plain_inline_text(&fig_html[tag.after_tag..end]);
+            if !text.is_empty() {
+                caption = Some(text);
+            }
+            pos = after_close;
+        } else if tag.name == "img"
+            && resolve_and_filter_image(&parse_attrs(tag.attr_str), base_url, None).is_some()
+        {
+            has_img = true;
+        }
     }
-
-    (caption, has_surviving_img)
+    (caption, has_img)
 }
 
 fn render_html_table(table_html: &str) -> String {
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let bytes = table_html.as_bytes();
-    let mut pos = 0usize;
-
-    while pos < bytes.len() {
-        let Some(rel_lt) = table_html[pos..].find('<') else {
-            break;
-        };
-        let lt_idx = pos + rel_lt;
-        let Some((rel_end, raw_tag)) = parse_html_tag(&table_html[lt_idx..]) else {
-            pos = lt_idx + 1;
-            continue;
-        };
-        let after_open = lt_idx + rel_end + 1;
-        if !raw_tag.starts_with("!--") && !raw_tag.starts_with('!') && !raw_tag.starts_with('?') {
-            let (is_close, name, _, self_close) = split_tag_name_and_rest(raw_tag);
-            if !is_close && !self_close && name == "tr" {
-                let (tr_end, tr_after_close) =
-                    find_balanced_element_end(table_html, "tr", after_open);
-                let tr_inner = &table_html[after_open..tr_end];
-                let cells = extract_table_row_cells(tr_inner);
-                if cells.iter().any(|c| !c.is_empty()) {
-                    rows.push(cells);
+    let (mut rows, mut pos): (Vec<Vec<String>>, usize) = (Vec::new(), 0);
+    while let Some(tag) = next_html_tag(table_html, pos) {
+        pos = tag.after_tag;
+        if !tag.is_close && !tag.self_close && tag.name == "tr" {
+            let (tr_end, tr_after) = find_balanced_element_end(table_html, "tr", tag.after_tag);
+            let tr_inner = &table_html[tag.after_tag..tr_end];
+            let (mut cells, mut cpos) = (Vec::new(), 0usize);
+            while let Some(ctag) = next_html_tag(tr_inner, cpos) {
+                cpos = ctag.after_tag;
+                if !ctag.is_close && matches!(ctag.name.as_str(), "th" | "td") {
+                    if ctag.self_close {
+                        cells.push(String::new());
+                    } else {
+                        let (ce, ca) =
+                            find_balanced_element_end(tr_inner, &ctag.name, ctag.after_tag);
+                        cells.push(plain_inline_text(&tr_inner[ctag.after_tag..ce]));
+                        cpos = ca;
+                    }
                 }
-                pos = tr_after_close;
-                continue;
             }
+            if cells.iter().any(|c| !c.is_empty()) {
+                rows.push(cells);
+            }
+            pos = tr_after;
         }
-        pos = after_open;
     }
-
-    let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
-    if col_count == 0 || rows.is_empty() {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if cols == 0 {
         return String::new();
     }
-
     let mut md = String::new();
-    for (row_idx, row) in rows.iter().enumerate() {
+    for (r_idx, row) in rows.iter().enumerate() {
         md.push('|');
-        for col_idx in 0..col_count {
-            let cell = row.get(col_idx).map(String::as_str).unwrap_or("");
-            let escaped = cell.replace('|', "\\|");
-            md.push(' ');
-            md.push_str(&escaped);
-            md.push_str(" |");
+        for c_idx in 0..cols {
+            let cell = row
+                .get(c_idx)
+                .map_or("", String::as_str)
+                .replace('|', "\\|");
+            md.push_str(&format!(" {cell} |"));
         }
         md.push('\n');
-        if row_idx == 0 {
-            md.push('|');
-            for _ in 0..col_count {
-                md.push_str(" --- |");
-            }
-            md.push('\n');
+        if r_idx == 0 {
+            md.push_str(&format!("|{}\n", " --- |".repeat(cols)));
         }
     }
     md
 }
 
-fn extract_table_row_cells(tr_inner: &str) -> Vec<String> {
-    let mut cells = Vec::new();
-    let bytes = tr_inner.as_bytes();
-    let mut pos = 0usize;
-
-    while pos < bytes.len() {
-        let Some(rel_lt) = tr_inner[pos..].find('<') else {
-            break;
-        };
-        let lt_idx = pos + rel_lt;
-        let Some((rel_end, raw_tag)) = parse_html_tag(&tr_inner[lt_idx..]) else {
-            pos = lt_idx + 1;
-            continue;
-        };
-        let after_open = lt_idx + rel_end + 1;
-        if !raw_tag.starts_with("!--") && !raw_tag.starts_with('!') && !raw_tag.starts_with('?') {
-            let (is_close, name, _, self_close) = split_tag_name_and_rest(raw_tag);
-            if !is_close && matches!(name.as_str(), "th" | "td") {
-                if self_close {
-                    cells.push(String::new());
-                    pos = after_open;
-                    continue;
-                }
-                let (cell_end, cell_after_close) =
-                    find_balanced_element_end(tr_inner, &name, after_open);
-                let cell_text = plain_inline_text(&tr_inner[after_open..cell_end]);
-                cells.push(cell_text);
-                pos = cell_after_close;
-                continue;
-            }
-        }
-        pos = after_open;
+fn append_inline_piece(out: &mut String, collapsed: &str, lead_ws: bool, trail_ws: bool) {
+    let at_sep = out.is_empty() || out.ends_with([' ', '\n', '\t']);
+    if lead_ws && !at_sep {
+        out.push(' ');
     }
-    cells
-}
-
-fn ends_with_line_start_or_space(out: &str) -> bool {
-    out.is_empty() || out.ends_with(' ') || out.ends_with('\n') || out.ends_with('\t')
-}
-
-fn append_inline_piece(
-    out: &mut String,
-    collapsed: &str,
-    had_leading_ws: bool,
-    had_trailing_ws: bool,
-) {
-    if collapsed.is_empty() {
-        if had_leading_ws && !ends_with_line_start_or_space(out) {
+    if !collapsed.is_empty() {
+        out.push_str(collapsed);
+        if trail_ws && !out.ends_with([' ', '\n']) {
             out.push(' ');
         }
-        return;
     }
-    if had_leading_ws && !ends_with_line_start_or_space(out) {
-        out.push(' ');
-    }
-    out.push_str(collapsed);
-    if had_trailing_ws && !out.ends_with(' ') && !out.ends_with('\n') {
-        out.push(' ');
+}
+
+fn trim_trailing_spaces(out: &mut String) {
+    while out.ends_with(' ') {
+        out.pop();
     }
 }
 
 fn ensure_paragraph_break(out: &mut String, blockquote_depth: usize) {
-    while out.ends_with(' ') {
-        out.pop();
-    }
+    trim_trailing_spaces(out);
     if out.is_empty() {
         if blockquote_depth > 0 {
             out.push_str(&"> ".repeat(blockquote_depth));
@@ -1554,22 +1291,14 @@ fn ensure_paragraph_break(out: &mut String, blockquote_depth: usize) {
     }
     if blockquote_depth > 0 {
         let prefix = "> ".repeat(blockquote_depth);
-        if out.ends_with(&prefix) {
-            return;
+        if !out.ends_with(&prefix) {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format!("{}\n{prefix}", ">".repeat(blockquote_depth)));
         }
-        let empty_quote_line = ">".repeat(blockquote_depth);
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(&empty_quote_line);
-        out.push('\n');
-        out.push_str(&prefix);
-    } else if out.ends_with("\n\n") {
-        // Already at paragraph break.
-    } else if out.ends_with('\n') {
-        out.push('\n');
-    } else {
-        out.push_str("\n\n");
+    } else if !out.ends_with("\n\n") {
+        out.push_str(if out.ends_with('\n') { "\n" } else { "\n\n" });
     }
 }
 
@@ -1592,87 +1321,79 @@ pub fn extract_readable_html(html: &str, base_url: Option<&str>) -> ExtractedArt
         (None, None) => None,
     };
     let effective_base = base_url.or(canonical_url.as_deref());
-
     let scope = select_readable_scope(html);
     let bytes = scope.as_bytes();
-    let mut i = 0usize;
-
-    let mut out = String::new();
-    let mut media: Vec<MediaRef> = Vec::new();
+    let (mut i, mut out, mut media) = (0usize, String::new(), Vec::new());
     let mut skip_state: Option<(String, usize)> = None;
-    let mut in_pre = false;
-    let mut in_inline_code = false;
+    let (mut in_pre, mut in_inline_code, mut blockquote_depth) = (false, false, 0usize);
     let mut list_stack: Vec<ListKind> = Vec::new();
-    let mut blockquote_depth = 0usize;
     let mut figure_stack: Vec<FigureState> = Vec::new();
+
+    let emit_math = |out: &mut String, tex: &str, display: bool| {
+        if display {
+            ensure_paragraph_break(out, 0);
+            out.push_str(&format!("$${tex}$$\n\n"));
+        } else {
+            out.push_str(&format!("${tex}$"));
+        }
+    };
 
     while i < bytes.len() {
         while figure_stack.last().is_some_and(|f| i >= f.end_idx) {
             figure_stack.pop();
         }
-
         if bytes[i] == b'<' {
             if let Some((rel_end, raw_tag)) = parse_html_tag(&scope[i..]) {
                 let after_tag = i + rel_end + 1;
-
-                if raw_tag.starts_with("!--") {
-                    i = after_tag;
-                    continue;
-                }
-                if let Some(cdata_body) = raw_tag
+                if let Some(cdata) = raw_tag
                     .strip_prefix("![CDATA[")
                     .and_then(|s| s.strip_suffix("]]"))
                 {
                     if skip_state.is_none() {
                         if in_pre {
-                            out.push_str(cdata_body);
+                            out.push_str(cdata);
                         } else {
-                            let lead = cdata_body.chars().next().is_some_and(char::is_whitespace);
-                            let trail = cdata_body.chars().last().is_some_and(char::is_whitespace);
-                            append_inline_piece(&mut out, &normalize_ws(cdata_body), lead, trail);
+                            append_inline_piece(
+                                &mut out,
+                                &normalize_ws(cdata),
+                                cdata.chars().next().is_some_and(char::is_whitespace),
+                                cdata.chars().last().is_some_and(char::is_whitespace),
+                            );
                         }
                     }
                     i = after_tag;
                     continue;
                 }
-                if raw_tag.starts_with('!') || raw_tag.starts_with('?') {
+                if raw_tag.starts_with("!--")
+                    || raw_tag.starts_with('!')
+                    || raw_tag.starts_with('?')
+                {
                     i = after_tag;
                     continue;
                 }
 
                 let (is_close, name, attr_str, self_close) = split_tag_name_and_rest(raw_tag);
 
-                // Raw-text elements `<script>` and `<style>` can contain `<` in JS/CSS literals,
-                // so scan straight to their matching closing tag.
                 if !is_close && !self_close && (name == "script" || name == "style") {
-                    if let Some((close_rel_start, close_rel_end)) =
-                        find_closing_raw_tag(&scope[after_tag..], &name)
-                    {
+                    if let Some((cs, ce)) = find_closing_raw_tag(&scope[after_tag..], &name) {
                         if skip_state.is_none() && name == "script" {
-                            let attrs = parse_attrs(attr_str);
-                            if let Some(t) = get_attr(&attrs, "type") {
-                                let t_lower = t.to_ascii_lowercase();
-                                if t_lower.starts_with("math/tex") {
-                                    let raw_tex = decode_entities(
-                                        &scope[after_tag..after_tag + close_rel_start],
-                                    );
-                                    let tex = raw_tex.trim();
-                                    if !tex.is_empty() {
-                                        if t_lower.contains("mode=display") {
-                                            ensure_paragraph_break(&mut out, 0);
-                                            out.push_str("$$");
-                                            out.push_str(tex);
-                                            out.push_str("$$\n\n");
-                                        } else {
-                                            out.push('$');
-                                            out.push_str(tex);
-                                            out.push('$');
-                                        }
+                            if let Some(t) = get_attr(&parse_attrs(attr_str), "type")
+                                .map(str::to_ascii_lowercase)
+                            {
+                                if t.starts_with("math/tex") {
+                                    let raw_tex =
+                                        decode_entities(&scope[after_tag..after_tag + cs]);
+                                    if !raw_tex.trim().is_empty() {
+                                        emit_math(
+                                            &mut out,
+                                            raw_tex.trim(),
+                                            t.contains("mode=display"),
+                                        );
                                     }
                                 }
                             }
                         }
-                        i = after_tag + close_rel_end;
+                        i = after_tag + ce;
                         continue;
                     }
                 }
@@ -1694,8 +1415,6 @@ pub fn extract_readable_html(html: &str, base_url: Option<&str>) -> ExtractedArt
 
                 if !in_pre && !is_close {
                     let attrs = parse_attrs(attr_str);
-
-                    // Skip duplicate visual MathJax/KaTeX preview nodes.
                     if has_class(&attrs, "MathJax_Preview") || has_class(&attrs, "katex-html") {
                         if !self_close {
                             skip_state = Some((name, 1));
@@ -1703,44 +1422,29 @@ pub fn extract_readable_html(html: &str, base_url: Option<&str>) -> ExtractedArt
                         i = after_tag;
                         continue;
                     }
-
-                    // Extract MathJax / KaTeX / MathML equations once without duplicate HTML spans.
                     if name == "math"
                         || name == "mjx-container"
-                        || has_class(&attrs, "katex-display")
-                        || has_class(&attrs, "katex")
-                        || has_class(&attrs, "MathJax")
-                        || has_class(&attrs, "MathJax_Display")
+                        || ["katex-display", "katex", "MathJax", "MathJax_Display"]
+                            .iter()
+                            .any(|c| has_class(&attrs, c))
                     {
-                        let (inner_end, after_close) = if self_close {
+                        let (end, after_close) = if self_close {
                             (after_tag, after_tag)
                         } else {
                             find_balanced_element_end(scope, &name, after_tag)
                         };
-                        let sub_html = &scope[after_tag..inner_end];
-                        let (tex_opt, is_display) = extract_tex_from_math_subtree(sub_html, &attrs);
-                        if let Some(tex) = tex_opt {
-                            if is_display {
-                                ensure_paragraph_break(&mut out, 0);
-                                out.push_str("$$");
-                                out.push_str(&tex);
-                                out.push_str("$$\n\n");
-                            } else {
-                                out.push('$');
-                                out.push_str(&tex);
-                                out.push('$');
-                            }
+                        let sub = &scope[after_tag..end];
+                        if let (Some(tex), disp) = extract_tex_from_math_subtree(sub, &attrs) {
+                            emit_math(&mut out, &tex, disp);
                         } else {
-                            let fallback = plain_inline_text(sub_html);
-                            if !fallback.is_empty() {
-                                append_inline_piece(&mut out, &fallback, false, false);
+                            let fb = plain_inline_text(sub);
+                            if !fb.is_empty() {
+                                append_inline_piece(&mut out, &fb, false, false);
                             }
                         }
                         i = after_close;
                         continue;
                     }
-
-                    // Skip structural boilerplate tags and boilerplate-classed subtrees.
                     if matches!(
                         name.as_str(),
                         "nav"
@@ -1760,12 +1464,10 @@ pub fn extract_readable_html(html: &str, base_url: Option<&str>) -> ExtractedArt
                         i = after_tag;
                         continue;
                     }
-
-                    // GFM Table extraction.
                     if name == "table" && !self_close {
-                        let (table_end, after_close) =
+                        let (end, after_close) =
                             find_balanced_element_end(scope, "table", after_tag);
-                        let table_md = render_html_table(&scope[after_tag..table_end]);
+                        let table_md = render_html_table(&scope[after_tag..end]);
                         if !table_md.is_empty() {
                             ensure_paragraph_break(&mut out, 0);
                             out.push_str(&table_md);
@@ -1774,44 +1476,32 @@ pub fn extract_readable_html(html: &str, base_url: Option<&str>) -> ExtractedArt
                         i = after_close;
                         continue;
                     }
-
-                    // Track `<figure>` captions so `<img>` receives `<figcaption>` without duplicating it.
                     if name == "figure" && !self_close {
                         let (fig_end, _) = find_balanced_element_end(scope, "figure", after_tag);
-                        let (caption, has_img) =
+                        let (cap, has_img) =
                             inspect_figure_inner(&scope[after_tag..fig_end], effective_base);
                         figure_stack.push(FigureState {
                             end_idx: fig_end,
-                            caption: if has_img { caption } else { None },
+                            caption: if has_img { cap } else { None },
                             skip_figcaption: has_img,
                         });
                         ensure_paragraph_break(&mut out, blockquote_depth);
                         i = after_tag;
                         continue;
                     }
-
                     if name == "figcaption"
                         && !self_close
                         && figure_stack.last().is_some_and(|f| f.skip_figcaption)
                     {
-                        let (_, after_close) =
-                            find_balanced_element_end(scope, "figcaption", after_tag);
-                        i = after_close;
+                        i = find_balanced_element_end(scope, "figcaption", after_tag).1;
                         continue;
                     }
-
-                    // Content image extraction.
                     if name == "img" {
-                        let fig_caption = figure_stack.last().and_then(|f| f.caption.as_deref());
-                        if let Some(media_ref) =
-                            resolve_and_filter_image(&attrs, effective_base, fig_caption)
-                        {
+                        let cap = figure_stack.last().and_then(|f| f.caption.as_deref());
+                        if let Some(m) = resolve_and_filter_image(&attrs, effective_base, cap) {
                             let idx = media.len();
-                            let label = media_ref
-                                .alt
-                                .clone()
-                                .unwrap_or_else(|| "Figure".to_string());
-                            media.push(media_ref);
+                            let label = m.alt.clone().unwrap_or_else(|| "Figure".to_string());
+                            media.push(m);
                             ensure_paragraph_break(&mut out, 0);
                             out.push_str(&format!("![{label}](fig:{idx})\n\n"));
                         }
@@ -1820,27 +1510,31 @@ pub fn extract_readable_html(html: &str, base_url: Option<&str>) -> ExtractedArt
                     }
                 }
 
-                // Standard block and inline formatting tags.
+                let ensure_list_line = |out: &mut String, empty: bool, bq: usize| {
+                    if empty {
+                        ensure_paragraph_break(out, bq);
+                    } else if !out.ends_with('\n') {
+                        trim_trailing_spaces(out);
+                        out.push('\n');
+                    }
+                };
+
                 match (is_close, name.as_str()) {
-                    (false, "h1") if !in_pre => {
+                    (false, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") if !in_pre => {
                         ensure_paragraph_break(&mut out, 0);
-                        out.push_str("# ");
-                    }
-                    (false, "h2") if !in_pre => {
-                        ensure_paragraph_break(&mut out, 0);
-                        out.push_str("## ");
-                    }
-                    (false, "h3" | "h4" | "h5" | "h6") if !in_pre => {
-                        ensure_paragraph_break(&mut out, 0);
-                        out.push_str("### ");
+                        out.push_str(match name.as_str() {
+                            "h1" => "# ",
+                            "h2" => "## ",
+                            _ => "### ",
+                        });
                     }
                     (true, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") if !in_pre => {
                         ensure_paragraph_break(&mut out, blockquote_depth);
                     }
-                    (false, "p" | "div" | "section" | "header") if !in_pre => {
-                        if list_stack.is_empty() {
-                            ensure_paragraph_break(&mut out, blockquote_depth);
-                        }
+                    (false, "p" | "div" | "section" | "header")
+                        if !in_pre && list_stack.is_empty() =>
+                    {
+                        ensure_paragraph_break(&mut out, blockquote_depth);
                     }
                     (true, "p" | "figure") if !in_pre => {
                         if name == "figure" {
@@ -1851,68 +1545,42 @@ pub fn extract_readable_html(html: &str, base_url: Option<&str>) -> ExtractedArt
                         }
                     }
                     (false, "br") => {
-                        while out.ends_with(' ') && !in_pre {
-                            out.pop();
+                        if !in_pre {
+                            trim_trailing_spaces(&mut out);
                         }
                         out.push('\n');
                         if !in_pre && blockquote_depth > 0 {
                             out.push_str(&"> ".repeat(blockquote_depth));
                         }
                     }
-                    (false, "ul") if !in_pre => {
-                        if list_stack.is_empty() {
-                            ensure_paragraph_break(&mut out, blockquote_depth);
-                        } else if !out.ends_with('\n') {
-                            while out.ends_with(' ') {
-                                out.pop();
-                            }
-                            out.push('\n');
-                        }
-                        list_stack.push(ListKind::Unordered);
-                    }
-                    (false, "ol") if !in_pre => {
-                        let attrs = parse_attrs(attr_str);
-                        let start = get_attr(&attrs, "start")
-                            .and_then(|s| s.trim().parse::<usize>().ok())
-                            .unwrap_or(1);
-                        if list_stack.is_empty() {
-                            ensure_paragraph_break(&mut out, blockquote_depth);
-                        } else if !out.ends_with('\n') {
-                            while out.ends_with(' ') {
-                                out.pop();
-                            }
-                            out.push('\n');
-                        }
-                        list_stack.push(ListKind::Ordered(start.saturating_sub(1)));
+                    (false, "ul" | "ol") if !in_pre => {
+                        ensure_list_line(&mut out, list_stack.is_empty(), blockquote_depth);
+                        let kind = if name == "ol" {
+                            let start = get_attr(&parse_attrs(attr_str), "start")
+                                .and_then(|s| s.trim().parse::<usize>().ok())
+                                .unwrap_or(1);
+                            ListKind::Ordered(start.saturating_sub(1))
+                        } else {
+                            ListKind::Unordered
+                        };
+                        list_stack.push(kind);
                     }
                     (true, "ul" | "ol") if !in_pre => {
                         list_stack.pop();
-                        if list_stack.is_empty() {
-                            ensure_paragraph_break(&mut out, blockquote_depth);
-                        } else if !out.ends_with('\n') {
-                            while out.ends_with(' ') {
-                                out.pop();
-                            }
-                            out.push('\n');
-                        }
+                        ensure_list_line(&mut out, list_stack.is_empty(), blockquote_depth);
                     }
                     (false, "li") if !in_pre => {
-                        while out.ends_with(' ') {
-                            out.pop();
-                        }
+                        trim_trailing_spaces(&mut out);
                         if !out.is_empty() && !out.ends_with('\n') {
                             out.push('\n');
                         }
-                        let depth = list_stack.len().saturating_sub(1);
-                        let indent = "  ".repeat(depth);
+                        let indent = "  ".repeat(list_stack.len().saturating_sub(1));
                         match list_stack.last_mut() {
                             Some(ListKind::Ordered(n)) => {
                                 *n += 1;
                                 out.push_str(&format!("{indent}{}. ", *n));
                             }
-                            _ => {
-                                out.push_str(&format!("{indent}- "));
-                            }
+                            _ => out.push_str(&format!("{indent}- ")),
                         }
                     }
                     (false, "blockquote") if !in_pre => {
@@ -1929,28 +1597,23 @@ pub fn extract_readable_html(html: &str, base_url: Option<&str>) -> ExtractedArt
                     (false, "pre") if !in_pre => {
                         ensure_paragraph_break(&mut out, 0);
                         in_pre = true;
-                        let attrs = parse_attrs(attr_str);
-                        let lang = extract_code_lang(&attrs).unwrap_or_default();
-                        out.push_str("```");
-                        out.push_str(&lang);
-                        out.push('\n');
+                        let lang = extract_code_lang(&parse_attrs(attr_str)).unwrap_or_default();
+                        out.push_str(&format!("```{lang}\n"));
                     }
                     (true, "pre") if in_pre => {
                         in_pre = false;
-                        if out.ends_with('\n') {
-                            out.push_str("```\n\n");
+                        out.push_str(if out.ends_with('\n') {
+                            "```\n\n"
                         } else {
-                            out.push_str("\n```\n\n");
-                        }
+                            "\n```\n\n"
+                        });
                     }
                     (false, "code") if !in_pre && !in_inline_code => {
                         in_inline_code = true;
                         out.push('`');
                     }
                     (true, "code") if !in_pre && in_inline_code => {
-                        while out.ends_with(' ') {
-                            out.pop();
-                        }
+                        trim_trailing_spaces(&mut out);
                         in_inline_code = false;
                         out.push('`');
                     }
@@ -1960,68 +1623,60 @@ pub fn extract_readable_html(html: &str, base_url: Option<&str>) -> ExtractedArt
                     }
                     _ => {}
                 }
-
                 i = after_tag;
                 continue;
             }
         }
 
-        let search_from = if bytes[i] == b'<' { i + 1 } else { i };
-        let next_lt = scope[search_from..]
-            .find('<')
-            .map(|p| search_from + p)
-            .unwrap_or(bytes.len());
-
+        let from = i + usize::from(bytes[i] == b'<');
+        let next_lt = scope[from..].find('<').map_or(bytes.len(), |p| from + p);
         if skip_state.is_none() {
-            let chunk = &scope[i..next_lt];
-            let decoded = decode_entities(chunk);
+            let dec = decode_entities(&scope[i..next_lt]);
             if in_pre {
-                let to_push = if out.ends_with("```\n") {
-                    decoded.strip_prefix('\n').unwrap_or(&decoded)
+                out.push_str(if out.ends_with("```\n") {
+                    dec.strip_prefix('\n').unwrap_or(&dec)
                 } else {
-                    &decoded
-                };
-                out.push_str(to_push);
+                    &dec
+                });
             } else if in_inline_code {
-                let collapsed = normalize_ws(&decoded);
-                if !collapsed.is_empty() {
-                    if !out.ends_with('`') && !out.ends_with(' ') {
+                let col = normalize_ws(&dec);
+                if !col.is_empty() {
+                    if !out.ends_with(['`', ' ']) {
                         out.push(' ');
                     }
-                    out.push_str(&collapsed);
+                    out.push_str(&col);
                 }
             } else {
-                let had_leading_ws = decoded.chars().next().is_some_and(char::is_whitespace);
-                let had_trailing_ws = decoded.chars().last().is_some_and(char::is_whitespace);
-                let collapsed = normalize_ws(&decoded);
-                append_inline_piece(&mut out, &collapsed, had_leading_ws, had_trailing_ws);
+                append_inline_piece(
+                    &mut out,
+                    &normalize_ws(&dec),
+                    dec.chars().next().is_some_and(char::is_whitespace),
+                    dec.chars().last().is_some_and(char::is_whitespace),
+                );
             }
         }
-
         i = next_lt;
     }
 
-    let markdown = finalize_markdown(&out);
     ExtractedArticle {
         title: meta.title,
         canonical_url,
         author: meta.author,
         published: meta.published,
-        markdown,
+        markdown: finalize_markdown(&out),
         media,
     }
 }
 
 fn extract_code_lang(attrs: &[(String, String)]) -> Option<String> {
-    let cls = get_attr(attrs, "class")?;
-    for tok in cls.split_whitespace() {
+    for tok in get_attr(attrs, "class")?.split_whitespace() {
         if let Some(lang) = tok
             .strip_prefix("language-")
             .or_else(|| tok.strip_prefix("lang-"))
         {
             let clean: String = lang
                 .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == '+')
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
                 .collect();
             if !clean.is_empty() {
                 return Some(clean);
@@ -2032,13 +1687,10 @@ fn extract_code_lang(attrs: &[(String, String)]) -> Option<String> {
 }
 
 fn finalize_markdown(raw: &str) -> String {
-    let mut cleaned = String::with_capacity(raw.len());
-    let mut blank_run = 0usize;
-    let mut in_fence = false;
-
+    let (mut cleaned, mut blank_run, mut in_fence) =
+        (String::with_capacity(raw.len()), 0usize, false);
     for line in raw.lines() {
-        let fence_check = line.trim_start();
-        if fence_check.starts_with("```") {
+        if line.trim_start().starts_with("```") {
             in_fence = !in_fence;
             blank_run = 0;
             cleaned.push_str(line.trim_end());
@@ -2050,25 +1702,21 @@ fn finalize_markdown(raw: &str) -> String {
             cleaned.push('\n');
             continue;
         }
-
-        let trimmed_end = line.trim_end();
-        if trimmed_end.trim().is_empty() || trimmed_end.trim() == ">" {
-            if trimmed_end.trim() == ">" {
-                blank_run = 0;
-                cleaned.push_str(">\n");
-            } else {
-                blank_run += 1;
-                if blank_run <= 1 && !cleaned.is_empty() {
-                    cleaned.push('\n');
-                }
+        let t = line.trim_end();
+        if t.trim() == ">" {
+            blank_run = 0;
+            cleaned.push_str(">\n");
+        } else if t.trim().is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !cleaned.is_empty() {
+                cleaned.push('\n');
             }
         } else {
             blank_run = 0;
-            cleaned.push_str(trimmed_end);
+            cleaned.push_str(t);
             cleaned.push('\n');
         }
     }
-
     cleaned.trim().to_string()
 }
 
@@ -2078,9 +1726,9 @@ pub fn html_to_markdown(html: &str) -> String {
 }
 
 pub fn fetch_url_as_markdown(url: &str) -> Result<(String, String)> {
-    if url.contains("arxiv.org/abs/")
-        || url.contains("arxiv.org/pdf/")
-        || url.contains("arxiv.org/html/")
+    if ["arxiv.org/abs/", "arxiv.org/pdf/", "arxiv.org/html/"]
+        .iter()
+        .any(|p| url.contains(p))
     {
         if let Some(id) = extract_arxiv_id(url) {
             if let Ok(res) = fetch_single_arxiv_markdown(&id) {
@@ -2088,12 +1736,9 @@ pub fn fetch_url_as_markdown(url: &str) -> Result<(String, String)> {
             }
         }
     }
-
     let resp = fetch(url, FetchLimits::default())?;
-    let html = match String::from_utf8(resp.bytes) {
-        Ok(s) => s,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-    };
+    let html = String::from_utf8(resp.bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     let extracted = extract_readable_html(&html, Some(&resp.final_url));
     let canon = extracted
         .canonical_url
@@ -2108,8 +1753,7 @@ fn fetch_single_arxiv_markdown(id: &str) -> Result<(String, String)> {
         &format!("https://export.arxiv.org/api/query?id_list={id}"),
         FetchLimits::default(),
     )?;
-    let mut cands = parse_arxiv_atom_xml(&xml, 1)?;
-    let cand = cands
+    let cand = parse_arxiv_atom_xml(&xml, 1)?
         .pop()
         .ok_or_else(|| anyhow::anyhow!("arXiv entry `{id}` not found"))?;
     let title = cand.title.unwrap_or_else(|| format!("arXiv:{id}"));
@@ -2119,14 +1763,16 @@ fn fetch_single_arxiv_markdown(id: &str) -> Result<(String, String)> {
         .as_deref()
         .and_then(|d| d.get(..10))
         .unwrap_or("");
-    let (body, _media, _partial) = expand_arxiv_html(id, &cand.text);
-    let meta_line = if date.is_empty() {
+    let (body, _, _) = expand_arxiv_html(id, &cand.text);
+    let meta = if date.is_empty() {
         format!("*ARXIV · {author}*")
     } else {
         format!("*ARXIV · {author} · {date}*")
     };
-    let full = format!("# {title}\n{meta_line}\n\n{body}\n\nSource: https://arxiv.org/abs/{id}");
-    Ok((title, full))
+    Ok((
+        title.clone(),
+        format!("# {title}\n{meta}\n\n{body}\n\nSource: https://arxiv.org/abs/{id}"),
+    ))
 }
 
 #[cfg(test)]
