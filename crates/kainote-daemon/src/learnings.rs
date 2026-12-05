@@ -7,7 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
-use kainote_protocol::{ReviewExport, StampKind};
+use kainote_protocol::{DocCategory, DocKind, PushDocRequest, ReviewExport, StampKind};
 
 use crate::bots::BotRequest;
 use crate::config::AppConfig;
@@ -194,12 +194,37 @@ pub fn generate(store: &Store, cfg: &AppConfig, export: &ReviewExport) -> Result
     Ok(md)
 }
 
-/// Writes `learnings.md` into the review dir and returns its path.
+/// Writes `learnings.md` into the review dir, publishes it to the tablet's NOTES tab
+/// (replacing the previous summary of the same document) and returns the file path.
 pub fn write(store: &Store, cfg: &AppConfig, export: &ReviewExport) -> Result<PathBuf> {
     let md = generate(store, cfg, export)?;
-    let path = store.review_dir(&export.doc_id).join("learnings.md");
+    let review_dir = store.review_dir(&export.doc_id);
+    let path = review_dir.join("learnings.md");
     atomic_write(&path, md.as_bytes())?;
+    publish(store, export, md)?;
     Ok(path)
+}
+
+/// Pushes the summary as a NOTES document and records its id next to the review, so a
+/// later export of the same document replaces it instead of adding a duplicate.
+pub fn publish(store: &Store, export: &ReviewExport, md: String) -> Result<String> {
+    let id_file = store.review_dir(&export.doc_id).join("learnings_doc_id");
+    if let Ok(old) = fs::read_to_string(&id_file) {
+        store.delete_doc(old.trim())?;
+    }
+    let source_url = store.load_manifest(&export.doc_id)?.summary.source_url;
+    let pushed = store.push_doc(PushDocRequest {
+        title: format!("Notes: {}", export.title),
+        category: DocCategory::Notes,
+        kind: DocKind::Markdown,
+        content: md,
+        source_path: None,
+        source_url,
+        author: None,
+        source: None,
+    })?;
+    atomic_write(&id_file, pushed.id.as_bytes())?;
+    Ok(pushed.id)
 }
 
 #[cfg(test)]
@@ -308,6 +333,20 @@ mod tests {
         assert!(md.contains("- The loop stops on a reply with no tool call."));
         assert!(md.contains("## Highlights"));
         assert!(md.trim_end().ends_with("Source: https://example.com/a"));
+
+        // Publishing twice keeps exactly one NOTES document for this source document.
+        let first = publish(&store, &exp, md.clone()).unwrap();
+        let second = publish(&store, &exp, md.clone()).unwrap();
+        assert_ne!(first, second);
+        let notes: Vec<_> = store
+            .list_docs()
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.category == DocCategory::Notes)
+            .collect();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, second);
+        assert_eq!(notes[0].title, "Notes: Analytics Agents");
 
         let err = crate::bots::with_mock(
             |_, _| anyhow::bail!("claude timed out"),

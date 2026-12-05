@@ -107,6 +107,7 @@ enum InboxFilter {
     All,
     Reading,
     Plans,
+    Notes,
     Apps,
     Archive,
 }
@@ -129,6 +130,7 @@ impl InboxFilter {
             InboxFilter::All => !is_doc_archived(d),
             InboxFilter::Reading => !is_doc_archived(d) && d.category == DocCategory::Reading,
             InboxFilter::Plans => !is_doc_archived(d) && d.category == DocCategory::Plan,
+            InboxFilter::Notes => !is_doc_archived(d) && d.category == DocCategory::Notes,
             InboxFilter::Apps => false,
             InboxFilter::Archive => is_doc_archived(d),
         }
@@ -3905,35 +3907,36 @@ impl App {
             UiAction::SyncInbox,
         );
 
-        // 2. Precision 5-Column Segmented Tab Grid (96..170): ALL · READING · PLANS · APPS · ARCHIVE
+        // 2. Precision 6-Column Segmented Tab Grid (96..170): ALL · READING · PLANS · NOTES · APPS · ARCHIVE
         let tab_y = INBOX_TOP_H;
-        let col_w = DISPLAY_WIDTH / 5; // 280px each (last column 284px)
-        let counts = [
-            self.docs
-                .iter()
-                .filter(|d| InboxFilter::All.matches(d))
-                .count(),
-            self.docs
-                .iter()
-                .filter(|d| InboxFilter::Reading.matches(d))
-                .count(),
-            self.docs
-                .iter()
-                .filter(|d| InboxFilter::Plans.matches(d))
-                .count(),
-            1 + self.apps.len(),
-            self.docs
-                .iter()
-                .filter(|d| InboxFilter::Archive.matches(d))
-                .count(),
-        ];
+        let count = |f: InboxFilter| self.docs.iter().filter(|d| f.matches(d)).count();
         let tabs = [
-            (InboxFilter::All, format!("ALL [{:02}]", counts[0])),
-            (InboxFilter::Reading, format!("READING [{:02}]", counts[1])),
-            (InboxFilter::Plans, format!("PLANS [{:02}]", counts[2])),
-            (InboxFilter::Apps, format!("APPS [{:02}]", counts[3])),
-            (InboxFilter::Archive, format!("ARCHIVE [{:02}]", counts[4])),
+            (
+                InboxFilter::All,
+                format!("ALL [{:02}]", count(InboxFilter::All)),
+            ),
+            (
+                InboxFilter::Reading,
+                format!("READING [{:02}]", count(InboxFilter::Reading)),
+            ),
+            (
+                InboxFilter::Plans,
+                format!("PLANS [{:02}]", count(InboxFilter::Plans)),
+            ),
+            (
+                InboxFilter::Notes,
+                format!("NOTES [{:02}]", count(InboxFilter::Notes)),
+            ),
+            (
+                InboxFilter::Apps,
+                format!("APPS [{:02}]", 1 + self.apps.len()),
+            ),
+            (
+                InboxFilter::Archive,
+                format!("ARCHIVE [{:02}]", count(InboxFilter::Archive)),
+            ),
         ];
+        let col_w = DISPLAY_WIDTH / tabs.len() as u32; // 234px each
         for (i, (tab, label)) in tabs.iter().enumerate() {
             let x = i as u32 * col_w;
             let w = if i + 1 == tabs.len() {
@@ -4091,16 +4094,19 @@ impl App {
         } else {
             let indices = self.filtered_doc_indices();
             if indices.is_empty() {
-                let (empty_hdr, empty_sub) = if self.filter == InboxFilter::Archive {
-                    (
+                let (empty_hdr, empty_sub) = match self.filter {
+                    InboxFilter::Archive => (
                         "00 // ARCHIVE EMPTY",
                         "Tap ARCHIVE on any Inbox row or open document to file it here non-destructively.",
-                    )
-                } else {
-                    (
+                    ),
+                    InboxFilter::Notes => (
+                        "00 // NO NOTES YET",
+                        "Annotate a document and tap EXPORT; its AI summary appears here in about a minute.",
+                    ),
+                    _ => (
                         "00 // QUEUE EMPTY",
                         "Tap REFRESH to run the reader, or push docs via kainote-daemon push",
-                    )
+                    ),
                 };
                 self.text.draw_text(
                     &mut self.canvas,
@@ -6982,17 +6988,20 @@ mod tests {
                 DocStatus::Archived,
                 false,
             ),
+            make_doc("d_notes", DocCategory::Notes, DocStatus::Unread, false),
         ];
 
         assert_eq!(
             filtered_doc_indices_for(&docs, InboxFilter::All),
-            vec![0, 1, 2, 3]
+            vec![0, 1, 2, 3, 6]
         );
         assert_eq!(
             filtered_doc_indices_for(&docs, InboxFilter::Reading),
             vec![1, 2]
         );
         assert_eq!(filtered_doc_indices_for(&docs, InboxFilter::Plans), vec![0]);
+        assert_eq!(filtered_doc_indices_for(&docs, InboxFilter::Notes), vec![6]);
+        assert_eq!(doc_row_badge(&docs[6]), "NOTES");
         assert!(filtered_doc_indices_for(&docs, InboxFilter::Apps).is_empty());
         assert_eq!(
             filtered_doc_indices_for(&docs, InboxFilter::Archive),
@@ -7078,7 +7087,7 @@ mod tests {
             make_doc("d2", DocCategory::Reading, DocStatus::Archived, true),
         ];
 
-        // Verify Inbox tab order (ALL · READING · PLANS · APPS · ARCHIVE) & zero button overlap
+        // Verify Inbox tab order (ALL · READING · PLANS · NOTES · APPS · ARCHIVE) & zero button overlap
         app.render_screen(Some(90));
         let tab_actions: Vec<InboxFilter> = app
             .buttons
@@ -7094,6 +7103,7 @@ mod tests {
                 InboxFilter::All,
                 InboxFilter::Reading,
                 InboxFilter::Plans,
+                InboxFilter::Notes,
                 InboxFilter::Apps,
                 InboxFilter::Archive,
             ]

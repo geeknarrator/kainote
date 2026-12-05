@@ -35,6 +35,7 @@ enum CategoryArg {
     Plan,
     Reading,
     Sketch,
+    Notes,
 }
 
 impl From<CategoryArg> for DocCategory {
@@ -43,6 +44,7 @@ impl From<CategoryArg> for DocCategory {
             CategoryArg::Plan => DocCategory::Plan,
             CategoryArg::Reading => DocCategory::Reading,
             CategoryArg::Sketch => DocCategory::Sketch,
+            CategoryArg::Notes => DocCategory::Notes,
         }
     }
 }
@@ -108,7 +110,7 @@ enum Command {
         /// Title displayed in the reMarkable inbox
         #[arg(long)]
         title: Option<String>,
-        /// Inbox category tab (plan, reading, sketch)
+        /// Inbox category tab (plan, reading, sketch, notes)
         #[arg(long, value_enum)]
         category: Option<CategoryArg>,
         /// Force plain text rendering

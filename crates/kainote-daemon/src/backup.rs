@@ -81,6 +81,7 @@ fn category_snake(c: DocCategory) -> &'static str {
         DocCategory::Plan => "plan",
         DocCategory::Reading => "reading",
         DocCategory::Sketch => "sketch",
+        DocCategory::Notes => "notes",
     }
 }
 

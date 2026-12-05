@@ -842,7 +842,10 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                             id,
                         );
                     }
-                    if !export.items.is_empty() {
+                    let is_notes = store
+                        .load_manifest(id)
+                        .is_ok_and(|m| m.summary.category == kainote_protocol::DocCategory::Notes);
+                    if !export.items.is_empty() && !is_notes {
                         spawn_learnings(state, export.clone());
                     }
                     write_json(&mut stream, 200, &export)

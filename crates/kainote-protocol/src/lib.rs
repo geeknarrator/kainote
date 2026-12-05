@@ -28,6 +28,8 @@ pub enum DocCategory {
     Reading,
     /// Freeform dot-grid sketchpads.
     Sketch,
+    /// "What I learnt" summaries written when a document is exported.
+    Notes,
 }
 
 impl DocCategory {
@@ -36,6 +38,7 @@ impl DocCategory {
             DocCategory::Plan => "PLAN",
             DocCategory::Reading => "READING",
             DocCategory::Sketch => "SKETCH",
+            DocCategory::Notes => "NOTES",
         }
     }
 
@@ -44,6 +47,7 @@ impl DocCategory {
             DocCategory::Plan => "PLANS",
             DocCategory::Reading => "READING",
             DocCategory::Sketch => "SKETCH",
+            DocCategory::Notes => "NOTES",
         }
     }
 }
