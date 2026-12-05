@@ -181,7 +181,7 @@ All sources produce one type:
 ```rust
 pub struct Candidate {
     pub key: String,            // stable: "x:<tweet id>", "url:<canonical url>", "arxiv:<id>"
-    pub source: String,         // shown as the badge on the tablet: "X BOOKMARK", "BROOKER", "ARXIV"
+    pub source: String,         // shown as the badge on the tablet: "X BOOKMARK", "DOE", "ARXIV"
     pub url: Option<Url>,
     pub title: Option<String>,
     pub author: Option<String>,

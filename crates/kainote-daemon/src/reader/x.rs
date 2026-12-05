@@ -1024,10 +1024,10 @@ mod tests {
         assert_eq!(thread.key, "x:18201");
         assert_eq!(thread.source, "X BOOKMARK");
         assert!(thread.skip_triage);
-        assert_eq!(thread.author.as_deref(), Some("@MarcJBrooker"));
+        assert_eq!(thread.author.as_deref(), Some("@janedoe_writes"));
         assert_eq!(
             thread.url.as_deref(),
-            Some("https://x.com/MarcJBrooker/status/18201")
+            Some("https://x.com/janedoe_writes/status/18201")
         );
         let idx1 = thread.text.find("1/2 Notes on scheduling").unwrap();
         let idx2 = thread.text.find("2/2 Tiered compaction").unwrap();
@@ -1036,7 +1036,7 @@ mod tests {
         assert!(!thread.text.contains("t.co/"));
         assert_eq!(
             thread.links,
-            vec!["https://brooker.co.za/blog/2026/12/tiered-lsm.html"]
+            vec!["https://blog.example.com/blog/2026/12/tiered-lsm.html"]
         );
         assert_eq!(thread.media.len(), 1);
         assert_eq!(
@@ -1049,7 +1049,7 @@ mod tests {
         assert!(note.text.contains("50,000 disk reorderings per minute"));
         assert_eq!(
             note.links,
-            vec!["https://notes.eatonphil.com/2026-dst-storage.html"]
+            vec!["https://notes.example.org/2026-dst-storage.html"]
         );
 
         let tmp = TempDir::new("bm_collect");
@@ -1093,10 +1093,10 @@ mod tests {
         assert_eq!(quoted.key, "x:18190");
         assert!(quoted
             .text
-            .contains("> @kleppmann: Benchmarked local-first B-tree sync"));
+            .contains("> @sam_placeholder: Benchmarked local-first B-tree sync"));
         assert_eq!(
             quoted.links,
-            vec!["https://martin.kleppmann.com/2026/12/crdt-b-trees.html"]
+            vec!["https://sam.example.net/2026/12/crdt-b-trees.html"]
         );
         assert_eq!(quoted.media.len(), 2);
         assert_eq!(

@@ -1000,12 +1000,12 @@ arxiv_max_results = 5
 max_items_per_feed = 3
 
 [[papers_and_blogs.rss_feeds]]
-name = "Marc Brooker"
-url = "https://brooker.co.za/blog/rss.xml"
+name = "Jane Doe"
+url = "https://blog.example.com/blog/rss.xml"
 
 [[papers_and_blogs.rss_feeds]]
-name = "Martin Kleppmann"
-url = "https://martin.kleppmann.com/feed.xml"
+name = "Sam Placeholder"
+url = "https://sam.example.net/feed.xml"
 
 [inbox_watch]
 enabled = true
@@ -1047,7 +1047,7 @@ dir = "/tmp/legacy_kainote_inbox"
         assert_eq!(migrated_1.reader.sources[0].kind, ReaderSourceKind::Rss);
         assert_eq!(
             migrated_1.reader.sources[0].name.as_deref(),
-            Some("Marc Brooker")
+            Some("Jane Doe")
         );
         assert_eq!(migrated_1.reader.sources[0].limit, Some(3));
         assert_eq!(migrated_1.reader.sources[0].every.as_deref(), Some("360m"));

@@ -125,27 +125,27 @@ mod tests {
         assert!(empty.last_outcomes.is_empty());
 
         let mut st = ReaderStateFile::default();
-        let src = source_id(0, "rss", Some("Marc Brooker"));
-        assert_eq!(src, "rss:Marc Brooker");
+        let src = source_id(0, "rss", Some("Jane Doe"));
+        assert_eq!(src, "rss:Jane Doe");
         assert_eq!(source_id(2, "arxiv", None), "arxiv:2");
         assert_eq!(source_id(3, "x_bookmarks", Some("  ")), "x_bookmarks:3");
 
         st.mark_seen(
-            "url:https://brooker.co.za/blog/lsm.html".into(),
+            "url:https://blog.example.com/blog/lsm.html".into(),
             1_750_000_000,
         );
         st.last_run.insert(src.clone(), 1_750_000_123);
         st.last_error.insert("search:0".into(), "timeout".into());
         st.since_id
             .insert("x_timeline:1".into(), "1899999999".into());
-        st.record_outcome("pushed `LSM Compaction` [MARC BROOKER]".into());
+        st.record_outcome("pushed `LSM Compaction` [JANE DOE]".into());
 
         st.save(tmp.path()).unwrap();
         assert!(ReaderStateFile::state_path(tmp.path()).is_file());
 
         let reloaded = ReaderStateFile::load(tmp.path()).unwrap();
-        assert!(reloaded.is_seen("url:https://brooker.co.za/blog/lsm.html"));
-        assert!(!reloaded.is_seen("url:https://brooker.co.za/blog/other.html"));
+        assert!(reloaded.is_seen("url:https://blog.example.com/blog/lsm.html"));
+        assert!(!reloaded.is_seen("url:https://blog.example.com/blog/other.html"));
         assert_eq!(reloaded.last_run.get(&src), Some(&1_750_000_123));
         assert_eq!(
             reloaded.last_error.get("search:0").map(String::as_str),

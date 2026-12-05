@@ -14,8 +14,8 @@
       tail read latency under mixed read-write workloads while reducing write
       amplification by 27% across YCSB-A and YCSB-C benchmarks.
     </summary>
-    <author><name>Ada Lovelace</name></author>
-    <author><name> Barbara Liskov </name></author>
+    <author><name>Ada Example</name></author>
+    <author><name> Barbara Example </name></author>
     <category term="cs.DB" scheme="http://arxiv.org/schemas/atom"/>
     <category term="cs.DC" scheme="http://arxiv.org/schemas/atom"/>
   </entry>
@@ -28,7 +28,7 @@
       We design a leaderless state machine replication protocol over one-sided RDMA
       verbs achieving 14 us median commit latency across three availability zones.
     </summary>
-    <author><name>Leslie Lamport</name></author>
+    <author><name>Leslie Sample</name></author>
     <category term="cs.DC" scheme="http://arxiv.org/schemas/atom"/>
   </entry>
   <entry>
@@ -40,7 +40,7 @@
       Operating directly on dictionary-encoded columnar runs speeds up star-schema
       equi-joins by 3.4x on 64-core servers without materializing intermediate tuples.
     </summary>
-    <author><name>Michael Stonebraker</name></author>
+    <author><name>Michael Placeholder</name></author>
     <category term="cs.DB" scheme="http://arxiv.org/schemas/atom"/>
   </entry>
 </feed>

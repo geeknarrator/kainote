@@ -131,7 +131,7 @@ name = "Marc Brooker"
 url = "https://brooker.co.za/blog/rss.xml"
 ```
 
-- **X bookmarks and timeline** need your own X developer app (the X API is paid per use). Set `x_client_id` under `[reader]`, then run `kainote-daemon x login` once.
+- **X bookmarks and timeline** are optional and need your own X developer app (the X API is paid per use). Set `x_client_id` under `[reader]`, then run `kainote-daemon x login` once. You use them under your own X developer account, so [X's Developer Agreement and Policy](https://docs.x.com/developer-terms/agreement) apply to you. Among other things, they limit passing posts to third parties (your AI bot sees the posts it triages) and ask you to delete content that was deleted on X. If that doesn't suit you, the `search` source covers public posts without an X app.
 - **Prompts** have good defaults. To change one, copy it from [`crates/kainote-daemon/prompts/`](crates/kainote-daemon/prompts) into the folder named by `prompts_dir`.
 - **Extensions** add tiles to the APPS tab. See [docs/extensions.md](docs/extensions.md), and [kainote-extensions](https://github.com/geeknarrator/kainote-extensions) for Tic-Tac-Toe.
 
@@ -152,6 +152,7 @@ url = "https://brooker.co.za/blog/rss.xml"
 - **The Mac's Wi-Fi address is saved at deploy time.** If it changes, run the deploy again, or use USB.
 - **AI sees what you ask about.** A margin question sends the paragraph and a picture of your handwriting to the bot you configured.
 - **X sources cost money** and need your own X developer app. Other sources are free.
+- **It may affect your warranty.** reMarkable's warranty doesn't cover faults caused by developer mode or by software it didn't provide or approve. Kainote comes with no warranty of its own (see [LICENSE](LICENSE)).
 
 ## Develop
 

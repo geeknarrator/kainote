@@ -25,20 +25,21 @@ const MXCFB_SEND_UPDATE_V1: libc::Ioctl = 0x4040_462e_u32 as libc::Ioctl;
 const MXCFB_WAIT_COMPLETE_V2: libc::Ioctl = 0xc008_462f_u32 as libc::Ioctl;
 const MXCFB_WAIT_COMPLETE_V1: libc::Ioctl = 0x4004_462f_u32 as libc::Ioctl;
 
+// Waveform, update-mode and temperature values below match the public i.MX EPDC header
+// (`include/uapi/linux/mxcfb.h` in reMarkable's GPL kernel sources) and the open-source
+// libremarkable crate (`src/framebuffer/common.rs`).
 const WAVEFORM_MODE_INIT: u32 = 0x0;
 const WAVEFORM_MODE_DU: u32 = 0x1;
 const WAVEFORM_MODE_GC16: u32 = 0x2;
-/// `xochitl`'s exact `FastGrayscale` / `Content` mode (`3` in `libqsgepaper.so`):
-/// full 16-level grayscale without black-invert flashing.
+/// Fast 16-level grayscale (GC16_FAST) without black-invert flashing.
 const WAVEFORM_MODE_GC16_FAST: u32 = 0x3;
 
 const UPDATE_MODE_PARTIAL: u32 = 0x0;
 const UPDATE_MODE_FULL: u32 = 0x1;
-/// Verified from `libqsgepaper.so` (`EPFramebufferTcon::sendTConUpdate` @ `0x257c8`):
-/// `TEMP_USE_AMBIENT` on reMarkable 1 is `0x1000` (4096) — NOT `0x1001` (which `mxc_epdc_fb`
-/// treated as 4097°C -> 50°C hot-panel short pulses, causing severe room-temp ghosting/ink blurs!).
+/// `TEMP_USE_AMBIENT` is `0x1000` (4096), as in `mxcfb.h`. Not `0x1001`: the driver reads that
+/// as a real (very hot) temperature and drives short pulses, which ghosts and blurs at room temp.
 const TEMP_USE_AMBIENT: i32 = 0x1000;
-/// Verified from `libqsgepaper.so` (`0x257cc`): `DU` (mode 1) uses fixed `24` (24°C) for pen/mono.
+/// Fixed 24 °C for DU pen ink (`TEMP_USE_REMARKABLE_DRAW = 0x0018` in libremarkable).
 const TEMP_USE_REMARKABLE_DRAW: i32 = 24;
 const EPDC_FLAG_FORCE_MONOCHROME: u32 = 0x01;
 
@@ -449,7 +450,7 @@ impl Rm1Backend {
         let is_large = rect.width * rect.height > (DISPLAY_WIDTH * DISPLAY_HEIGHT) / 4;
 
         let (waveform, update_mode, temp, flags) = match mode {
-            // Exact `xochitl` DU mode (`waveform = 1, temp = 24` + monochrome) for ~120ms pen strokes.
+            // DU (`waveform = 1, temp = 24` + monochrome) for ~120ms pen strokes.
             RefreshMode::FastInk => {
                 self.monochrome_tainted = true;
                 (
@@ -459,7 +460,7 @@ impl Rm1Backend {
                     EPDC_FLAG_FORCE_MONOCHROME,
                 )
             }
-            // Exact `xochitl` FastGrayscale mode (`waveform = 3, temp = 0x1000`):
+            // GC16_FAST (`waveform = 3, temp = 0x1000`):
             // drives all 16 gray levels cleanly at room temperature with zero black flash.
             RefreshMode::FastUi | RefreshMode::Regal => {
                 if is_large && mode == RefreshMode::FastUi && self.gl16_since_gc16 >= 16 {
@@ -482,7 +483,7 @@ impl Rm1Backend {
                 self.gl16_since_gc16 = 0;
                 (WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL, TEMP_USE_AMBIENT, 0)
             }
-            // GC16 FULL (`update_mode = 1, temp = 0x1000` — `xochitl`'s `BlinkNow`) wipes all of glass.
+            // GC16 FULL (`update_mode = 1, temp = 0x1000`) wipes all of glass.
             RefreshMode::FullClear => {
                 self.gl16_since_gc16 = 0;
                 (WAVEFORM_MODE_GC16, UPDATE_MODE_FULL, TEMP_USE_AMBIENT, 0)

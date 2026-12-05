@@ -3,14 +3,14 @@
      xmlns:content="http://purl.org/rss/1.0/modules/content/"
      xmlns:dc="http://purl.org/dc/elements/1.1/">
   <channel>
-    <title>Marc Brooker's Blog</title>
-    <link>https://brooker.co.za/blog/</link>
+    <title>Jane Doe's Blog</title>
+    <link>https://blog.example.com/blog/</link>
     <description>Distributed systems, databases, and simulation</description>
     <item>
       <title>Tiered vs. Leveled LSM Compaction Under Tail Latency Targets</title>
       <link>/blog/2026/11/lsm-compaction.html?utm_source=rss</link>
       <pubDate>Fri, 28 Nov 2026 09:00:00 +0000</pubDate>
-      <dc:creator>Marc Brooker</dc:creator>
+      <dc:creator>Jane Doe</dc:creator>
       <description>Short summary teaser that should be superseded by content:encoded.</description>
       <content:encoded><![CDATA[
         <p>Compaction scheduling trades write amplification against point-lookup read amplification while keeping p99 &lt; 5ms.</p>
@@ -23,16 +23,16 @@
     </item>
     <item>
       <title>Deterministic Simulation Testing for Consensus Protocols</title>
-      <link>https://brooker.co.za/blog/2026/10/dst-consensus.html</link>
+      <link>https://blog.example.com/blog/2026/10/dst-consensus.html</link>
       <pubDate>Tue, 14 Oct 2026 14:30:00 +0000</pubDate>
-      <dc:creator>Marc Brooker</dc:creator>
+      <dc:creator>Jane Doe</dc:creator>
       <description><![CDATA[<p>Controlling PRNG seeds and virtualized network queues reproduces rare quorum split bugs in milliseconds.</p>]]></description>
     </item>
     <item>
       <title>Metastable Failures in Retry Loops</title>
-      <link>https://brooker.co.za/blog/2026/09/metastable-retries.html</link>
+      <link>https://blog.example.com/blog/2026/09/metastable-retries.html</link>
       <pubDate>Mon, 07 Sep 2026 11:15:00 +0000</pubDate>
-      <dc:creator>Marc Brooker</dc:creator>
+      <dc:creator>Jane Doe</dc:creator>
       <description><![CDATA[<p>Token buckets on retry budgets bound work amplification during brownouts.</p>]]></description>
     </item>
   </channel>

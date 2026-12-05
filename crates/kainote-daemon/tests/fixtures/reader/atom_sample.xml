@@ -1,28 +1,28 @@
 <?xml version="1.0" encoding="utf-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
   <title>Notes on Databases and Systems</title>
-  <link href="https://notes.eatonphil.com/atom.xml" rel="self"/>
-  <link href="https://notes.eatonphil.com/"/>
+  <link href="https://notes.example.org/atom.xml" rel="self"/>
+  <link href="https://notes.example.org/"/>
   <updated>2026-11-29T16:00:00Z</updated>
-  <id>https://notes.eatonphil.com/</id>
+  <id>https://notes.example.org/</id>
   <entry>
     <title>Implementing WAL Group Commit in 300 Lines of Rust</title>
-    <link rel="replies" href="https://notes.eatonphil.com/comments/wal"/>
+    <link rel="replies" href="https://notes.example.org/comments/wal"/>
     <link rel="alternate" href="/2026-wal-group-commit.html?ref=atom#intro"/>
-    <id>https://notes.eatonphil.com/2026-wal-group-commit.html</id>
+    <id>https://notes.example.org/2026-wal-group-commit.html</id>
     <published>2026-11-29T16:00:00Z</published>
     <author>
-      <name>Phil Eaton</name>
+      <name>John Roe</name>
     </author>
     <summary type="html">&lt;p&gt;Batching concurrent transactions behind a single &lt;code&gt;fdatasync&lt;/code&gt; leader raises group commit throughput from 1.4k tx/s to 48k tx/s on NVMe.&lt;/p&gt;</summary>
   </entry>
   <entry>
     <title>B-Tree Prefix Compression Tradeoffs</title>
-    <link rel="alternate" href="https://notes.eatonphil.com/2026-btree-prefix.html"/>
-    <id>https://notes.eatonphil.com/2026-btree-prefix.html</id>
+    <link rel="alternate" href="https://notes.example.org/2026-btree-prefix.html"/>
+    <id>https://notes.example.org/2026-btree-prefix.html</id>
     <published>2026-11-10T12:00:00Z</published>
     <author>
-      <name>Phil Eaton</name>
+      <name>John Roe</name>
     </author>
     <summary type="html">&lt;p&gt;Fence keys and restart intervals shrink slotted pages by 38% while preserving binary search.&lt;/p&gt;</summary>
   </entry>

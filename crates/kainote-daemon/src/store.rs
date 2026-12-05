@@ -1446,7 +1446,7 @@ mod tests {
             .push_doc(PushDocRequest {
                 title: "Clean Reading Doc".into(),
                 category: DocCategory::Reading,
-                source: Some("BROOKER".into()),
+                source: Some("DOE".into()),
                 kind: DocKind::Markdown,
                 content: "# Clean Doc\n\nBody.\n".into(),
                 source_path: None,
@@ -1455,7 +1455,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(clean_doc.summary.category, DocCategory::Reading);
-        assert_eq!(clean_doc.summary.source.as_deref(), Some("BROOKER"));
+        assert_eq!(clean_doc.summary.source.as_deref(), Some("DOE"));
 
         // Reject unsafe IDs
         assert!(store.set_archived("../etc", true).is_err());
