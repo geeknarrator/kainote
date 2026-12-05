@@ -737,23 +737,23 @@ mod tests {
     #[test]
     fn normalizes_multi_endpoint_urls_and_deduplicates() {
         let parsed =
-            normalize_endpoints("10.11.99.2, http://Mac.fritz.box:8787, https://cloud.example.com");
+            normalize_endpoints("10.11.99.2, http://laptop.lan:8787, https://cloud.example.com");
         assert_eq!(
             parsed,
             vec![
                 "http://10.11.99.2:8787",
-                "http://Mac.fritz.box:8787",
+                "http://laptop.lan:8787",
                 "https://cloud.example.com",
             ]
         );
 
         let extras = normalize_endpoints(
-            "http://Mac.fritz.box/, https://host:8443/, 10.11.99.2, http://10.11.99.2:8787/",
+            "http://laptop.lan/, https://host:8443/, 10.11.99.2, http://10.11.99.2:8787/",
         );
         assert_eq!(
             extras,
             vec![
-                "http://Mac.fritz.box:8787",
+                "http://laptop.lan:8787",
                 "https://host:8443",
                 "http://10.11.99.2:8787",
             ]
@@ -940,7 +940,7 @@ mod tests {
         assert_eq!(unauthorized_count.load(Ordering::Relaxed), 0);
 
         // 2. Simulate rM1 RTC drift during suspend-to-RAM (+5400s total skew -> outside ±300s window):
-        //    First attempt returns 401 -> client automatically resyncs /health -> retries GET /docs -> 200 OK!
+        //    First attempt returns 401 -> client automatically resyncs /health -> retries GET /docs -> 200 OK.
         simulated_skew.store(5400, Ordering::Relaxed);
         let docs = client.list_docs().unwrap();
         assert!(docs.is_empty());
@@ -1180,14 +1180,14 @@ mod tests {
         };
 
         // 1. ep0 is dead, ep1 answers /health 200 but drops POST -> client continues to ep2,
-        //    resyncs clock (+900s vs ep1's +600s), and resends the full signed POST body!
+        //    resyncs clock (+900s vs ep1's +600s), and resends the full signed POST body.
         client.autosave_doc("doc_99", &req1).unwrap();
         assert!(ep1_health_hits.load(Ordering::Relaxed) >= 1);
         assert!(ep1_post_hits.load(Ordering::Relaxed) >= 1);
         assert_eq!(client.display_url(), format!("http://{ep2_addr}"));
 
         // 2. Active endpoint is now ep2 (idx 2, while ep0 is dead and ep1 still drops POST).
-        //    Simulate stale Keep-Alive EOF/Protocol error on ep2 -> client retries immediately on ep2!
+        //    Simulate stale Keep-Alive EOF/Protocol error on ep2 -> client retries immediately on ep2.
         drop_next_ep2_post.store(true, Ordering::SeqCst);
         let mut req2 = req1.clone();
         req2.updated_at_ms = 2002;

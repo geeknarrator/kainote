@@ -31,10 +31,12 @@ umask 022
 cp "${PERSIST_DIR}/kainote.service" /etc/systemd/system/kainote.service
 chmod 644 /etc/systemd/system/kainote.service
 
-if [ -f "${PERSIST_DIR}/kainote-hotkey.service" ]; then
-    cp "${PERSIST_DIR}/kainote-hotkey.service" /etc/systemd/system/kainote-hotkey.service
-    chmod 644 /etc/systemd/system/kainote-hotkey.service
-fi
+for unit in kainote-hotkey.service kainote-launcher.service; do
+    if [ -f "${PERSIST_DIR}/${unit}" ]; then
+        cp "${PERSIST_DIR}/${unit}" "/etc/systemd/system/${unit}"
+        chmod 644 "/etc/systemd/system/${unit}"
+    fi
+done
 
 chmod +x "${DEVICE_BIN}"
 if [ -f "${BOOT_SCRIPT}" ]; then
@@ -47,8 +49,13 @@ if systemctl is-active xochitl.service >/dev/null 2>&1 || systemctl is-active xo
     systemctl stop xochitl.service 2>/dev/null || systemctl stop xochitl 2>/dev/null || true
 fi
 
-systemctl disable xochitl.service rm-sync.service kainote-launcher.service 2>/dev/null || true
-systemctl enable kainote.service
+systemctl disable xochitl.service rm-sync.service 2>/dev/null || true
+# Boot into the selector (Kainote or stock) like a fresh deploy does.
+if [ -f /etc/systemd/system/kainote-launcher.service ] && [ -f "${BOOT_SCRIPT}" ]; then
+    systemctl enable kainote-launcher.service
+else
+    systemctl enable kainote.service
+fi
 systemctl restart kainote.service
 
 if [ -f /etc/systemd/system/kainote-hotkey.service ]; then

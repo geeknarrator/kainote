@@ -865,7 +865,7 @@ mod tests {
         assert_eq!(ink1.status, "turn:1");
         assert_eq!(ink1.strokes_to_add.len(), 2);
 
-        // 3. Re-opening resumes right where we left off without resetting turn!
+        // 3. Re-opening resumes right where we left off without resetting turn.
         let resumed = runner.open("echo-extension", &[]).unwrap();
         assert_eq!(resumed.status, "turn:1");
         assert_eq!(
@@ -972,7 +972,7 @@ mod tests {
             snapshot_before
         );
 
-        // 5. Subsequent valid move still continues from preserved `turn:1` -> `turn:2`!
+        // 5. Subsequent valid move still continues from preserved `turn:1` -> `turn:2`.
         let next_valid = runner
             .ink(
                 "echo-extension",

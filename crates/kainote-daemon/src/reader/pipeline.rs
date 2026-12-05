@@ -451,7 +451,7 @@ pub(crate) fn run_reader_pipeline_at(
             &cfg.reader.math_command,
         )?;
 
-        // Mark seen ONLY AFTER `store.push_doc` succeeds!
+        // Mark seen ONLY AFTER `store.push_doc` succeeds.
         state.mark_seen(cand.key.clone(), now_epoch);
         if let Some(ref canon_url) = expanded.canonical_url {
             let url_key = format!("url:{canon_url}");
@@ -1900,7 +1900,7 @@ mod tests {
         let mut notes = Vec::new();
         let res_b = with_mock(
             move |_bot, req| {
-                // Security invariant: untrusted article text MUST have `search: None` and `images: &[]`!
+                // Security invariant: untrusted article text MUST have `search: None` and `images: &[]`.
                 assert!(
                     req.search.is_none(),
                     "article bot call must disable search tools"
@@ -1958,7 +1958,7 @@ mod tests {
         assert_eq!(res_b.path_used, "condensed");
         assert!(res_b.final_pages <= 2);
 
-        // 2. Raising `rewrite_over_pages` above `source_pages` keeps the exact same original on Path A!
+        // 2. Raising `rewrite_over_pages` above `source_pages` keeps the exact same original on Path A.
         let high_threshold_cfg = ReaderConfig {
             rewrite_over_pages: res_b.source_pages + 1,
             ..ReaderConfig::default()
@@ -2009,7 +2009,7 @@ mod tests {
             "figures": []
         }"#;
 
-        // Case 1: Attempt 1 fails verification (invented 888 + missing 1.15x detail) -> Attempt 2 fixes -> condensed!
+        // Case 1: Attempt 1 fails verification (invented 888 + missing 1.15x detail) -> Attempt 2 fixes -> condensed.
         let step = Rc::new(Cell::new(0usize));
         let step_mock = Rc::clone(&step);
         let mut notes1 = Vec::new();
@@ -2062,7 +2062,7 @@ mod tests {
         assert_eq!(step.get(), 3);
         assert_eq!(ok_after_retry.path_used, "condensed");
 
-        // Case 2: Both condense attempts fail verification -> falls back to full Path A original (never a stub!)
+        // Case 2: Both condense attempts fail verification -> falls back to full Path A original (never a stub.)
         let step2 = Rc::new(Cell::new(0usize));
         let step2_mock = Rc::clone(&step2);
         let mut notes2 = Vec::new();
@@ -2200,7 +2200,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("kainote_reader_e2e_{}", Uuid::new_v4()));
         let store = Store::open(tmp.clone()).unwrap();
 
-        // 5 HTTP requests total: 2 for dry-run (RSS + HTML), 2 for real run (RSS + HTML), 1 for repeat run (RSS only, seen!)
+        // 5 HTTP requests total: 2 for dry-run (RSS + HTML), 2 for real run (RSS + HTML), 1 for repeat run (RSS only, seen.)
         let (base_url, server_handle) = spawn_fixture_rss_and_article_server(5);
 
         let mut cfg = AppConfig::load_or_create(&tmp).unwrap();
@@ -2234,7 +2234,7 @@ mod tests {
         let expected_key = format!("url:{canonical_article_url}");
 
         crate::net::with_test_loopback_allowed(|| {
-            // 1. `--dry-run` renders preview, skips XBookmarks cleanly, pushes NOTHING, and writes NO state.json!
+            // 1. `--dry-run` renders preview, skips XBookmarks cleanly, pushes NOTHING, and writes NO state.json.
             let key_for_mock = expected_key.clone();
             let dry_rep = with_mock(
                 move |_bot, req| {
@@ -2310,7 +2310,7 @@ mod tests {
             assert_eq!(state.last_outcomes.len(), 1);
             assert!(state.last_outcomes[0].contains("kept_original"));
 
-            // 3. Re-running with `force_all_due = true` skips already-seen URL with ZERO triage bot calls!
+            // 3. Re-running with `force_all_due = true` skips already-seen URL with ZERO triage bot calls.
             let repeat_rep = with_mock(
                 |_bot, _req| panic!("seen item must be filtered before triage!"),
                 || {
@@ -2416,7 +2416,7 @@ mod tests {
         assert!(res_a.final_markdown.contains("![Throughput chart](fig:0)"));
         assert!(res_a.final_markdown.contains("*Tiny icon*"));
 
-        // 2. Path B: extraction lists [0, 1], condensed_md references fig:1 (and unextracted fig:2 stays out) -> ONLY fig:1 is fetched!
+        // 2. Path B: extraction lists [0, 1], condensed_md references fig:1 (and unextracted fig:2 stays out) -> ONLY fig:1 is fetched.
         let mut long_md = build_six_page_article_markdown();
         long_md
             .push_str("\n\n![Latency cdf](fig:0)\n\n![Compaction tiers](fig:1)\n\n![Photo](fig:2)");
@@ -2531,13 +2531,13 @@ mod tests {
                 refresh_token: "ref_brief_test".into(),
                 expires_at_epoch: Utc::now().timestamp() + 7200,
                 user_id: "888".into(),
-                username: "kaivalya".into(),
+                username: "reader".into(),
                 scope: "tweet.read users.read offline.access".into(),
             },
         )
         .unwrap();
 
-        // 1. `--dry-run` previews both expanded article and X brief without pushing or updating since_id!
+        // 1. `--dry-run` previews both expanded article and X brief without pushing or updating since_id.
         let dry_rep = with_x_http_mock(
             |_method, url, _bearer, _form| {
                 assert!(url.contains("/2/users/888/timelines/reverse_chronological"));
@@ -2585,7 +2585,7 @@ mod tests {
         ));
 
         // 2. Real run: enforces `verify_brief` (attempt 1 fails on fabricated quote -> retries once -> attempt 2 passes),
-        // pushes 1 full `X TIMELINE` article + 1 `X BRIEF` doc, and records `since_id = "19104"`!
+        // pushes 1 full `X TIMELINE` article + 1 `X BRIEF` doc, and records `since_id = "19104"`.
         let brief_attempts = Rc::new(Cell::new(0usize));
         let attempts_mock = Rc::clone(&brief_attempts);
         let real_rep = with_x_http_mock(
@@ -2604,14 +2604,14 @@ mod tests {
                             ]"#
                             .into());
                         }
-                        // Verify brief prompt has expanded_article_title and excludes skipped x:19104!
+                        // Verify brief prompt has expanded_article_title and excludes skipped x:19104.
                         assert!(req.prompt.contains("\"expanded_article_title\":\"Deterministic WAL Group Commit in Rust Storage Engines\""));
                         assert!(!req.prompt.contains("CryptoMoonPump"));
 
                         let n = attempts_mock.get();
                         attempts_mock.set(n + 1);
                         if n == 0 {
-                            // Attempt 1: fabricated quote not in posts -> must fail verify_brief!
+                            // Attempt 1: fabricated quote not in posts -> must fail verify_brief.
                             Ok("# X brief — 2026-12-04\n\n## Systems\n\n**@QueryPlannerDan** — \"This fabricated quote never appeared in any timeline post.\"".into())
                         } else {
                             assert!(req.prompt.contains("PREVIOUS BRIEF FAILED VERIFICATION"));
@@ -2670,7 +2670,7 @@ mod tests {
         assert!(st.is_seen("x:19103"));
         assert!(!st.is_seen("x:19104"));
 
-        // 3. Fallback digest when both brief attempts fail verification: nothing dropped or fabricated!
+        // 3. Fallback digest when both brief attempts fail verification: nothing dropped or fabricated.
         let tmp_fb = std::env::temp_dir().join(format!("kainote_xbrief_fb_{}", Uuid::new_v4()));
         let store_fb = Store::open(tmp_fb.clone()).unwrap();
         cfg.save(&tmp_fb).unwrap();
@@ -2681,7 +2681,7 @@ mod tests {
                 refresh_token: "ref_fb".into(),
                 expires_at_epoch: Utc::now().timestamp() + 7200,
                 user_id: "888".into(),
-                username: "kaivalya".into(),
+                username: "reader".into(),
                 scope: "tweet.read users.read offline.access".into(),
             },
         )

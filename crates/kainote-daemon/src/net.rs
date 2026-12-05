@@ -467,7 +467,7 @@ mod tests {
         );
         assert_eq!(resp.bytes, b"hello world!");
 
-        // 2. Without `with_test_loopback_allowed`, the exact same local loopback server is rejected!
+        // 2. Without `with_test_loopback_allowed`, the exact same local loopback server is rejected.
         let (base_block, _h_block) = spawn_one_shot_server(0, |_, _| Vec::new());
         let err_no_guard = fetch(&format!("{base_block}/x"), FetchLimits::default()).unwrap_err();
         assert!(format!("{err_no_guard:#}").contains("SSRF guard blocked non-public IP"));
@@ -527,7 +527,7 @@ mod tests {
             "unexpected redirect error: {err_redir:#}"
         );
 
-        // 5. SSRF redirect to blocked cloud metadata IP `http://169.254.169.254/` MUST fail even when test loopback is allowed!
+        // 5. SSRF redirect to blocked cloud metadata IP `http://169.254.169.254/` MUST fail even when test loopback is allowed.
         let (base_ssrf, h_ssrf) = spawn_one_shot_server(1, |_, _| {
             b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 .to_vec()

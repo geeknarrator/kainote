@@ -1,7 +1,7 @@
 //! Ultra-low-power hardware button chord listener for reMarkable 1.
 //! Blocks on `/dev/input/event*` (`gpio-keys`) with ~0% CPU usage and never grabs the device,
 //! so normal button presses continue working natively in both stock `xochitl` and `Kainote`.
-//!
+//.
 //! Holding `Left + Right` physical buttons together for >= 350ms toggles cleanly between
 //! stock reMarkable OS (`xochitl.service`) and Kainote (`kainote.service`) without rebooting.
 

@@ -1620,7 +1620,7 @@ mod tests {
             "expected invented number 73 failure, got: {f_inv:?}"
         );
 
-        // Missing second key detail (`RocksDB space amplification stayed below 1.15x`) -> explicitly named!
+        // Missing second key detail (`RocksDB space amplification stayed below 1.15x`) -> explicitly named.
         let missing_detail = valid_condensed_doc().replace(
             "- RocksDB space amplification stayed below 1.15x during heavy bursts.\n",
             "",
@@ -1734,7 +1734,7 @@ mod tests {
             "quotes, tables, math, and code must be exempt from STE limits, got: {f_exempt:?}"
         );
 
-        // 5. 5% sentence tolerance: 1 long descriptive sentence (28 words) + 19 short sentences = 1/20 (5.0%) -> PASSES!
+        // 5. 5% sentence tolerance: 1 long descriptive sentence (28 words) + 19 short sentences = 1/20 (5.0%) -> PASSES.
         let mut twenty_sents =
             String::from("# Tolerance Test\n\n*SRC · condensed from 6 pages*\n\n");
         twenty_sents.push_str(
@@ -1765,7 +1765,7 @@ mod tests {
             "1/20 (5.0%) over-limit sentence must pass 5% STE tolerance, got: {f_tol_ok:?}"
         );
 
-        // Adding a 2nd over-limit sentence (2/21 > 5%) -> FAILS!
+        // Adding a 2nd over-limit sentence (2/21 > 5%) -> FAILS.
         let over_tol = format!(
             "{}\n\nAnother overly verbose descriptive sentence intentionally contains twenty eight \
              distinct ordinary prose words right here so the document crosses clearly above the \

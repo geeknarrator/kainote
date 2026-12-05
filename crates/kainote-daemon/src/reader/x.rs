@@ -955,7 +955,7 @@ mod tests {
             refresh_token: "sec_refresh_old_222".into(),
             expires_at_epoch: 1_800_000_120,
             user_id: "4242".into(),
-            username: "kaivalya".into(),
+            username: "reader".into(),
             scope: X_SCOPES.into(),
         };
         save_x_token(tmp.path(), &initial).unwrap();

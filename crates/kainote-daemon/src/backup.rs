@@ -913,7 +913,7 @@ mod tests {
         assert_eq!(fs::metadata(&rotated).unwrap().len(), 2048);
         assert_eq!(fs::metadata(&log_path).unwrap().len(), 0);
 
-        // Open fd continues appending to the same truncated file!
+        // Open fd continues appending to the same truncated file.
         open_fd.write_all(b"post-rotate line\n").unwrap();
         open_fd.flush().unwrap();
         assert_eq!(fs::read_to_string(&log_path).unwrap(), "post-rotate line\n");

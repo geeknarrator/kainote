@@ -358,7 +358,7 @@ pub fn render_annotated_crop_png_for_ai(
             let avg_g = (g_sum / count) as u8;
             let avg_b = (b_sum / count) as u8;
             let di = ((oy * out_w + ox) * 3) as usize;
-            // Blend 55% average + 45% darkest sample so fine pen ink & serifs stay bold!
+            // Blend 55% average + 45% darkest sample so fine pen ink & serifs stay bold.
             small[di] = ((avg_r as u16 * 55 + darkest_px[0] as u16 * 45) / 100) as u8;
             small[di + 1] = ((avg_g as u16 * 55 + darkest_px[1] as u16 * 45) / 100) as u8;
             small[di + 2] = ((avg_b as u16 * 55 + darkest_px[2] as u16 * 45) / 100) as u8;

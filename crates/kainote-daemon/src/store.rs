@@ -444,7 +444,7 @@ impl Store {
 
     /// Handles fresh handwritten margin strokes:
     /// - Persists strokes immediately
-    /// - Either queues a `PendingQuestion` for independent agents (default, zero API keys!)
+    /// - Either queues a `PendingQuestion` for independent agents (default, zero API keys.)
     ///   or answers synchronously if a local CLI command / API key / mock mode is configured.
     #[cfg(test)]
     pub fn ask_inline(
@@ -740,7 +740,7 @@ impl Store {
     }
 
     /// Called by an independent agent (`kainote-daemon reply` or `POST /questions/:qid/reply`)
-    /// to push an inline reply directly onto the reMarkable page below the user's handwriting!
+    /// to push an inline reply directly onto the reMarkable page below the user's handwriting.
     pub fn answer_question(&self, qid: &str, req: AgentReplyRequest) -> Result<InlineReply> {
         let q_json = self.pending_questions_dir().join(format!("{qid}.json"));
         let raw = fs::read_to_string(&q_json)

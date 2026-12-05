@@ -477,7 +477,7 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
         );
     }
 
-    // 100% authentication precheck BEFORE allocating or reading any Content-Length body bytes.
+    // authentication precheck BEFORE allocating or reading any Content-Length body bytes.
     let now = Utc::now().timestamp();
     let Some(pre_auth) =
         precheck_auth_headers(&head.headers, state.config.auth_token.as_deref(), now)
@@ -1170,7 +1170,7 @@ mod tests {
         })
         .unwrap();
 
-        // Signing WITHOUT `?wait=1` when request line has `?wait=1` MUST fail with 401!
+        // Signing WITHOUT `?wait=1` when request line has `?wait=1` MUST fail with 401.
         let bad_sig = sign_request(
             &secret,
             now,
@@ -1187,7 +1187,7 @@ mod tests {
         );
         assert_eq!(code, 401);
 
-        // Signing exact `/docs/:id/ask?wait=1` succeeds -> 200!
+        // Signing exact `/docs/:id/ask?wait=1` succeeds -> 200.
         let good_sig = sign_request(&secret, now, "POST", &ask_target, &ask_body);
         let (code, _) = crate::bots::with_mock(
             |_bot, _req| Ok("Q: HMAC ask?\nA: Verified.".into()),
@@ -1332,7 +1332,7 @@ mod tests {
         let secret = cfg.auth_token.clone().unwrap();
         let state = ServerState::new(store, cfg);
 
-        // 1. Unauthenticated POST /docs claiming Content-Length: 50000000 with zero body bytes -> immediate 401!
+        // 1. Unauthenticated POST /docs claiming Content-Length: 50000000 with zero body bytes -> immediate 401.
         let (code, body) = send_headers_only_no_body_read(
             &state,
             "POST /docs HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 50000000\r\n\r\n",
@@ -1340,14 +1340,14 @@ mod tests {
         assert_eq!(code, 401);
         assert!(body.contains("unauthorized"));
 
-        // 2. Wrong Bearer token with Content-Length: 50000000 -> immediate 401 without reading body!
+        // 2. Wrong Bearer token with Content-Length: 50000000 -> immediate 401 without reading body.
         let (code, _) = send_headers_only_no_body_read(
             &state,
             "POST /docs HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer invalid\r\nContent-Length: 50000000\r\n\r\n",
         );
         assert_eq!(code, 401);
 
-        // 3. Stale HMAC timestamp or malformed hex signature with Content-Length: 50000000 -> immediate 401!
+        // 3. Stale HMAC timestamp or malformed hex signature with Content-Length: 50000000 -> immediate 401.
         let stale_ts = Utc::now().timestamp() - (MAX_TIMESTAMP_SKEW_SECS + 120);
         let dummy_hex = "a".repeat(64);
         let (code, _) = send_headers_only_no_body_read(
@@ -1367,7 +1367,7 @@ mod tests {
         );
         assert_eq!(code, 401);
 
-        // 4. Authenticated POST /docs with Content-Length: 20000000 (> 16 MB) -> immediate 413 without reading body!
+        // 4. Authenticated POST /docs with Content-Length: 20000000 (> 16 MB) -> immediate 413 without reading body.
         let (code, body) = send_headers_only_no_body_read(
             &state,
             &format!(

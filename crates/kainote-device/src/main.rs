@@ -37,7 +37,7 @@ struct Cli {
     #[arg(long)]
     rm1: bool,
 
-    /// Show the Swiss Hardware boot OS selector (exits 10 for Kainote, 20 for stock reMarkable OS)
+    /// Show the boot OS selector (exits 10 for Kainote, 20 for stock reMarkable OS)
     #[arg(long)]
     launcher: bool,
 
@@ -250,7 +250,7 @@ fn resolve_server(
         .or_else(|| non_empty(env_map.get("KAINOTE_SERVER").cloned()))
         .unwrap_or_else(|| {
             if is_linux {
-                format!("http://10.11.99.2:{DEFAULT_PORT},http://Mac.fritz.box:{DEFAULT_PORT}")
+                format!("http://10.11.99.2:{DEFAULT_PORT}")
             } else {
                 format!("http://127.0.0.1:{DEFAULT_PORT}")
             }
@@ -277,7 +277,7 @@ mod tests {
     fn parse_env_handles_comments_export_and_quotes() {
         let raw = r#"
             # Provisioned by kainotectl device install
-            export KAINOTE_SERVER="http://10.11.99.2:8787,http://192.168.178.42:8787"
+            export KAINOTE_SERVER="http://10.11.99.2:8787,http://192.168.1.20:8787"
             KAINOTE_TOKEN='kn_secret_123'
             PLAIN_VAL = hello_world
             EMPTY_QUOTED = ""
@@ -285,7 +285,7 @@ mod tests {
         let map = parse_env_contents(raw);
         assert_eq!(
             map.get("KAINOTE_SERVER").map(String::as_str),
-            Some("http://10.11.99.2:8787,http://192.168.178.42:8787")
+            Some("http://10.11.99.2:8787,http://192.168.1.20:8787")
         );
         assert_eq!(
             map.get("KAINOTE_TOKEN").map(String::as_str),
@@ -327,7 +327,7 @@ mod tests {
         );
         assert_eq!(
             resolve_server(None, None, &HashMap::new(), true),
-            "http://10.11.99.2:8787,http://Mac.fritz.box:8787"
+            "http://10.11.99.2:8787"
         );
         assert_eq!(
             resolve_server(None, None, &HashMap::new(), false),

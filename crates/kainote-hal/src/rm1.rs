@@ -1,6 +1,6 @@
 //! Native reMarkable 1 Linux hardware backend:
 //! - Direct `/dev/fb0` mmap (fast u16 LUT RGB565 blit) + NXP i.MX6 `MXCFB_SEND_UPDATE` ioctls
-//! - Exact 16-byte Linux ARMv7 `input_event` reader (immune to musl 1.2 64-bit `time_t` mismatch!)
+//! - Exact 16-byte Linux ARMv7 `input_event` reader (immune to musl 1.2 64-bit `time_t` mismatch.)
 //! - Auto-discovered `/dev/input/event*` for Wacom EMR stylus, `cyttsp5_mt` touchscreen, and 3 GPIO buttons
 //! - Battery status from `/sys/class/power_supply/bq27441-0/capacity`
 
@@ -29,7 +29,7 @@ const WAVEFORM_MODE_INIT: u32 = 0x0;
 const WAVEFORM_MODE_DU: u32 = 0x1;
 const WAVEFORM_MODE_GC16: u32 = 0x2;
 /// `xochitl`'s exact `FastGrayscale` / `Content` mode (`3` in `libqsgepaper.so`):
-/// full 16-level grayscale without black-invert flashing!
+/// full 16-level grayscale without black-invert flashing.
 const WAVEFORM_MODE_GC16_FAST: u32 = 0x3;
 
 const UPDATE_MODE_PARTIAL: u32 = 0x0;
@@ -38,7 +38,7 @@ const UPDATE_MODE_FULL: u32 = 0x1;
 /// `TEMP_USE_AMBIENT` on reMarkable 1 is `0x1000` (4096) — NOT `0x1001` (which `mxc_epdc_fb`
 /// treated as 4097°C -> 50°C hot-panel short pulses, causing severe room-temp ghosting/ink blurs!).
 const TEMP_USE_AMBIENT: i32 = 0x1000;
-/// Verified from `libqsgepaper.so` (`0x257cc`): `DU` (mode 1) uses fixed `24` (24°C) for crisp pen/mono.
+/// Verified from `libqsgepaper.so` (`0x257cc`): `DU` (mode 1) uses fixed `24` (24°C) for pen/mono.
 const TEMP_USE_REMARKABLE_DRAW: i32 = 24;
 const EPDC_FLAG_FORCE_MONOCHROME: u32 = 0x01;
 
@@ -66,12 +66,12 @@ const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
 const MAX_MT_SLOTS: usize = 5;
-/// Lock out all capacitive touch for 1.1s while and after the Wacom stylus is in hover/touch proximity!
+/// Lock out all capacitive touch for 1.1s while and after the Wacom stylus is in hover/touch proximity.
 const PALM_REJECT_COOLDOWN_MS: u128 = 1100;
 
 /// Exact 32-bit ARMv7 Linux kernel `struct input_event` layout (16 bytes).
 /// Crucial: musl 1.2+ on ARMv7 uses 64-bit `time_t` (making `libc::input_event` 24 bytes),
-/// while Linux 5.4 ARMv7 `/dev/input/event*` ALWAYS emits 16-byte structs!
+/// while Linux 5.4 ARMv7 `/dev/input/event*` ALWAYS emits 16-byte structs.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct KernelInputEvent {
@@ -314,7 +314,7 @@ pub struct Rm1Backend {
     marker: u32,
     /// Tracks the most recently submitted EPDC marker (any size) so `suspend()` waits for full settle.
     last_sent_marker: Option<u32>,
-    /// Tracks the most recent large-region EPDC marker so we never overwrite `/dev/fb0` mid-DMA!
+    /// Tracks the most recent large-region EPDC marker so we never overwrite `/dev/fb0` mid-DMA.
     last_large_marker: Option<u32>,
     /// True if any pixels were driven with `EPDC_FLAG_FORCE_MONOCHROME` since the last full grayscale pass.
     monochrome_tainted: bool,
@@ -412,7 +412,7 @@ impl Rm1Backend {
     }
 
     /// Waits until a previously submitted large EPDC update finishes reading `/dev/fb0`
-    /// and driving its LUT so subsequent frames NEVER tear `/dev/fb0` or pile up collisions!
+    /// and driving its LUT so subsequent frames never tear `/dev/fb0` or pile up collisions.
     fn wait_for_marker(&self, marker: u32) {
         if marker == 0 {
             return;
@@ -449,7 +449,7 @@ impl Rm1Backend {
         let is_large = rect.width * rect.height > (DISPLAY_WIDTH * DISPLAY_HEIGHT) / 4;
 
         let (waveform, update_mode, temp, flags) = match mode {
-            // Exact `xochitl` DU mode (`waveform = 1, temp = 24` + monochrome) for silky ~120ms pen strokes!
+            // Exact `xochitl` DU mode (`waveform = 1, temp = 24` + monochrome) for ~120ms pen strokes.
             RefreshMode::FastInk => {
                 self.monochrome_tainted = true;
                 (
@@ -460,7 +460,7 @@ impl Rm1Backend {
                 )
             }
             // Exact `xochitl` FastGrayscale mode (`waveform = 3, temp = 0x1000`):
-            // drives all 16 gray levels cleanly at room temperature with zero black flash!
+            // drives all 16 gray levels cleanly at room temperature with zero black flash.
             RefreshMode::FastUi | RefreshMode::Regal => {
                 if is_large && mode == RefreshMode::FastUi && self.gl16_since_gc16 >= 16 {
                     self.gl16_since_gc16 = 0;
@@ -482,7 +482,7 @@ impl Rm1Backend {
                 self.gl16_since_gc16 = 0;
                 (WAVEFORM_MODE_GC16, UPDATE_MODE_PARTIAL, TEMP_USE_AMBIENT, 0)
             }
-            // GC16 FULL (`update_mode = 1, temp = 0x1000` — `xochitl`'s `BlinkNow`) wipes 100% of glass!
+            // GC16 FULL (`update_mode = 1, temp = 0x1000` — `xochitl`'s `BlinkNow`) wipes all of glass.
             RefreshMode::FullClear => {
                 self.gl16_since_gc16 = 0;
                 (WAVEFORM_MODE_GC16, UPDATE_MODE_FULL, TEMP_USE_AMBIENT, 0)
@@ -546,8 +546,8 @@ impl PlatformBackend for Rm1Backend {
         }
 
         let is_large = r.w * r.h > (DISPLAY_WIDTH * DISPLAY_HEIGHT) / 4;
-        // CRITICAL: Never overwrite `/dev/fb0` while a previous large EPDC update is still scanning it!
-        // Small non-overlapping HUD badges (`!is_large`) never wait so input stays 100% responsive.
+        // CRITICAL: Never overwrite `/dev/fb0` while a previous large EPDC update is still scanning it.
+        // Small non-overlapping HUD badges (`!is_large`) never wait so input stays responsive.
         if is_large && self.last_large_marker.is_some() {
             if let Some(prev_marker) = self.last_large_marker.take() {
                 self.wait_for_marker(prev_marker);
@@ -593,7 +593,7 @@ impl PlatformBackend for Rm1Backend {
 
                 let dst_start = y * stride_u16 + x0;
                 if dst_start + span <= fb_u16_len {
-                    // Convert into L1-cached staging row (4px unrolled LUT), then burst-copy to uncached /dev/fb0!
+                    // Convert into L1-cached staging row (4px unrolled LUT), then burst-copy to uncached /dev/fb0.
                     let staged = &mut self.row_buf[..span];
                     let mut i = 0;
                     let end4 = span & !3;
@@ -640,7 +640,7 @@ impl PlatformBackend for Rm1Backend {
         }
 
         if !force_all && changed_min_y > changed_max_y {
-            // Nothing actually changed on screen; skip EPDC ioctl completely!
+            // Nothing actually changed on screen; skip EPDC ioctl completely.
             return Ok(());
         }
 
@@ -681,7 +681,7 @@ impl PlatformBackend for Rm1Backend {
     }
 
     fn poll_events(&mut self, out: &mut Vec<InputEvent>) -> Result<()> {
-        // 1. Wacom EMR stylus (reuses self.ev_buf -> zero heap allocations!)
+        // 1. Wacom EMR stylus (reuses self.ev_buf -> zero heap allocations.)
         if let Some(w) = &mut self.wacom {
             self.ev_buf.clear();
             read_input_events(&mut w.file, &mut self.ev_buf);
@@ -712,7 +712,7 @@ impl PlatformBackend for Rm1Backend {
                     }
                     (EV_SYN, SYN_DROPPED) => {
                         // Resync Wacom key & axis state directly from the kernel on evdev buffer overrun
-                        // so `touching` / `pen_prox` can NEVER get stuck true and lock out touch!
+                        // so `touching` / `pen_prox` can never get stuck true and lock out touch.
                         let mut key_bits = [0u8; 96];
                         if unsafe {
                             libc::ioctl(
@@ -793,7 +793,7 @@ impl PlatformBackend for Rm1Backend {
                     .is_some_and(|ts| ts.elapsed().as_millis() < PALM_REJECT_COOLDOWN_MS)
         });
 
-        // 2. Capacitive touchscreen (cyttsp5_mt — strict palm rejection: ONLY button taps & 2-finger pinch-zoom!)
+        // 2. Capacitive touchscreen (cyttsp5_mt — strict palm rejection: ONLY button taps & 2-finger pinch-zoom.)
         if let Some(t) = &mut self.touch {
             if palm_locked {
                 t.suppressed_by_palm = true;
@@ -864,7 +864,7 @@ impl PlatformBackend for Rm1Backend {
                             }
                         }
 
-                        // Reject immediately if Wacom pen is near/recent, >=3 contacts (palm/knuckles), or wide palm blob!
+                        // Reject immediately if Wacom pen is near/recent, >=3 contacts (palm/knuckles), or wide palm blob.
                         if palm_locked || palm_blob || active_count >= 3 {
                             t.suppressed_by_palm = true;
                         }

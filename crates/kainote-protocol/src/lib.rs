@@ -281,7 +281,7 @@ pub struct Stroke {
     pub width: f32,
     pub points: Vec<StrokePoint>,
     pub timestamp_ms: u64,
-    /// True when this stroke was drawn directly onto the Sketchpad canvas by AI!
+    /// True when this stroke was drawn directly onto the Sketchpad canvas by AI.
     #[serde(default)]
     pub author_is_ai: bool,
 }
@@ -481,7 +481,7 @@ pub struct PushDocResponse {
     pub summary: DocSummary,
 }
 
-/// Request from an unlimited Sketchpad asking AI to respond by drawing strokes directly on the canvas!
+/// Request from an unlimited Sketchpad asking AI to respond by drawing strokes directly on the canvas.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SketchAskRequest {
     pub doc_id: String,

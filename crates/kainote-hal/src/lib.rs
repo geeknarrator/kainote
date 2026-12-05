@@ -78,7 +78,7 @@ pub enum InputEvent {
         dx: f32,
         dy: f32,
     },
-    /// All fingers lifted after a pinch or pan gesture (triggers crisp grayscale settle).
+    /// All fingers lifted after a pinch or pan gesture (triggers grayscale settle).
     TouchGestureEnd,
     ButtonPress(PhysicalButton),
     /// Simulator keyboard shortcut to switch tools (0=Pen, 1=Highlighter, 2=Eraser).

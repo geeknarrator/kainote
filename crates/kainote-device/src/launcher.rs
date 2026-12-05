@@ -41,7 +41,7 @@ impl BootChoice {
     }
 }
 
-/// Interactive Swiss Hardware OS Boot Selector for reMarkable 1.
+/// Interactive OS Boot Selector for reMarkable 1.
 /// Waits cleanly for explicit user selection (finger touch, stylus tap, or Left/Right buttons).
 pub fn run_boot_launcher(backend: &mut dyn PlatformBackend) -> Result<BootChoice> {
     let mut canvas = Canvas::default();
@@ -198,7 +198,7 @@ fn render_full(
         true,
         "KAINOTE",
         "Agentic reading, X feed briefings, CS papers & margin AI",
-        "Swiss Hardware UI  •  collapsible vector rail  •  live Mac sync",
+        "Reading, notes and margin AI  •  synced with your computer",
         "[ LEFT BUTTON ]  OR  TAP TO LAUNCH",
     );
 

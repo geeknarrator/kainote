@@ -433,7 +433,7 @@ mod tests {
         entry2.updated_at_ms = t2;
         journal.save(&entry2);
 
-        // Stale mark_synced(t1) must NOT mark entry2 synced!
+        // Stale mark_synced(t1) must NOT mark entry2 synced.
         journal.mark_synced("local_abc123", t1);
         assert!(!journal.load("local_abc123").unwrap().synced);
         assert_eq!(journal.list_unsynced().len(), 1);
@@ -508,7 +508,7 @@ mod tests {
         assert_eq!(journal.list_unsynced().len(), 1);
 
         // Enqueue one more async stroke and immediately call mark_synced WITHOUT manual flush():
-        // mark_synced must flush pending writes first and linearize cleanly!
+        // mark_synced must flush pending writes first and linearize cleanly.
         strokes.push(sample_stroke("s21"));
         let final_ts = monotonic_now_ms();
         journal.save_async(JournalEntry {

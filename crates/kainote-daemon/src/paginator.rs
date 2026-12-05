@@ -1433,7 +1433,7 @@ mod tests {
         assert!(fig_anchor.bbox.h >= 300);
         assert_eq!(fig_anchor.text_excerpt, "LSM compaction tiers");
 
-        // 2. When existing content leaves < 980px on Page 1, the 980px figure advances unbreakably to Page 2!
+        // 2. When existing content leaves < 980px on Page 1, the 980px figure advances unbreakably to Page 2.
         let mut filler = String::new();
         for i in 1..=9 {
             filler.push_str(&format!(
@@ -1544,7 +1544,7 @@ $$\sum_{i=1}^n \alpha_i \times x_i^2 \le \infty$$
             "nested lists must never drop parent item text"
         );
 
-        // Valid ```svg -> BlockKind::Figure; invalid ```svg -> graceful `[Diagram]` fallback paragraph!
+        // Valid ```svg -> BlockKind::Figure; invalid ```svg -> graceful `[Diagram]` fallback paragraph.
         assert!(blocks.iter().any(|b| b.kind == BlockKind::Figure));
         assert!(blocks
             .iter()

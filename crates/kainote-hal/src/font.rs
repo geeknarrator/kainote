@@ -108,7 +108,7 @@ impl TextRenderer {
             ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 0),
         ]);
 
-        // Matthew Carter's Charter (designed specifically for crisp low/mid-DPI & e-ink reading!)
+        // Matthew Carter's Charter (designed specifically for low/mid-DPI & e-ink reading.)
         let serif = load_first(&[
             (
                 "/usr/share/fonts/ttf/ebgaramond/EBGaramond-VariableFont_wght.ttf",

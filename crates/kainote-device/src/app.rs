@@ -20,9 +20,9 @@ use uuid::Uuid;
 use crate::client::DaemonClient;
 use crate::journal::{JournalEntry, LocalJournal};
 
-// Swiss Hardware geometry (226 DPI 1404x1872 Carta portrait):
-// - Ultra-slim 64px top header strip (no bottom bar in Reader -> full vertical paper height!)
-// - Slim 60px collapsible left vector icon rail (never overlaps existing 64px-margin pages!)
+// geometry (226 DPI 1404x1872 Carta portrait):
+// - Ultra-slim 64px top header strip (no bottom bar in Reader -> full vertical paper height.)
+// - Slim 60px collapsible left vector icon rail (never overlaps existing 64px-margin pages.)
 const READER_TOP_H: u32 = 64;
 const RAIL_W: u32 = 60;
 const INBOX_TOP_H: u32 = 96;
@@ -30,7 +30,7 @@ const INBOX_TAB_H: u32 = 74;
 const INBOX_BOTTOM_Y: u32 = DISPLAY_HEIGHT - 74;
 const INBOX_ROWS_PER_PAGE: usize = 12;
 
-/// Collapsible Swiss Hardware comments drawer overlay (opened/closed via the top-bar `C` badge).
+/// Collapsible comments drawer overlay (opened/closed via the top-bar `C` badge).
 const COMMENTS_OVERLAY_RECT: Rect = Rect::new(
     748,
     READER_TOP_H + 12,
@@ -42,7 +42,7 @@ const REPLY_POLL_FAST_MS: u64 = 600;
 const REPLY_POLL_IDLE_MS: u64 = 4000;
 const INBOX_AUTO_SYNC_SECS: u64 = 8;
 /// Pause background network polling briefly after any pen activity so the single-core Cortex-A9
-/// devotes 100% of CPU and EPDC bandwidth to silky handwriting.
+/// devotes all of CPU and EPDC bandwidth to handwriting.
 const PEN_QUIET_BEFORE_POLL_MS: u64 = 750;
 /// Optimal EPDC pen-ink interval (~35 Hz) keeps active i.MX6 LUT slots (~4/16) completely collision-free.
 const INK_FLUSH_INTERVAL_MS: u64 = 28;
@@ -456,7 +456,7 @@ impl AppState {
     }
 }
 
-/// Unlimited 2D dot-grid Sketchpad where AI draws strokes directly onto the canvas!
+/// Unlimited 2D dot-grid Sketchpad where AI draws strokes directly onto the canvas.
 struct SketchpadState {
     doc_id: String,
     title: String,
@@ -563,7 +563,7 @@ struct ReaderState {
     selection: Option<SelectionState>,
     mode: ActiveMode,
     stroke_size: StrokeSize,
-    /// Iconic reMarkable collapsible left vector icon rail (false = 100% pure paper!).
+    /// reMarkable collapsible left vector icon rail (false = pure paper!).
     rail_open: bool,
     /// Multi-touch pinch-to-zoom factor (`1.0 ..= 3.2`) and top-left document viewport offset.
     zoom: f32,
@@ -665,12 +665,12 @@ impl ReaderState {
 enum RefreshScope {
     Full(RefreshMode),
     LeftRailFast,
-    /// Zero-flicker live `[ 1.6x x ]` zoom badge update in the top bar while fingers are pinching!
+    /// Zero-flicker live `[ 1.6x x ]` zoom badge update in the top bar while fingers are pinching.
     ZoomHudOnly,
     /// Zero-collision top-bar-only update for Sketchpad (`ASKING` / `ASK AI` / camera HUD).
     SketchTopBarOnly,
     /// Zero-collision edge-only refresh: updates ONLY the 64px top bar + 64px right gutter (`C` pins),
-    /// leaving 100% of the reading/writing canvas untouched so pen strokes NEVER stall on EPDC collisions!
+    /// leaving all of the reading/writing canvas untouched so pen strokes never stall on EPDC collisions.
     AskChromeOnly,
 }
 
@@ -787,7 +787,7 @@ impl App {
     }
 
     pub fn init(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
-        // Start async sync immediately, and paint the Swiss Inbox right away with zero startup stall.
+        // Start async sync immediately, and paint the Inbox right away with zero startup stall.
         self.trigger_async_inbox_sync();
         self.render_screen(backend.battery_percent());
         self.flush_canvas(backend, RefreshMode::FullClear)?;
@@ -951,7 +951,7 @@ impl App {
                     r.page_cache.insert(pidx, pixels);
                 }
             }
-            // If fingers held completely still for >=260ms while touching, settle crisply once!
+            // If fingers held completely still for >=260ms while touching, settle crisply once.
             if r.gesture_active
                 && r.zoom_dirty
                 && r.last_gesture_event.elapsed() >= Duration::from_millis(260)
@@ -962,7 +962,7 @@ impl App {
             }
         }
 
-        // Extension App: 750ms pen-quiet -> POST /apps/<id>/ink -> apply strokes_to_add & clear!
+        // Extension App: 750ms pen-quiet -> POST /apps/<id>/ink -> apply strokes_to_add & clear.
         if let Screen::App(a) = &mut self.screen {
             if let Some(rx) = &a.ink_rx {
                 if let Ok(res) = rx.try_recv() {
@@ -1001,7 +1001,7 @@ impl App {
             }
         }
 
-        // Sketchpad background zoom settle + non-blocking AI hybrid sketch/overlay-reply arrival!
+        // Sketchpad background zoom settle + non-blocking AI hybrid sketch/overlay-reply arrival.
         let arrived_ai: Option<(Vec<Stroke>, Option<InlineReply>, Option<String>)> =
             if let Screen::Sketchpad(s) = &mut self.screen {
                 if s.gesture_active
@@ -1320,10 +1320,10 @@ impl App {
                             .last_pen_activity
                             .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
                         if pen_busy {
-                            // Never interrupt active handwriting: silently update the right-gutter `C` pin!
+                            // Never interrupt active handwriting: silently update the right-gutter `C` pin.
                             self.pending_refresh = Some(RefreshScope::AskChromeOnly);
                         } else {
-                            // Open ONLY this newly arrived single comment card right next to its `C` pin!
+                            // Open ONLY this newly arrived single comment card right next to its `C` pin.
                             r.comment_view = CommentView::Single(new_id);
                             self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                         }
@@ -1542,7 +1542,7 @@ impl App {
             rx,
         });
         self.status_msg = None;
-        // Edge-only refresh (top bar + 64px right gutter `C..` pin): ZERO EPDC collision with writing!
+        // Edge-only refresh (top bar + 64px right gutter `C..` pin): ZERO EPDC collision with writing.
         self.pending_refresh = Some(if r.comment_view != CommentView::Closed {
             RefreshScope::Full(RefreshMode::Crisp)
         } else {
@@ -2131,7 +2131,7 @@ impl App {
             self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
             return;
         }
-        // If created offline earlier, materialize on daemon right before asking AI!
+        // If created offline earlier, materialize on daemon right before asking AI.
         if s.doc_id.starts_with("local_") {
             if let Ok(resp) = self.client.create_sketchpad(&s.title) {
                 self.journal.remap_doc_id(&s.doc_id, &resp.id);
@@ -2419,7 +2419,7 @@ impl App {
             },
             InputEvent::ButtonPress(btn) => self.handle_physical_button(btn, backend)?,
             InputEvent::TouchTap { x, y } => {
-                // Strict touch policy: ONLY explicit button & control clicks trigger actions!
+                // Strict touch policy: ONLY explicit button & control clicks trigger actions.
                 if let Some(action) = self.hit_button(x, y) {
                     self.trigger_action(action, backend)?;
                 }
@@ -2476,7 +2476,7 @@ impl App {
                 Screen::App(_) | Screen::Inbox => {}
             },
             InputEvent::TouchPan { .. } => {
-                // Disabled per strict hand-touch policy: only button/control clicks and pinch-zoom act!
+                // Disabled per strict hand-touch policy: only button/control clicks and pinch-zoom act.
             }
             InputEvent::TouchGestureEnd => match &mut self.screen {
                 Screen::Reader(r) => {
@@ -3077,7 +3077,7 @@ impl App {
         if let Some(b) = self.buttons.iter().find(|b| b.rect.contains(x, y)) {
             return Some(b.action.clone());
         }
-        // Forgiving touch hit zones tuned so adjacent top-bar & row buttons never bleed into neighbors!
+        // Forgiving touch hit zones tuned so adjacent top-bar & row buttons never bleed into neighbors.
         self.buttons
             .iter()
             .find(|b| {
@@ -3784,7 +3784,7 @@ impl App {
         }
     }
 
-    /// Swiss Hardware Inbox (Teenage Engineering / Braun industrial design):
+    /// Inbox:
     /// Dithered instrument header, 4-column segmented control with counts, oversized monospaced
     /// indices (`01`, `02`, `03`), dot-matrix page bars, and physical-button-aligned footer strip.
     fn render_inbox_swiss(&mut self, battery: Option<u8>) {
@@ -3815,7 +3815,7 @@ impl App {
             Some(brand),
         );
 
-        // One-tap [+ SKETCH] keycap to open a fresh Unlimited AI Sketchpad!
+        // One-tap [+ SKETCH] keycap to open a fresh Unlimited AI Sketchpad.
         let sketch_btn = Rect::new(344, 22, 190, 50);
         self.canvas.fill_rect(sketch_btn, 18);
         self.canvas.stroke_rect(sketch_btn, 2, 18);
@@ -3988,7 +3988,7 @@ impl App {
             y += 54;
         }
 
-        // 3. APPS 2-Column Swiss Tile Grid OR Architectural Indexed Document List
+        // 3. APPS 2-Column Tile Grid OR Architectural Indexed Document List
         if self.filter == InboxFilter::Apps {
             let mut tiles: Vec<(String, &'static str, UiAction)> =
                 Vec::with_capacity(1 + self.apps.len());
@@ -4141,7 +4141,7 @@ impl App {
                     let doc = self.docs[doc_idx].clone();
                     let row = Rect::new(36, y, DISPLAY_WIDTH - 72, row_h);
 
-                    // Oversized Swiss monospaced index numeral (01, 02, 03...)
+                    // Oversized monospaced index numeral (01, 02, 03...)
                     let num_str = format!("{:02}", start + pos + 1);
                     self.text.draw_text(
                         &mut self.canvas,
@@ -4209,7 +4209,7 @@ impl App {
                         Some(meta_clip),
                     );
 
-                    // Crisp bold document title (clamped cleanly left of dot bar & row triage buttons)
+                    // bold document title (clamped cleanly left of dot bar & row triage buttons)
                     let title_fit =
                         self.text
                             .fit_text(&doc.title, 28.0, FontStyle::SansBold, 920.0);
@@ -4224,7 +4224,7 @@ impl App {
                         Some(row),
                     );
 
-                    // Right-side 1-tap non-destructive triage buttons (with non-overlapping OpenDoc rect!)
+                    // Right-side 1-tap non-destructive triage buttons (with non-overlapping OpenDoc rect.)
                     let open_rect = if !in_archive_tab {
                         let filled_dots = if doc.reply_count > 0 {
                             (doc.reply_count + 1).min(doc.page_count).max(1)
@@ -4263,7 +4263,7 @@ impl App {
                         Rect::new(36, y, 1078 - 36, row_h)
                     };
 
-                    // Clean Swiss architectural hairline rule
+                    // Clean architectural hairline rule
                     self.canvas
                         .draw_hline(36, y + row_h - 2, DISPLAY_WIDTH - 72, 2, 185);
 
@@ -4276,7 +4276,7 @@ impl App {
             }
         }
 
-        // 4. Hardware-Aligned Bottom Strip (directly above the rM1's 3 physical buttons!)
+        // 4. Hardware-Aligned Bottom Strip (directly above the rM1's 3 physical buttons.)
         self.canvas
             .fill_rect(Rect::new(0, INBOX_BOTTOM_Y, DISPLAY_WIDTH, 74), 255);
         self.canvas
@@ -4310,7 +4310,7 @@ impl App {
                 None,
             );
         }
-        // Make the bottom 3 zones tappable too!
+        // Make the bottom 3 zones tappable too.
         self.buttons.push(UiButton {
             rect: Rect::new(0, INBOX_BOTTOM_Y, third, 74),
             action: UiAction::InboxPrev,
@@ -4325,10 +4325,10 @@ impl App {
         });
     }
 
-    /// Swiss Hardware Reader with iconic 60px collapsible left vector icon rail & zero bottom bar.
+    /// Reader with 60px collapsible left vector icon rail & zero bottom bar.
     fn render_reader_swiss(&mut self, _battery: Option<u8>) {
         // 1. Background page blit: single-memcpy at 1.0x, and ALWAYS razor-sharp precomputed
-        //    bilinear 16-level grayscale interpolation (~10ms) when zoomed!
+        //    bilinear 16-level grayscale interpolation (~10ms) when zoomed.
         if let Screen::Reader(r) = &self.screen {
             let p = r.page_idx;
             if let Some(bg) = r.page_cache.get(&p) {
@@ -4429,7 +4429,7 @@ impl App {
             )
         };
 
-        // 2. Highlighters, pen/pencil strokes, and stamps anchored cleanly to document coordinates!
+        // 2. Highlighters, pen/pencil strokes, and stamps anchored cleanly to document coordinates.
         for s in strokes.iter().filter(|s| s.tool == ToolKind::Highlighter) {
             replay_stroke_zoomed(&mut self.canvas, s, zoom, pan_x, pan_y, Some(vp));
         }
@@ -4488,7 +4488,7 @@ impl App {
 
         let comments_open = comment_view != CommentView::Closed;
 
-        // 3. Chrome: either full Swiss Header + 60px Left Vector Icon Rail, OR Pure-Paper Collapsed Dot!
+        // 3. Chrome: either full Header + 60px Left Vector Icon Rail, OR Pure-Paper Collapsed Dot.
         if rail_open {
             self.draw_reader_top_bar(
                 &doc_idx_lbl,
@@ -4524,7 +4524,7 @@ impl App {
                 );
             }
         } else {
-            // Pure-Paper Collapsed Mode: iconic circular toggle dot top-left + floating zoom/undo/C pills + page counter!
+            // Pure-Paper Collapsed Mode: circular toggle dot top-left + floating zoom/undo/C pills + page counter.
             let dot = Rect::new(8, 8, 46, 46);
             self.canvas.fill_circle(31, 31, 21, 255);
             draw_icon(&mut self.canvas, Icon::CollapseClosed, dot, 20);
@@ -4587,7 +4587,7 @@ impl App {
             );
         }
 
-        // 4. Right-gutter inline `C1`/`C2`/`C..` comment pins + optional decoupled Comments Overlay!
+        // 4. Right-gutter inline `C1`/`C2`/`C..` comment pins + optional decoupled Comments Overlay.
         let pin_buttons = draw_gutter_comment_pins(
             &mut self.canvas,
             &self.text,
@@ -4635,7 +4635,7 @@ impl App {
 
     /// Zero-collision edge-only update for Ask AI & background reply arrival while writing:
     /// ONLY touches the 64px top bar (`ASKING` / `C ...`) and the 64px right gutter (`C..` / `C1` pins),
-    /// leaving 100% of the reading/writing canvas undisturbed so pen ink NEVER stalls on EPDC collisions!
+    /// leaving all of the reading/writing canvas undisturbed so pen ink never stalls on EPDC collisions.
     fn render_ask_chrome_only(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
         let gutter = Rect::new(
             DISPLAY_WIDTH - 66,
@@ -4707,7 +4707,7 @@ impl App {
             )
         };
 
-        // 1. Update ONLY the 64px top bar (never overlaps writing area!)
+        // 1. Update ONLY the 64px top bar (never overlaps writing area.)
         if rail_open {
             self.draw_reader_top_bar(
                 &doc_idx_lbl,
@@ -4729,7 +4729,7 @@ impl App {
             )?;
         }
 
-        // 2. Update ONLY the 66px right gutter with `C..` / `C1` pins + refresh their hitboxes!
+        // 2. Update ONLY the 66px right gutter with `C..` / `C1` pins + refresh their hitboxes.
         self.buttons
             .retain(|b| !matches!(b.action, UiAction::OpenComment(_)));
         let pin_buttons = draw_gutter_comment_pins(
@@ -4752,7 +4752,7 @@ impl App {
     }
 
     /// Updates ONLY the live `[ 1.6x x ]` zoom indicator pill in the top strip during active two-finger
-    /// pinching so you get instant tactile scale feedback with zero full-page flicker!
+    /// pinching so you get instant tactile scale feedback with zero full-page flicker.
     fn render_zoom_hud_only(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
         let (
             doc_idx_lbl,
@@ -4833,7 +4833,7 @@ impl App {
     }
 
     /// Fixed `1404 x 1872` extension app screen (`Screen::App`) with no dot grid or pan/zoom,
-    /// reusing `InkSurface` stroke rasterization + crisp Swiss top bar (`BACK`, `name`, `status`, `PEN`, `ERASER`, `UNDO`, `NEW`).
+    /// reusing `InkSurface` stroke rasterization + top bar (`BACK`, `name`, `status`, `PEN`, `ERASER`, `UNDO`, `NEW`).
     fn render_app_swiss(&mut self) {
         self.canvas.clear(255);
         let (name, status, mode) = {
@@ -5075,7 +5075,7 @@ impl App {
             );
         }
 
-        // Render right-gutter `C1`/`C2` pins + collapsible Comments overlay when AI sent an overlay reply!
+        // Render right-gutter `C1`/`C2` pins + collapsible Comments overlay when AI sent an overlay reply.
         if !replies.is_empty() || comments_open {
             let pin_buttons = draw_gutter_comment_pins(
                 &mut self.canvas,
@@ -5219,7 +5219,7 @@ impl App {
             None,
         );
 
-        // Optional [C N] overlay replies toggle (shown whenever AI sent an overlay reply!)
+        // Optional [C N] overlay replies toggle (shown whenever AI sent an overlay reply.)
         if show_c {
             let c_lbl = if comments_open {
                 "C x".to_string()
@@ -5239,7 +5239,7 @@ impl App {
             );
         }
 
-        // Camera coordinate & zoom pill (tap to reset back to `(0, 0) · 1.0x`!)
+        // Camera coordinate & zoom pill (tap to reset back to `(0, 0) · 1.0x`.)
         let cam_lbl = format!(
             "{},{}:{:.1}x",
             (cam_x / 100.0).round() as i32,
@@ -5264,7 +5264,7 @@ impl App {
             register,
         );
 
-        // Pull-based [✦ ASK AI] — AI draws strokes directly onto the canvas!
+        // Pull-based [✦ ASK AI] — AI draws strokes directly onto the canvas.
         self.draw_swiss_icon_label_btn_opt(
             Rect::new(790, 12, 146, 40),
             Icon::SparkAi,
@@ -5274,7 +5274,7 @@ impl App {
             register,
         );
 
-        // [CLEAR] board button (1-tap reversible via UNDO!)
+        // [CLEAR] board button (1-tap reversible via UNDO.)
         self.draw_swiss_pill_opt(
             Rect::new(944, 12, 96, 40),
             "CLEAR",
@@ -5422,7 +5422,7 @@ impl App {
         self.canvas
             .draw_hline(0, READER_TOP_H - 2, DISPLAY_WIDTH, 2, 18);
 
-        // Top-left collapse toggle circle (aligned directly over the 60px left rail!)
+        // Top-left collapse toggle circle (aligned directly over the 60px left rail.)
         let toggle_r = Rect::new(6, 8, 48, 48);
         draw_icon(&mut self.canvas, Icon::CollapseOpen, toggle_r, 18);
         self.canvas.draw_vline(RAIL_W, 0, READER_TOP_H, 2, 18);
@@ -5433,7 +5433,7 @@ impl App {
             });
         }
 
-        // Document index & title in crisp Swiss mono
+        // Document index & title in mono
         let zoomed = zoom > 1.02;
         let max_title_w = if zoomed { 500.0 } else { 610.0 };
         let header_title = format!("{doc_idx_lbl} / {}", title.to_ascii_uppercase());
@@ -5473,7 +5473,7 @@ impl App {
             register,
         );
 
-        // Pull-based [ASK AI] hardware button with crisp vector spark icon right in the top bar!
+        // Pull-based [ASK AI] hardware button with vector spark icon right in the top bar.
         self.draw_swiss_icon_label_btn_opt(
             Rect::new(818, 12, 146, 40),
             Icon::SparkAi,
@@ -5543,7 +5543,7 @@ impl App {
         );
     }
 
-    /// Slim 60px Swiss Hardware Left Vector Icon Rail:
+    /// Slim 60px Left Vector Icon Rail:
     /// Focused strictly on Back, the 4 core pen tools (Pencil, Pen, Highlighter, Eraser), and Prev/Next page.
     fn draw_reader_left_rail(&mut self, mode: ActiveMode, _size: StrokeSize, register: bool) {
         let rail = Rect::new(0, READER_TOP_H, RAIL_W, DISPLAY_HEIGHT - READER_TOP_H);
@@ -5734,7 +5734,7 @@ impl App {
     }
 }
 
-/// Draws a compact, auto-sized floating Swiss Hardware AI Comments Overlay.
+/// Draws a compact, auto-sized floating AI Comments Overlay.
 /// - When `view == CommentView::Single(id)`: shows ONLY that single comment (`Q:` + `A:`), anchored
 ///   vertically near its right-gutter `C` pin, with an `[ALL]` button if >1 comments exist.
 /// - When `view == CommentView::All`: shows all comments on this page cleanly stacked.
@@ -5757,7 +5757,7 @@ fn draw_comments_overlay(
     let card_w = max_r.w.saturating_sub(36);
     let inner_w = card_w.saturating_sub(32) as f32;
 
-    // Filter to either the single selected comment or all comments on this page!
+    // Filter to either the single selected comment or all comments on this page.
     let visible_replies: Vec<(usize, &InlineReply)> = match view {
         CommentView::Single(target_id) => {
             let found: Vec<(usize, &InlineReply)> = replies
@@ -5843,7 +5843,7 @@ fn draw_comments_overlay(
     }
     let actual_h = content_h.clamp(190, max_r.h);
 
-    // Anchor Single comment card vertically right next to its `C` pin (clamped cleanly on screen)!
+    // Anchor Single comment card vertically right next to its `C` pin (clamped cleanly on screen).
     let overlay_y = if is_single_mode {
         let rep = layouts[0].rep;
         let anchor_y = compute_strokes_bounds(page_strokes, &rep.stroke_ids)
@@ -5858,7 +5858,7 @@ fn draw_comments_overlay(
     };
     let r = Rect::new(max_r.x, overlay_y, max_r.w, actual_h);
 
-    // Industrial hard shadow + crisp white card frame
+    // Industrial hard shadow + white card frame
     canvas.fill_rect(Rect::new(r.x + 8, r.y + 8, r.w, r.h), 40);
     canvas.fill_rect(r, 255);
     canvas.stroke_rect(r, 3, 18);
@@ -6054,7 +6054,7 @@ fn draw_comments_overlay(
 
 /// Draws crisp, non-overlapping `C1` / `C2` / `C..` comment pins in the pristine right gutter
 /// (`x = 1346..1398`, completely outside the 1108px book column!) aligned vertically with each asked note.
-/// Each `C1`/`C2` pin is decoupled and opens ONLY its own comment card!
+/// Each `C1`/`C2` pin is decoupled and opens ONLY its own comment card.
 #[allow(clippy::too_many_arguments)]
 fn draw_gutter_comment_pins(
     canvas: &mut Canvas,
@@ -6787,7 +6787,7 @@ fn filtered_doc_indices_for(docs: &[DocSummary], filter: InboxFilter) -> Vec<usi
         .collect()
 }
 
-/// Renders a crisp Swiss minimalist privacy sleep screen onto `canvas` with zero document content visible.
+/// Renders a minimalist privacy sleep screen onto `canvas` with zero document content visible.
 fn draw_sleep_screen(canvas: &mut Canvas, text: &TextRenderer) {
     canvas.clear(248);
 
@@ -7050,7 +7050,7 @@ mod tests {
         assert_eq!(s.surface.strokes.len(), 1);
         assert_eq!(s.surface.undo_stack.len(), 4);
 
-        // Single undo restores BOTH erased strokes!
+        // Single undo restores BOTH erased strokes.
         assert!(s.surface.undo());
         assert_eq!(s.surface.strokes.len(), 3);
 
@@ -7131,7 +7131,7 @@ mod tests {
             }
         }
 
-        // Verify Sketchpad top-bar & rail buttons have zero overlap (with comments badge visible!)
+        // Verify Sketchpad top-bar & rail buttons have zero overlap (with comments badge visible.)
         let mut sk = make_sketchpad();
         sk.replies.push(InlineReply {
             id: "r1".into(),
@@ -7163,7 +7163,7 @@ mod tests {
             }
         }
 
-        // Verify Reader top-bar buttons have zero overlap even when zoomed in!
+        // Verify Reader top-bar buttons have zero overlap even when zoomed in.
         app.buttons.clear();
         app.draw_reader_top_bar(
             "01",
@@ -7263,7 +7263,7 @@ mod tests {
             }
         }
 
-        // Tile 0 (first in grid) MUST be built-in Sketchpad; tiles 1..2 MUST be the extensions in order!
+        // Tile 0 (first in grid) MUST be built-in Sketchpad; tiles 1..2 MUST be the extensions in order.
         let grid_tiles: Vec<&UiButton> = app
             .buttons
             .iter()
@@ -7341,7 +7341,7 @@ mod tests {
                 );
             }
         }
-        // Verify fixed white background (no Sketchpad dot grid at world origin (0, 96)!)
+        // Verify fixed white background (no Sketchpad dot grid at world origin (0, 96).)
         assert_eq!(
             app.canvas.pixels[(96 * DISPLAY_WIDTH) as usize],
             255,
@@ -7349,7 +7349,7 @@ mod tests {
         );
 
         // Draw a new stroke while /ink is in flight, then receive clear=true response:
-        // brand-new stroke drawn during flight MUST be preserved alongside strokes_to_add!
+        // brand-new stroke drawn during flight MUST be preserved alongside strokes_to_add.
         app.handle_event(
             InputEvent::PenDown {
                 x: 500.0,
@@ -7590,7 +7590,7 @@ mod tests {
             assert_eq!(a.status, "Your move");
             assert_eq!(a.surface.strokes.len(), 1);
         }
-        // Verify initial board stroke (200, 300) was rasterized onto the canvas!
+        // Verify initial board stroke (200, 300) was rasterized onto the canvas.
         assert!(
             app.canvas.pixels[(300 * DISPLAY_WIDTH + 200) as usize] < 60,
             "initial board stroke from POST /apps/<id>/open must be drawn onto canvas"
@@ -7620,11 +7620,11 @@ mod tests {
         app.handle_event(InputEvent::PenUp, &mut backend).unwrap();
         assert!(!d0.is_empty() && !d1.is_empty());
 
-        // Before 750ms pen-quiet elapses, tick_background must NOT send /ink yet!
+        // Before 750ms pen-quiet elapses, tick_background must NOT send /ink yet.
         app.tick_background(&mut backend).unwrap();
         assert_eq!(ink_hits.load(Ordering::Relaxed), 0);
 
-        // Advance past the 750ms pen-quiet window -> sends POST /apps/tictactoe/ink and draws strokes_to_add!
+        // Advance past the 750ms pen-quiet window -> sends POST /apps/tictactoe/ink and draws strokes_to_add.
         if let Screen::App(a) = &mut app.screen {
             a.surface.last_pen_activity = Some(Instant::now() - Duration::from_millis(800));
         }
@@ -7657,13 +7657,13 @@ mod tests {
             assert_eq!(a.surface.strokes.len(), 3);
             assert_eq!(a.status, "Your turn again");
         }
-        // Verify returned AI stroke `ai_reply_o` at (600, 600) was drawn onto the canvas!
+        // Verify returned AI stroke `ai_reply_o` at (600, 600) was drawn onto the canvas.
         assert!(
             app.canvas.pixels[(600 * DISPLAY_WIDTH + 600) as usize] < 60,
             "AI strokes_to_add from POST /apps/<id>/ink must be drawn onto canvas"
         );
 
-        // 4. Tap NEW -> calls POST /apps/tictactoe/reset, replaces strokes & status!
+        // 4. Tap NEW -> calls POST /apps/tictactoe/reset, replaces strokes & status.
         let new_btn = app
             .buttons
             .iter()
@@ -7688,7 +7688,7 @@ mod tests {
             assert_eq!(a.status, "New game · Your move");
         }
 
-        // 5. Tap BACK -> returns to Inbox on APPS tab!
+        // 5. Tap BACK -> returns to Inbox on APPS tab.
         app.render_screen(Some(100));
         let back_btn = app
             .buttons
@@ -7726,7 +7726,7 @@ mod tests {
         app.journal = LocalJournal::open_at(tmp_dir.clone());
 
         // (a) Idle for 25 minutes (> IDLE_SLEEP_TIMEOUT), then kernel suspend fails with EBUSY:
-        //     enter_sleep must reset last_user_input so subsequent idle checks do NOT loop!
+        //     enter_sleep must reset last_user_input so subsequent idle checks do NOT loop.
         app.last_user_input = Instant::now() - Duration::from_secs(25 * 60);
         assert!(app.last_user_input.elapsed() >= IDLE_SLEEP_TIMEOUT);
 
@@ -7744,7 +7744,7 @@ mod tests {
         );
 
         // (b) Hardware suspend succeeds (Ok(true)), then an immediate bouncy Power press within
-        //     1.2s of wake must be ignored rather than putting the tablet right back to sleep!
+        //     1.2s of wake must be ignored rather than putting the tablet right back to sleep.
         let mut hw_backend = MockSuspendBackend::new(true);
         app.handle_event(
             InputEvent::ButtonPress(PhysicalButton::Power),

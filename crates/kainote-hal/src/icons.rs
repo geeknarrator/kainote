@@ -1,11 +1,11 @@
-//! Crisp geometric vector icons and e-ink halftone textures drawn natively onto `Canvas`.
+//! geometric vector icons and e-ink halftone textures drawn natively onto `Canvas`.
 //! Designed specifically for 226 DPI 16-level grayscale Carta e-ink displays.
 
 use kainote_protocol::Rect;
 
 use crate::Canvas;
 
-/// Fills a rectangle with a clean Swiss dot-matrix halftone pattern (4px spacing).
+/// Fills a rectangle with a clean dot-matrix halftone pattern (4px spacing).
 pub fn fill_dither_light(canvas: &mut Canvas, rect: Rect, bg: u8, dot: u8) {
     let r = canvas.clamp_rect(rect);
     if r.is_empty() {
@@ -28,7 +28,7 @@ pub fn fill_dither_light(canvas: &mut Canvas, rect: Rect, bg: u8, dot: u8) {
     canvas.mark_dirty(r);
 }
 
-/// Draws a crisp straight line of given thickness between integer coordinates.
+/// Draws a straight line of given thickness between integer coordinates.
 pub fn draw_line(
     canvas: &mut Canvas,
     x0: i32,
@@ -69,7 +69,7 @@ pub enum Icon {
     Trash,
 }
 
-/// Draws a crisp vector icon centered inside `rect` in `fg` grayscale color.
+/// Draws a vector icon centered inside `rect` in `fg` grayscale color.
 pub fn draw_icon(canvas: &mut Canvas, icon: Icon, rect: Rect, fg: u8) {
     let cx = (rect.x + rect.w / 2) as i32;
     let cy = (rect.y + rect.h / 2) as i32;
@@ -271,13 +271,13 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, rect: Rect, fg: u8) {
             draw_line(canvas, cx - 9, cy + 8, cx - 1, cy + 10, 2.8, fg);
         }
         Icon::Clear => {
-            // Crisp geometric X inside box
+            // geometric X inside box
             let d = s - 7;
             draw_line(canvas, cx - d, cy - d, cx + d, cy + d, 2.8, fg);
             draw_line(canvas, cx + d, cy - d, cx - d, cy + d, 2.8, fg);
         }
         Icon::SparkAi => {
-            // 4-point Swiss geometric star
+            // 4-point geometric star
             let r = s - 4;
             let m = 4;
             draw_line(canvas, cx, cy - r, cx + m, cy - m, 2.6, fg);
@@ -351,7 +351,7 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, rect: Rect, fg: u8) {
             draw_line(canvas, cx - 4, cy + 2, cx + 4, cy + 2, 2.6, fg);
         }
         Icon::Trash => {
-            // Crisp minimal trash bin
+            // minimal trash bin
             draw_line(
                 canvas,
                 cx - s + 5,
@@ -374,7 +374,7 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, rect: Rect, fg: u8) {
     }
 }
 
-/// Draws a crisp Swiss dot-progress bar (e.g. `●●●○○○`) representing page count / reading progress.
+/// Draws a dot-progress bar (e.g. `●●●○○○`) representing page count / reading progress.
 pub fn draw_dot_bar(canvas: &mut Canvas, x: u32, y: u32, filled: usize, total: usize) {
     let count = total.clamp(1, 7);
     let filled = filled.min(count);
@@ -389,7 +389,7 @@ pub fn draw_dot_bar(canvas: &mut Canvas, x: u32, y: u32, filled: usize, total: u
     }
 }
 
-/// Draws a crisp minimal battery level bar icon.
+/// Draws a minimal battery level bar icon.
 pub fn draw_battery_icon(canvas: &mut Canvas, x: u32, y: u32, pct: u8) {
     canvas.stroke_rect(Rect::new(x, y, 32, 16), 2, 20);
     canvas.fill_rect(Rect::new(x + 32, y + 4, 4, 8), 20);

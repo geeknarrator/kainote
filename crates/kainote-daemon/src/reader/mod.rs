@@ -427,7 +427,7 @@ mod tests {
         assert!(!runner.trigger_async());
         runner.running.store(false, Ordering::Release);
 
-        // 2. Interactive wait guard blocks `ReaderBotGate::acquire_slot` until dropped!
+        // 2. Interactive wait guard blocks `ReaderBotGate::acquire_slot` until dropped.
         let wait_guard = runner.begin_interactive_wait();
         assert_eq!(runner.interactive_waiters().load(Ordering::Acquire), 1);
 

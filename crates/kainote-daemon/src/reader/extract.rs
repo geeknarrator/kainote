@@ -1953,7 +1953,7 @@ mod tests {
         assert_eq!(article.author.as_deref(), Some("Marc Brooker"));
         assert_eq!(article.published.as_deref(), Some("2026-11-28T09:00:00Z"));
 
-        // Content figure survives at fig:0 with <figcaption> text (not duplicated), 1x1 ad pixel dropped!
+        // Content figure survives at fig:0 with <figcaption> text (not duplicated), 1x1 ad pixel dropped.
         assert_eq!(article.media.len(), 1);
         assert_eq!(
             article.media[0],
@@ -1971,11 +1971,11 @@ mod tests {
             "figcaption must be used as figure caption without duplicating text"
         );
 
-        // KaTeX TeX extracted once without duplicate `.katex-html` span!
+        // KaTeX TeX extracted once without duplicate `.katex-html` span.
         assert!(article.markdown.contains("$O(N \\log N)$"));
         assert!(!article.markdown.contains("O(N log N)"));
 
-        // Bare `<` (`p99 < 5ms`) and legitimate classes (`thread-content`, `code-header`, `shared-memory`) preserved!
+        // Bare `<` (`p99 < 5ms`) and legitimate classes (`thread-content`, `code-header`, `shared-memory`) preserved.
         assert!(article.markdown.contains("p99 < 5ms"));
         assert!(article
             .markdown
@@ -1987,14 +1987,14 @@ mod tests {
             .markdown
             .contains("fn schedule_compaction(pending_bytes: u64) -> bool"));
 
-        // Nested lists and GFM table preserved!
+        // Nested lists and GFM table preserved.
         assert!(article.markdown.contains(
             "- Tiered L0 ingestion\n  - Sub-compaction shard A\n  - Sub-compaction shard B"
         ));
         assert!(article.markdown.contains("| Level | Size | p99 |"));
         assert!(article.markdown.contains("| --- | --- | --- |"));
 
-        // Every boilerplate block is completely absent!
+        // Every boilerplate block is completely absent.
         for banned in [
             "Accept all cookies",
             "Subscribe to our weekly newsletter",

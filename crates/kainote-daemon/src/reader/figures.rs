@@ -384,7 +384,7 @@ mod tests {
 
     #[test]
     fn svg_blocks_external_file_and_url_hrefs_and_rejects_malformed_xml() {
-        // Create a real solid-black PNG on local disk and verify `<image href="file://...">` CANNOT load it!
+        // Create a real solid-black PNG on local disk and verify `<image href="file://...">` CANNOT load it.
         let canary_path =
             std::env::temp_dir().join(format!("kainote_svg_canary_{}.png", uuid::Uuid::new_v4()));
         let black_png = {
