@@ -15,6 +15,10 @@ impl Default for Canvas {
     }
 }
 
+/// Ink for live previews. The fast black-and-white (DU) update on the reMarkable 1 shows only
+/// near-black pixels; this is the pen's own ink.
+pub const PREVIEW_INK: u8 = 10;
+
 impl Canvas {
     pub fn new(width: u32, height: u32) -> Self {
         Self {
@@ -271,8 +275,7 @@ impl Canvas {
     }
 
     /// Draws a pressure-sensitive pencil segment: a mostly solid line with a light paper grain.
-    /// Light pressure gives mid gray, heavy pressure near black. Every tone stays below 128 so the
-    /// line also shows in the black-and-white live ink update; the gray appears on the pen-up refresh.
+    /// Light pressure gives mid gray, heavy pressure near black.
     pub fn draw_pencil_segment(
         &mut self,
         x0: f32,
@@ -284,6 +287,41 @@ impl Canvas {
         clip: Option<Rect>,
     ) -> Rect {
         let p = pressure.clamp(0.15, 1.0);
+        let tone = (115.0 - p * 95.0).clamp(20.0, 112.0) as u8;
+        self.pencil_segment(x0, y0, x1, y1, diameter, p, tone, clip)
+    }
+
+    /// Draws the live preview of a pencil segment: the same shape and grain in black
+    /// (`PREVIEW_INK`). The fast black-and-white pen update shows only near-black pixels, so the
+    /// real pencil grays would stay invisible while drawing. Repaint the area with
+    /// `draw_pencil_segment` when the pen is lifted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_pencil_preview_segment(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        diameter: f32,
+        pressure: f32,
+        clip: Option<Rect>,
+    ) -> Rect {
+        let p = pressure.clamp(0.15, 1.0);
+        self.pencil_segment(x0, y0, x1, y1, diameter, p, PREVIEW_INK, clip)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pencil_segment(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        diameter: f32,
+        p: f32,
+        ink_tone: u8,
+        clip: Option<Rect>,
+    ) -> Rect {
         let radius = (diameter * 0.5).max(1.0);
         let dx = x1 - x0;
         let dy = y1 - y0;
@@ -313,8 +351,7 @@ impl Canvas {
             return dirty;
         }
 
-        // Darkness and grain density follow pressure. Coverage stays high so the line never breaks up.
-        let ink_tone = (115.0 - p * 95.0).clamp(20.0, 112.0) as u8;
+        // Grain density follows pressure. Coverage stays high so the line never breaks up.
         let grain_threshold = (0.86 + p * 0.14).clamp(0.86, 1.0);
 
         for i in 0..=steps {
@@ -392,7 +429,7 @@ impl Canvas {
         clip: Option<Rect>,
     ) -> Rect {
         self.map_capsule(x0, y0, x1, y1, diameter, clip, |px, py, cur| {
-            (px % 2 == 0 && py % 2 == 0 && cur >= 128).then_some(0)
+            (px % 2 == 0 && py % 2 == 0 && cur >= 128).then_some(PREVIEW_INK)
         })
     }
 
@@ -647,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn pencil_line_is_mostly_solid_and_dark_enough_for_live_black_and_white_ink() {
+    fn pencil_line_is_mostly_solid_at_every_pressure() {
         for pressure in [0.0f32, 0.2, 0.5, 1.0] {
             let mut c = white(400, 100);
             let mut x = 20.0;
@@ -662,10 +699,7 @@ mod tests {
                     let v = c.get_pixel(x, y);
                     if v < 255 {
                         inked += 1;
-                        assert!(
-                            v < 128,
-                            "pressure {pressure}: tone {v} would vanish in live ink"
-                        );
+                        assert!(v < 128, "pressure {pressure}: tone {v} is too light");
                     }
                 }
             }
@@ -685,7 +719,7 @@ mod tests {
         let before = c.pixels.clone();
         c.draw_highlighter_preview_segment(20.0, 30.0, 180.0, 30.0, 26.0, None);
         assert_eq!(c.pixels, before, "a second pass changes nothing");
-        assert_eq!(c.get_pixel(60, 30), 0);
+        assert_eq!(c.get_pixel(60, 30), PREVIEW_INK);
         assert_eq!(c.get_pixel(61, 30), 255);
         assert_eq!(c.get_pixel(60, 31), 255);
         assert_eq!(c.get_pixel(101, 30), 20, "text is left alone");
@@ -702,5 +736,21 @@ mod tests {
                 assert_eq!(a, b, "pixel {i} was inked and then changed");
             }
         }
+    }
+
+    #[test]
+    fn pencil_preview_has_the_same_shape_in_pen_black() {
+        let mut real = white(200, 60);
+        let mut preview = white(200, 60);
+        real.draw_pencil_segment(20.0, 30.0, 180.0, 30.0, 6.0, 0.3, None);
+        preview.draw_pencil_preview_segment(20.0, 30.0, 180.0, 30.0, 6.0, 0.3, None);
+        for (a, b) in real.pixels.iter().zip(&preview.pixels) {
+            assert_eq!(*a == 255, *b == 255, "same pixels are inked");
+            assert!(*b == 255 || *b == PREVIEW_INK);
+        }
+        assert!(
+            real.pixels.iter().any(|v| *v != 255 && *v > 60),
+            "the real line is gray"
+        );
     }
 }

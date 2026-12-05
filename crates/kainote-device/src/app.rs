@@ -854,7 +854,8 @@ impl App {
     }
 
     /// Redraws `region` of the drawing area from the document and its strokes, so a finished
-    /// highlighter stroke replaces its dotted preview with the real gray. Returns the area drawn.
+    /// pencil or highlighter stroke replaces its live preview with its real grays.
+    /// Returns the area drawn.
     fn repaint_ink_region(&mut self, region: Rect) -> Rect {
         let canvas = &mut self.canvas;
         let clip = match &self.screen {
@@ -946,12 +947,11 @@ impl App {
 
             if pen_lifted && self.active_ink_tool().is_none() {
                 if let Some(t) = trace.take() {
-                    // One grayscale update per stroke, after the pen is lifted: pencil grays
-                    // were shown in black and white while drawing, and the highlighter's dotted
-                    // preview is replaced by its real tint.
+                    // One grayscale update per stroke, after the pen is lifted: the black preview
+                    // of the pencil and the dotted preview of the highlighter are replaced by
+                    // their real grays.
                     let gray_area = match t.tool {
-                        ToolKind::Pencil => t.dirty,
-                        ToolKind::Highlighter if !t.dirty.is_empty() => {
+                        ToolKind::Pencil | ToolKind::Highlighter if !t.dirty.is_empty() => {
                             self.repaint_ink_region(t.dirty)
                         }
                         _ => Rect::new(0, 0, 0, 0),
@@ -6402,9 +6402,9 @@ fn collect_recent_unasked_cluster(r: &ReaderState) -> Vec<Stroke> {
         .collect()
 }
 
-/// Draws a segment of the stroke being drawn right now. Same as `draw_stroke_segment`, except
-/// the highlighter draws a dotted black-and-white preview that the fast pen update can show.
-/// On pen-up the stroke area is repainted with the real gray (see `App::repaint_ink_region`).
+/// Draws a segment of the stroke being drawn right now. The fast black-and-white pen update
+/// shows only near-black pixels, so the pencil draws in black and the highlighter as black dots.
+/// On pen-up the stroke area is repainted with the real grays (see `App::repaint_ink_region`).
 fn draw_live_segment(
     canvas: &mut Canvas,
     tool: ToolKind,
@@ -6413,11 +6413,25 @@ fn draw_live_segment(
     p1: StrokePoint,
     clip: Option<Rect>,
 ) -> Rect {
-    if tool == ToolKind::Highlighter {
-        canvas.draw_highlighter_preview_segment(p0.x, p0.y, p1.x, p1.y, base_width, clip)
-    } else {
-        draw_stroke_segment(canvas, tool, base_width, p0, p1, clip)
+    match tool {
+        ToolKind::Pencil => canvas.draw_pencil_preview_segment(
+            p0.x,
+            p0.y,
+            p1.x,
+            p1.y,
+            pencil_diameter(base_width, p1.pressure),
+            p1.pressure,
+            clip,
+        ),
+        ToolKind::Highlighter => {
+            canvas.draw_highlighter_preview_segment(p0.x, p0.y, p1.x, p1.y, base_width, clip)
+        }
+        _ => draw_stroke_segment(canvas, tool, base_width, p0, p1, clip),
     }
+}
+
+fn pencil_diameter(base_width: f32, pressure: f32) -> f32 {
+    (base_width * (0.6 + 0.75 * pressure)).clamp(2.0, 12.0)
 }
 
 fn draw_stroke_segment(
@@ -6434,7 +6448,7 @@ fn draw_stroke_segment(
             canvas.draw_pen_segment(p0.x, p0.y, p1.x, p1.y, diam, 10, clip)
         }
         ToolKind::Pencil => {
-            let diam = (base_width * (0.6 + 0.75 * p1.pressure)).clamp(2.0, 12.0);
+            let diam = pencil_diameter(base_width, p1.pressure);
             canvas.draw_pencil_segment(p0.x, p0.y, p1.x, p1.y, diam, p1.pressure, clip)
         }
         ToolKind::Highlighter => {
@@ -7965,19 +7979,35 @@ mod tests {
     }
 
     #[test]
-    fn pencil_ink_is_fast_black_and_white_then_one_gray_refresh_on_pen_up() {
-        let (presented, _app) = run_stroke(ToolKind::Pencil);
+    fn pencil_shows_black_while_drawing_then_one_gray_repaint_on_pen_up() {
+        let (presented, app) = run_stroke(ToolKind::Pencil);
         let (last_rect, last_mode) = *presented.last().unwrap();
         assert_eq!(last_mode, RefreshMode::FastUi, "{presented:?}");
         assert!(presented[..presented.len() - 1]
             .iter()
             .all(|(_, m)| *m == RefreshMode::FastInk));
-        // The gray refresh covers the whole stroke, from x=400 to x=600.
+        // The gray repaint covers the whole stroke, from x=400 to x=600.
         assert!(
             last_rect.x <= 400 && last_rect.right() >= 600,
             "{last_rect:?}"
         );
         assert!(last_rect.y <= 900 && last_rect.bottom() >= 900);
+        // After it, the line is the pencil's gray, with no black preview ink left.
+        let mut gray = 0;
+        for y in 895..906 {
+            for x in 420..580 {
+                let v = app.canvas.get_pixel(x, y);
+                assert_ne!(
+                    v,
+                    kainote_hal::canvas::PREVIEW_INK,
+                    "preview ink left at ({x},{y})"
+                );
+                if v < 255 {
+                    gray += 1;
+                }
+            }
+        }
+        assert!(gray > 200, "only {gray} pencil pixels");
     }
 
     #[test]
