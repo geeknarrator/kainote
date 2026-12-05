@@ -1,120 +1,175 @@
-# Kainote — Agent-Native Reading & Live Margin-Reply Companion for reMarkable 1
+# Kainote
 
-Replace the stock Qt software (`xochitl`) on your **reMarkable 1** with a fast Rust reading and thinking surface built around a single configurable reader bot and live handwritten margin Q&A — **works out of the box with zero API keys**:
+**Turn a reMarkable 1 into an AI reading tablet.** Your computer finds good articles and papers, lays them out for e-ink, and sends them to the tablet. You read, write a question in the margin, and an AI answer appears next to your handwriting.
 
-- **5-Tab Swiss Inbox (`ALL · READING · PLANS · APPS · ARCHIVE`):** Curated reading items carry per-source pill badges (`ARXIV`, `BROOKER`, `X BOOKMARK`, `X BRIEF`), coding/research agents push plans via `kainote-daemon push` or `POST /docs`, `APPS` hosts the built-in Sketchpad plus out-of-process ink extensions (`~/.kainote/extensions/`, see [docs/extensions.md](docs/extensions.md)), and one-tap `ARCHIVE` / `RESTORE` / `DELETE` keeps the queue clean.
-- **One reader bot (`[reader]`):** Pulls from RSS/Atom blogs, arXiv, and optional search/X sources on a schedule (respecting `quiet_hours`), keeps short originals (`<= 5` tablet pages) word for word, and extracts + condenses longer articles into [Kainote Markdown](docs/kainote-markdown.md) with mechanical quote, number, and ASD-STE100 length verification.
-- **Live margin replies & Unlimited Sketchpad:** Handwrite a question in the margin (or circle a note with Lasso) and tap `ASK AI` to get a reply card anchored beside your ink — answered by your configured `[bots.*]` entry (e.g. local `claude` CLI) or queued for any external agent (`reply = ""`).
-- **Zero-trust HMAC-SHA256 authentication & multi-endpoint failover:** Every device-to-daemon and CLI request is signed with `auth_token` (`~/.kainote/config.toml`, `0600`), failing over automatically across USB (`10.11.99.2:8787`), LAN/mDNS, and optional HTTPS (`KAINOTE_CLOUD_URL`).
-- **Privacy sleep screen & dual backups:** Draws a clean lock screen before Linux `mem` suspend-to-RAM, and exports readable Markdown/SVG notes to `~/Documents/Kainote-Archive/` alongside `0600` rolling `.tar.gz` snapshots in `~/.kainote/backups/`.
-- **EXPORT → what you learnt:** Tapping EXPORT in a document writes `review.md` (your highlights, margin notes, stamps and AI Q&A mapped to the source), then the `reply` bot writes `LEARNINGS.md` next to it in the archive: takeaways, open questions, follow-ups, plus your highlights quoted word for word.
-- **Shareable agent handbook:** Hand [AGENT_INSTRUCTIONS.md](AGENT_INSTRUCTIONS.md) to any coding or research agent so it can push plans/articles and answer handwritten margin questions.
+<p align="center">
+  <img src="docs/images/page.png" width="420" alt="A Kainote page on the reMarkable 1: title, key points, a diagram, a quote and a table, in black and white">
+  <br><sub>A real page, rendered by Kainote at the tablet's 1404 × 1872 resolution.</sub>
+</p>
 
-## Quick Start (Mac Simulator — Zero API Keys)
+- **A reading list that fills itself.** RSS feeds, arXiv, topic searches, and optionally your X bookmarks and timeline. Short articles arrive word for word. Long ones are condensed, and every key detail and important quote is checked to still be there.
+- **Ask in the margin.** Write a question next to a paragraph, tap **ASK AI**, and the answer appears beside your ink.
+- **Keep what you learnt.** Tap **EXPORT** for a Markdown file of your highlights, notes and AI answers, plus a short "what I learnt" summary.
+- **Your agents can write to you.** Coding and research agents push plans and reports to the tablet, and read your handwritten review back.
 
-1. **Start the daemon with sample docs:**
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph Computer["Your computer (macOS)"]
+    D["kainote-daemon<br/>reader · layout · AI · storage"]
+    AI["AI bot of your choice<br/>claude CLI · Anthropic · xAI · OpenAI-compatible"]
+    D <--> AI
+  end
+  WEB["RSS · arXiv · web · X"] --> D
+  AG["Your agents<br/>(push plans, read reviews)"] <--> D
+  D <-- "pages, ink, questions<br/>USB or Wi-Fi" --> T["reMarkable 1<br/>kainote-device"]
+```
+
+The tablet is a thin, fast client: it draws pages and captures ink. Everything else (fetching, layout, AI, storage) runs on your computer, in `~/.kainote/`.
+
+## Set it up
+
+You need:
+
+- a **reMarkable 1** (not the reMarkable 2 or Paper Pro) and its USB cable
+- a **Mac** with [Rust](https://rustup.rs) and the Xcode command line tools (`xcode-select --install`)
+- for AI features, the [`claude` CLI](https://docs.claude.com/en/docs/claude-code/setup), logged in, or an API key for another provider (see [Configure](#configure))
+
+> **Let an agent do it.** Open this repository in a coding agent (Claude Code, Codex, Cursor, …) and say *"Set up Kainote on my reMarkable 1."* It follows [AGENTS.md](AGENTS.md) and stops to ask you for the two things only you can do: typing the tablet's password once, and saying yes before it replaces the tablet's software.
+
+### 1. Connect your reMarkable
+
+1. Plug the tablet into your Mac with USB and unlock it. Over USB the tablet is always at **`10.11.99.1`** and your Mac is `10.11.99.2`.
+2. Find the tablet's root password: on the tablet, open **Settings → Help → Copyrights and licenses** (on some firmware: **General → Help → About → Copyrights and licenses**). The password and the tablet's IP addresses are under **GPLv3 Compliance** at the bottom.
+3. Let your Mac log in with a key instead of the password. Run this once and type the password when asked:
+
    ```bash
-   cargo run -p kainote-daemon -- serve --seed-demo
+   ssh-copy-id root@10.11.99.1
    ```
-2. **Launch the reMarkable 1 simulator in a second terminal:**
-   ```bash
-   cargo run -p kainote-device
-   ```
-3. **Run the reader or inspect its schedule in a third terminal:**
-   ```bash
-   # Preview candidates, triage verdicts, and output on stdout without pushing
-   cargo run -p kainote-daemon -- reader run --dry-run
 
-   # Run due sources (or one source with --source <NAME> --limit <N>) and push to Reading
-   cargo run -p kainote-daemon -- reader run
+   No SSH key yet? Run `ssh-keygen -t ed25519` first.
 
-   # Check per-source last run times, next due window, and recent errors
-   cargo run -p kainote-daemon -- reader status
+### 2. Check everything
 
-   # Optional: link an X developer app (x_client_id in [reader]) via OAuth 2.0 PKCE for bookmarks & timeline
-   cargo run -p kainote-daemon -- x login
-   ```
-4. **Test handwritten margin Q&A:**
-   - Open any document, write a question in the margin, and tap `ASK AI` (or inspect queued questions with `kainote-daemon questions` and answer via `kainote-daemon reply <qid> "..." --agent Claude` when `reply = ""`).
+```bash
+git clone https://github.com/geeknarrator/kainote.git && cd kainote
+rustup target add armv7-unknown-linux-musleabihf
+./deploy/deploy.sh --check
+```
 
-## Configuration (`~/.kainote/config.toml`)
+`--check` changes nothing. It confirms your tools, the SSH login, that the device really is a reMarkable 1, its firmware, and free space. Fix anything marked `FAIL`, then run it again.
 
-Bots are defined once under `[bots.<name>]` (`cli`, `anthropic`, `xai`, `openai`), and roles (`reply`, `sketch`, `reader.writer`, `reader.search`) reference them by name. Edits to `config.toml` are picked up on the next reader run with no daemon restart:
+### 3. Install
+
+```bash
+./deploy/deploy.sh
+```
+
+This builds both programs. It starts the daemon on your Mac (it then starts at every login) and installs Kainote on the tablet. When it finishes, the tablet shows Kainote.
+
+macOS may ask whether `kainote-daemon` may accept incoming network connections. Click **Allow**, or the tablet can't reach it over Wi-Fi.
+
+To deploy over Wi-Fi instead of USB, pass the tablet's address: `./deploy/deploy.sh 192.168.1.50`.
+
+### Undo
+
+| You want to | Run |
+|---|---|
+| Switch between Kainote and the stock software for a moment | Hold the **Left + Right** buttons on the tablet |
+| Go back to the stock software for good | `./deploy/rollback.sh` |
+| Put Kainote back after a reMarkable OS update | `ssh root@10.11.99.1 /home/root/reinstall-kainote.sh` |
+| Stop the daemon on your Mac | `./target/release/kainote-daemon uninstall-service` |
+
+Your stock notebooks are never touched. Kainote only stops the stock app while it runs.
+
+## Use it
+
+| On the tablet | What happens |
+|---|---|
+| **READING · PLANS · APPS · ARCHIVE** tabs | Your reading list, documents from agents, apps (Sketchpad, extensions), and filed items |
+| Pen in the margin, then **ASK AI** | The AI reads your handwriting and the paragraph, and answers beside it |
+| Stamps: **?**, **!**, **\***, **→** | Mark a question, key point, bookmark, or follow-up |
+| **EXPORT** | Writes your notes to `~/Documents/Kainote-Archive/` with a "what I learnt" summary |
+| Refresh | Runs the reader now instead of waiting for the schedule |
+
+From your Mac:
+
+```bash
+kainote-daemon push notes.md --category plan          # send any Markdown file
+kainote-daemon push "https://arxiv.org/abs/1234.5678"  # send an article or paper by URL
+kainote-daemon reader run --dry-run                    # see what the reader would pick, without sending
+kainote-daemon reader status                           # last runs, next runs, errors
+```
+
+(`kainote-daemon` is `./target/release/kainote-daemon` in this folder.)
+
+**No tablet?** Try it all on your Mac: run `cargo run -p kainote-daemon -- serve --seed-demo` in one terminal and `cargo run -p kainote-device` in another. A window simulates the tablet.
+
+## Configure
+
+Everything lives in `~/.kainote/config.toml`, which is created on first run (mode 0600). Edits apply on the next reader run, with no restart.
 
 ```toml
-reply = "claude"     # set to "" to queue PendingQuestion for external agents instead
-sketch = "claude"
+reply = "claude"                 # which bot answers margin questions ("" = queue them for your own agent)
 
-[bots.claude]
-kind = "cli"
+[bots.claude]                    # define bots once, use them by name
+kind = "cli"                     # cli · anthropic · xai · openai (any OpenAI-compatible API)
 command = ["claude", "-p", "--tools", "", "--no-session-persistence"]
 timeout = "180s"
 
-[bots.grok]
-kind = "xai"
-model = "grok-4"
-api_key = "env:XAI_API_KEY"
-search = ["x", "web"]
-
 [reader]
 writer = "claude"
-search = "grok"                # optional; enables `type = "search"` sources
-every = "6h"
+every = "6h"                     # how often to look for new things
 quiet_hours = "23:00-06:30"
-max_articles_per_run = 6
-rewrite_over_pages = 5
-condense_to_pages = 4
-interests = [
-  "Database internals, storage engines, query optimizers",
-  "AI agents, LLM inference and reasoning research",
-  "Distributed systems, Rust and systems engineering",
-]
-avoid = ["crypto prices", "engagement bait"]
+rewrite_over_pages = 5           # shorter articles arrive word for word
+interests = ["Database internals", "AI agents", "Distributed systems"]
 
 [[reader.sources]]
-type = "rss"
+type = "rss"                     # also: arxiv · search · x_bookmarks · x_timeline
 name = "Marc Brooker"
 url = "https://brooker.co.za/blog/rss.xml"
-
-[[reader.sources]]
-type = "arxiv"
-name = "arXiv"
-categories = ["cs.DB", "cs.AI", "cs.SE", "cs.DC"]
-
-[[reader.sources]]
-type = "search"
-name = "LSM Compaction"
-query = "new papers or posts on LSM-tree compaction"
-every = "24h"
 ```
 
-## macOS Service & Backups
+- **X bookmarks and timeline** need your own X developer app (the X API is paid per use). Set `x_client_id` under `[reader]`, then run `kainote-daemon x login` once.
+- **Prompts** have good defaults. To change one, copy it from [`crates/kainote-daemon/prompts/`](crates/kainote-daemon/prompts) into the folder named by `prompts_dir`.
+- **Extensions** add tiles to the APPS tab. See [docs/extensions.md](docs/extensions.md), and [kainote-extensions](https://github.com/geeknarrator/kainote-extensions) for Tic-Tac-Toe.
+
+## For your agents
+
+- [docs/agent-api.md](docs/agent-api.md): push documents, answer margin questions, read exported reviews.
+- [skills/remarkable/SKILL.md](skills/remarkable/SKILL.md): a ready-made Claude Code skill. Copy it to `~/.claude/skills/remarkable/` and say *"send this to my reMarkable"*.
+- [docs/kainote-markdown.md](docs/kainote-markdown.md): the Markdown that looks best on e-ink.
+
+## Known limitations
+
+- **reMarkable 1 only.** The deploy script refuses other models. Kainote drives the rM1 display directly.
+- **Tested on firmware 3.29.1.** A reMarkable OS update replaces the system partition and brings the stock software back. Kainote's files survive in `/home/root`, and `reinstall-kainote.sh` puts it back in seconds.
+- **It replaces the stock app while it runs.** Stock notebooks, reMarkable cloud sync and handwriting conversion are not available until you switch back (Left + Right).
+- **Your computer must be on for new content and AI.** Reading and writing work offline. Ink is saved on the tablet and sent when the computer is back.
+- **The host side is macOS-first.** The daemon builds on Linux, but the auto-start installer (`install-service`) is macOS only. Windows is untested.
+- **Wi-Fi traffic is not encrypted.** Every request is signed, so others can't forge or change it, but someone on the same network can read your documents. Use USB or a trusted network, or put your own HTTPS tunnel in front (`KAINOTE_CLOUD_URL`).
+- **The Mac's Wi-Fi address is saved at deploy time.** If it changes, run the deploy again, or use USB.
+- **AI sees what you ask about.** A margin question sends the paragraph and a picture of your handwriting to the bot you configured.
+- **X sources cost money** and need your own X developer app. Other sources are free.
+
+## Develop
 
 ```bash
-cargo build --release -p kainote-daemon
-./target/release/kainote-daemon install-service
-
-# Export to ~/Documents/Kainote-Archive/ + rolling snapshot in ~/.kainote/backups/
-./target/release/kainote-daemon backup
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --release --target armv7-unknown-linux-musleabihf -p kainote-device --no-default-features --features rm1
 ```
 
-Uninstall the LaunchAgent anytime with `./target/release/kainote-daemon uninstall-service`.
+| Crate | What it is |
+|---|---|
+| `kainote-protocol` | Types shared by tablet and daemon, request signing |
+| `kainote-hal` | Display, pen and buttons on the rM1, plus a desktop simulator |
+| `kainote-device` | The tablet app |
+| `kainote-daemon` | The computer side: HTTP server, reader, layout, AI bots, extensions |
 
-## Deploying to Your reMarkable 1
+Design notes: [docs/design/reader-and-extensions.md](docs/design/reader-and-extensions.md). Security: [SECURITY.md](SECURITY.md).
 
-```bash
-# Default Wi-Fi deploy (defaults to RM1_HOST=192.168.178.113)
-./deploy/deploy.sh
+## License
 
-# Deploy over USB Ethernet
-./deploy/deploy.sh 10.11.99.1
-
-# Optional: include an HTTPS cloud tunnel/relay in the failover chain
-KAINOTE_CLOUD_URL=https://kainote.example.com ./deploy/deploy.sh
-
-# Switch back to stock xochitl anytime (or hold Left+Right physical buttons)
-RM1_HOST=192.168.178.113 ./deploy/rollback.sh
-
-# One-command recovery after a stock reMarkable OS update
-ssh root@192.168.178.113 /home/root/reinstall-kainote.sh
-```
+[MIT](LICENSE). Not affiliated with reMarkable AS.

@@ -1,10 +1,17 @@
-# Instructions for AI Agents — Reading & Live Margin Replies on My reMarkable 1 (`kainote`)
+# Agent API: send documents and answer margin questions
 
 > Copy and share this file (or paste it into an agent's instructions, `CLAUDE.md`, rules, or scheduled automation) so any independent AI agent can **send plans, briefings, articles, and papers** to your reMarkable 1 AND **reply inline right below your handwritten margin notes** — with **zero API keys** needed inside Kainote.
 
 ---
 
 ## Overview
+
+The curl examples below read the token like this:
+
+```bash
+TOKEN=$(sed -nE 's/^auth_token *= *"([^"]+)".*/\1/p' ~/.kainote/config.toml)
+```
+
 
 I run **Kainote** (`http://127.0.0.1:8787`, data directory `~/.kainote/`) as a live e-ink reading and thinking surface on my reMarkable 1.
 - The reMarkable **auto-refreshes its Inbox every 8 seconds**, so anything you push appears automatically.
@@ -19,6 +26,7 @@ Choose whichever method is easiest for you:
 ### Option A — HTTP API (`POST /docs`)
 ```bash
 curl -sS -X POST http://127.0.0.1:8787/docs \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "title": "Cache Redesign Plan",
@@ -34,7 +42,7 @@ curl -sS -X POST http://127.0.0.1:8787/docs \
 - `kind`: `"markdown"` | `"plain_text"` | `"sketch"`
 - Returns `{ "id": "<doc-id>", "page_count": N, "summary": { ... } }`.
 
-*(Note: if `auth_token` is enabled in `~/.kainote/config.toml`, prefer Option B (`kainote-daemon push`), which signs requests automatically, or send `Authorization: Bearer <auth_token>`.)*
+*(Every HTTP request except `GET /health` must be authenticated. Prefer Option B (`kainote-daemon push`), which signs requests automatically. For curl, add `-H "Authorization: Bearer <auth_token>"` with the `auth_token` from `~/.kainote/config.toml`.)*
 
 ### Option B — CLI (`kainote-daemon push`) — Files, Stdin, or Web/arXiv URLs
 ```bash
@@ -70,7 +78,7 @@ When `reply = ""` is set in `~/.kainote/config.toml` and I ask a margin question
    ```bash
    kainote-daemon questions --json
    # or HTTP:
-   curl -sS http://127.0.0.1:8787/questions/pending
+   curl -sS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/questions/pending
    # Crop image via HTTP:
    # GET http://127.0.0.1:8787/questions/<qid>/crop.png
    ```
@@ -80,7 +88,7 @@ When `reply = ""` is set in `~/.kainote/config.toml` and I ask a margin question
 ### How to Push Your Inline Reply Back to the Page
 
 1. Inspect `crop_image_path` with your vision capability to read my red-ink handwriting and see what I circled or asked.
-2. Write a **crisp, concise plain-text reply** (ideally 25–60 words, no markdown fences or asterisks) so it fits cleanly inside the comment card on e-ink.
+2. Write a **short plain-text reply** (ideally 25–60 words, no markdown fences or asterisks) so it fits cleanly inside the comment card on e-ink.
 3. Post the reply back — it will appear on my reMarkable screen right away:
 
 ```bash
@@ -89,6 +97,7 @@ kainote-daemon reply <question-id> "RocksDB uses leveled compaction by default t
 
 # Or via HTTP:
 curl -sS -X POST http://127.0.0.1:8787/questions/<question-id>/reply \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "agent": "Claude",
@@ -98,13 +107,13 @@ curl -sS -X POST http://127.0.0.1:8787/questions/<question-id>/reply \
 
 ---
 
-## Part 3: Pulling Full Exported Notes (`EXP` button)
+## Part 3: Pulling Full Exported Notes (`EXPORT` button)
 
-If I finish reading a plan or document and tap **EXP** on the reMarkable, all my handwritten notes, stamps, crop PNGs, and inline margin conversations are consolidated into `~/.kainote/reviews/<doc-id>/review.md`:
+If I finish reading a plan or document and tap **EXPORT** on the reMarkable, all my handwritten notes, stamps, crop PNGs, and inline margin conversations are consolidated into `~/.kainote/reviews/<doc-id>/review.md`:
 
 ```bash
 kainote-daemon pull <doc-id>          # Print review.md immediately
-kainote-daemon wait <doc-id>          # Wait until I tap EXP, then print review.md
+kainote-daemon wait <doc-id>          # Wait until I tap EXPORT, then print review.md
 ```
 
 ---
