@@ -48,6 +48,9 @@ const INBOX_AUTO_SYNC_SECS: u64 = 8;
 const PEN_QUIET_BEFORE_POLL_MS: u64 = 750;
 /// Optimal EPDC pen-ink interval (~35 Hz) keeps active i.MX6 LUT slots (~4/16) completely collision-free.
 const INK_FLUSH_INTERVAL_MS: u64 = 28;
+/// The live highlighter uses a grayscale update (~230 ms per update), so its updates are batched
+/// more coarsely. Batching avoids a queue of overlapping updates that would lag behind the pen.
+const HIGHLIGHTER_FLUSH_INTERVAL_MS: u64 = 120;
 const AUTOSAVE_DEBOUNCE_MS: u64 = 1200;
 const AUTOSAVE_ERR_BACKOFF_SECS: u64 = 8;
 const OFFLINE_REPLAY_INTERVAL_SECS: u64 = 12;
@@ -513,6 +516,53 @@ impl SketchpadState {
     }
 }
 
+/// Timing for one pen stroke, logged on pen-up as a `[perf] stroke(...)` line.
+struct StrokeTrace {
+    tool: ToolKind,
+    started: Instant,
+    dirty: Rect,
+    presents: u32,
+    present_total: Duration,
+    present_max: Duration,
+}
+
+impl StrokeTrace {
+    fn new(tool: ToolKind) -> Self {
+        Self {
+            tool,
+            started: Instant::now(),
+            dirty: Rect::new(0, 0, 0, 0),
+            presents: 0,
+            present_total: Duration::ZERO,
+            present_max: Duration::ZERO,
+        }
+    }
+
+    fn record_present(&mut self, took: Duration) {
+        self.presents += 1;
+        self.present_total += took;
+        self.present_max = self.present_max.max(took);
+    }
+
+    fn log(&self) {
+        let avg_us = self
+            .present_total
+            .as_micros()
+            .checked_div(self.presents as u128)
+            .unwrap_or(0);
+        eprintln!(
+            "[perf] stroke({:?}): {}ms long, {} updates, present avg={}us max={}us, area={}x{}",
+            self.tool,
+            self.started.elapsed().as_millis(),
+            self.presents,
+            avg_us,
+            self.present_max.as_micros(),
+            self.dirty.w,
+            self.dirty.h
+        );
+    }
+}
+
 struct PendingAsk {
     doc_id: String,
     page: usize,
@@ -796,11 +846,22 @@ impl App {
         Ok(())
     }
 
+    /// The tool of the stroke being drawn right now, if any.
+    fn active_ink_tool(&self) -> Option<ToolKind> {
+        match &self.screen {
+            Screen::Reader(r) => r.active_stroke.as_ref().map(|s| s.tool),
+            Screen::Sketchpad(s) => s.surface.active_stroke.as_ref().map(|s| s.tool),
+            Screen::App(a) => a.surface.active_stroke.as_ref().map(|s| s.tool),
+            Screen::Inbox => None,
+        }
+    }
+
     pub fn run(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
         self.init(backend)?;
         let mut events = Vec::with_capacity(64);
         let mut pending_ink_dirty = Rect::new(0, 0, 0, 0);
         let mut last_ink_flush = Instant::now();
+        let mut trace: Option<StrokeTrace> = None;
 
         while backend.is_open() {
             events.clear();
@@ -818,26 +879,59 @@ impl App {
                     pen_lifted = true;
                 } else if matches!(ev, InputEvent::PenDown { .. }) {
                     pen_started = true;
+                    trace = None;
                 }
                 let d = self.handle_event(ev, backend)?;
+                if trace.is_none() {
+                    if let Some(tool) = self.active_ink_tool() {
+                        trace = Some(StrokeTrace::new(tool));
+                    }
+                }
                 if !d.is_empty() {
                     pending_ink_dirty = pending_ink_dirty.union(&d);
+                    if let Some(t) = &mut trace {
+                        t.dirty = t.dirty.union(&d);
+                    }
                 }
             }
             if should_quit || crate::journal::shutdown_requested() {
                 break;
             }
 
-            // Flush immediately on first pen-down segment (0ms lag!), on pen-up, or at 60 Hz while drawing.
+            let stroke_tool = trace.as_ref().map(|t| t.tool);
+            // Pen and pencil ink goes out as fast black-and-white updates. The highlighter is a
+            // light gray that a black-and-white update can't show, so it uses a grayscale one.
+            let (ink_mode, ink_interval_ms) = if stroke_tool == Some(ToolKind::Highlighter) {
+                (RefreshMode::FastUi, HIGHLIGHTER_FLUSH_INTERVAL_MS)
+            } else {
+                (RefreshMode::FastInk, INK_FLUSH_INTERVAL_MS)
+            };
+
+            // Flush at once on the first segment and on pen-up, otherwise every `ink_interval_ms`.
             if !pending_ink_dirty.is_empty()
                 && (pen_started
                     || pen_lifted
-                    || last_ink_flush.elapsed() >= Duration::from_millis(INK_FLUSH_INTERVAL_MS))
+                    || last_ink_flush.elapsed() >= Duration::from_millis(ink_interval_ms))
             {
                 self.canvas.take_dirty();
-                backend.present(&self.canvas, pending_ink_dirty, RefreshMode::FastInk)?;
+                let t0 = Instant::now();
+                backend.present(&self.canvas, pending_ink_dirty, ink_mode)?;
+                if let Some(t) = &mut trace {
+                    t.record_present(t0.elapsed());
+                }
                 pending_ink_dirty = Rect::new(0, 0, 0, 0);
                 last_ink_flush = Instant::now();
+            }
+
+            if pen_lifted && self.active_ink_tool().is_none() {
+                if let Some(t) = trace.take() {
+                    // Pencil grays were shown in black and white while drawing; show the real
+                    // tones now. (The highlighter was already drawn with grayscale updates.)
+                    if t.tool == ToolKind::Pencil && !t.dirty.is_empty() {
+                        backend.present(&self.canvas, t.dirty, RefreshMode::FastUi)?;
+                    }
+                    t.log();
+                }
             }
 
             let actively_drawing = match &self.screen {
@@ -915,7 +1009,7 @@ impl App {
 
             // Kernel poll() wakeup (<0.2ms latency on pen/touch/button, 0% idle CPU!).
             let wait_ms = if !pending_ink_dirty.is_empty() {
-                INK_FLUSH_INTERVAL_MS
+                ink_interval_ms
                     .saturating_sub(last_ink_flush.elapsed().as_millis() as u64)
                     .max(1) as i32
             } else if actively_drawing {
@@ -7790,5 +7884,112 @@ mod tests {
         drop(app);
         // Best-effort cleanup of test temp directory.
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Feeds one batch of input per loop turn, then closes.
+    struct ScriptedBackend {
+        batches: std::collections::VecDeque<Vec<InputEvent>>,
+        presented: Vec<(Rect, RefreshMode)>,
+        open: bool,
+    }
+
+    impl PlatformBackend for ScriptedBackend {
+        fn present(&mut self, _canvas: &Canvas, region: Rect, mode: RefreshMode) -> Result<()> {
+            self.presented.push((region, mode));
+            Ok(())
+        }
+
+        fn poll_events(&mut self, out: &mut Vec<InputEvent>) -> Result<()> {
+            match self.batches.pop_front() {
+                Some(batch) => out.extend(batch),
+                None => self.open = false,
+            }
+            Ok(())
+        }
+
+        fn wait_for_events(&mut self, _timeout_ms: i32) {}
+
+        fn is_open(&self) -> bool {
+            self.open
+        }
+    }
+
+    /// Draws one horizontal stroke with `tool` on a sketchpad through `App::run` and returns
+    /// the screen updates sent after start-up, plus the app for pixel checks. The scripted
+    /// backend never sleeps, so the moves arrive faster than the flush interval and coalesce.
+    fn run_stroke(tool: ToolKind) -> (Vec<(Rect, RefreshMode)>, App) {
+        let mut app = App::new(DaemonClient::new("http://127.0.0.1:9", None));
+        app.journal =
+            LocalJournal::open_at(std::env::temp_dir().join(format!("kn_ink_{}", Uuid::new_v4())));
+        let mut sketch = make_sketchpad();
+        sketch.surface.mode = ActiveMode::Tool(tool);
+        app.screen = Screen::Sketchpad(Box::new(sketch));
+
+        let mut batches = std::collections::VecDeque::new();
+        batches.push_back(vec![InputEvent::PenDown {
+            x: 400.0,
+            y: 900.0,
+            pressure: 0.5,
+        }]);
+        for step in 1..=20 {
+            batches.push_back(vec![InputEvent::PenMove {
+                x: 400.0 + step as f32 * 10.0,
+                y: 900.0,
+                pressure: 0.5,
+            }]);
+        }
+        batches.push_back(vec![InputEvent::PenUp]);
+        let mut backend = ScriptedBackend {
+            batches,
+            presented: Vec::new(),
+            open: true,
+        };
+        app.run(&mut backend).unwrap();
+        // Skip start-up, which ends with one full-screen redraw.
+        let after_init = backend
+            .presented
+            .iter()
+            .rposition(|(_, m)| *m == RefreshMode::FullClear)
+            .map_or(0, |i| i + 1);
+        (backend.presented[after_init..].to_vec(), app)
+    }
+
+    #[test]
+    fn pencil_ink_is_fast_black_and_white_then_one_gray_refresh_on_pen_up() {
+        let (presented, _app) = run_stroke(ToolKind::Pencil);
+        let (last_rect, last_mode) = *presented.last().unwrap();
+        assert_eq!(last_mode, RefreshMode::FastUi, "{presented:?}");
+        assert!(presented[..presented.len() - 1]
+            .iter()
+            .all(|(_, m)| *m == RefreshMode::FastInk));
+        // The gray refresh covers the whole stroke, from x=400 to x=600.
+        assert!(
+            last_rect.x <= 400 && last_rect.right() >= 600,
+            "{last_rect:?}"
+        );
+        assert!(last_rect.y <= 900 && last_rect.bottom() >= 900);
+    }
+
+    #[test]
+    fn highlighter_ink_uses_gray_updates_and_keeps_a_light_tint() {
+        let (presented, app) = run_stroke(ToolKind::Highlighter);
+        assert!(!presented.is_empty());
+        assert!(
+            presented.iter().all(|(_, m)| *m == RefreshMode::FastUi),
+            "{presented:?}"
+        );
+        // Mid-stroke paper is the light tint, not the near-black of a repeated multiply.
+        let v = app.canvas.get_pixel(500, 900);
+        assert!(v >= 150, "highlighter pixel is {v}");
+    }
+
+    #[test]
+    fn pen_ink_stays_black_and_white_with_no_extra_refresh() {
+        let (presented, _app) = run_stroke(ToolKind::Pen);
+        assert!(!presented.is_empty());
+        assert!(
+            presented.iter().all(|(_, m)| *m == RefreshMode::FastInk),
+            "{presented:?}"
+        );
     }
 }

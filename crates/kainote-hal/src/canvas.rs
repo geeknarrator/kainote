@@ -97,21 +97,6 @@ impl Canvas {
         }
     }
 
-    /// Highlighter blend: multiplies light pixels down toward `shade` without obscuring dark text.
-    #[inline]
-    pub fn highlight_pixel_raw(&mut self, x: u32, y: u32, shade: u8) {
-        if x >= self.width || y >= self.height {
-            return;
-        }
-        let idx = (y * self.width + x) as usize;
-        let cur = self.pixels[idx];
-        // Multiply-like blend: dark text stays dark, white paper becomes soft gray `shade`.
-        let out = Self::div255(cur as u32 * shade as u32);
-        if out < cur {
-            self.pixels[idx] = out;
-        }
-    }
-
     pub fn fill_rect(&mut self, rect: Rect, color: u8) {
         let r = self.clamp_rect(rect);
         if r.is_empty() {
@@ -285,8 +270,9 @@ impl Canvas {
         dirty
     }
 
-    /// Draws an authentic pressure-sensitive textured graphite pencil segment on e-ink.
-    /// Lighter pressure produces soft stippled gray; heavier pressure produces rich dark charcoal.
+    /// Draws a pressure-sensitive pencil segment: a mostly solid line with a light paper grain.
+    /// Light pressure gives mid gray, heavy pressure near black. Every tone stays below 128 so the
+    /// line also shows in the black-and-white live ink update; the gray appears on the pen-up refresh.
     pub fn draw_pencil_segment(
         &mut self,
         x0: f32,
@@ -327,9 +313,9 @@ impl Canvas {
             return dirty;
         }
 
-        // Graphite darkness + grain threshold modulated by stylus pressure.
-        let ink_tone = (150.0 - p * 125.0).clamp(22.0, 145.0) as u8;
-        let grain_threshold = (0.38 + p * 0.58).clamp(0.35, 0.96);
+        // Darkness and grain density follow pressure. Coverage stays high so the line never breaks up.
+        let ink_tone = (115.0 - p * 95.0).clamp(20.0, 112.0) as u8;
+        let grain_threshold = (0.86 + p * 0.14).clamp(0.86, 1.0);
 
         for i in 0..=steps {
             let t = i as f32 / steps as f32;
@@ -351,12 +337,12 @@ impl Canvas {
                     let fx = px as f32 - cx;
                     let d2 = fx * fx + fy * fy;
                     if d2 <= r2 {
-                        // Deterministic paper-grain hash for realistic pencil texture.
+                        // Deterministic paper-grain hash, so a redraw gives the same texture.
                         let h = ((px as u32).wrapping_mul(374_761_393)
                             ^ (py as u32).wrapping_mul(668_265_263))
                         .wrapping_mul(1_274_126_177);
                         let noise = ((h >> 16) & 0xFF) as f32 / 255.0;
-                        let edge_falloff = 1.0 - (d2 / r2.max(1.0)) * 0.35;
+                        let edge_falloff = 1.0 - (d2 / r2.max(1.0)) * 0.2;
                         if noise < grain_threshold * edge_falloff {
                             let ux = px as u32;
                             let uy = py as u32;
@@ -372,8 +358,9 @@ impl Canvas {
         dirty
     }
 
-    /// Draws a translucent e-ink highlighter segment that leaves dark text readable underneath.
-    /// Uses an allocation-free analytical capsule test (visits each pixel in `dirty` at most once).
+    /// Draws a highlighter segment: paper lighter than `shade` becomes `shade`, darker pixels
+    /// (text) stay as they are. Drawing over the same spot again changes nothing, so the
+    /// overlapping segments of one stroke, and overlapping strokes, never darken the tint.
     pub fn draw_highlighter_segment(
         &mut self,
         x0: f32,
@@ -413,7 +400,6 @@ impl Canvas {
 
         let inv_len2 = if len2 > 1e-4 { 1.0 / len2 } else { 0.0 };
         let w = self.width as usize;
-        let shade_u32 = shade as u32;
         for py in dirty.y..dirty.bottom() {
             let fy = py as f32 - y0;
             let row_off = py as usize * w;
@@ -429,10 +415,8 @@ impl Canvas {
                 };
                 if d2 <= r2 {
                     let idx = row_off + px as usize;
-                    let cur = self.pixels[idx];
-                    let out = Self::div255(cur as u32 * shade_u32);
-                    if out < cur {
-                        self.pixels[idx] = out;
+                    if self.pixels[idx] > shade {
+                        self.pixels[idx] = shade;
                     }
                 }
             }
@@ -583,5 +567,75 @@ impl Canvas {
             }
         }
         self.mark_dirty(r);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn white(w: u32, h: u32) -> Canvas {
+        let mut c = Canvas::new(w, h);
+        c.fill_rect(Rect::new(0, 0, w, h), 255);
+        c
+    }
+
+    #[test]
+    fn highlighter_overlapping_segments_keep_one_light_tint_and_leave_text_dark() {
+        let mut c = white(400, 100);
+        c.fill_rect(Rect::new(150, 45, 4, 10), 20); // a dark "glyph" under the stroke
+        let mut x = 20.0;
+        while x < 380.0 {
+            c.draw_highlighter_segment(x, 50.0, x + 2.0, 50.0, 26.0, 198, None);
+            x += 2.0;
+        }
+        assert_eq!(
+            c.get_pixel(200, 50),
+            198,
+            "paper gets the tint exactly once"
+        );
+        assert_eq!(c.get_pixel(200, 40), 198);
+        assert_eq!(
+            c.get_pixel(151, 50),
+            20,
+            "text under the highlight is unchanged"
+        );
+        assert_eq!(c.get_pixel(200, 80), 255, "outside the stroke is untouched");
+
+        // Highlighting the same line again changes nothing.
+        let before = c.pixels.clone();
+        c.draw_highlighter_segment(20.0, 50.0, 380.0, 50.0, 26.0, 198, None);
+        assert_eq!(c.pixels, before);
+    }
+
+    #[test]
+    fn pencil_line_is_mostly_solid_and_dark_enough_for_live_black_and_white_ink() {
+        for pressure in [0.0f32, 0.2, 0.5, 1.0] {
+            let mut c = white(400, 100);
+            let mut x = 20.0;
+            while x < 380.0 {
+                c.draw_pencil_segment(x, 50.0, x + 4.0, 50.0, 6.0, pressure, None);
+                x += 4.0;
+            }
+            let (mut inked, mut total) = (0, 0);
+            for y in 48..53 {
+                for x in 100..300 {
+                    total += 1;
+                    let v = c.get_pixel(x, y);
+                    if v < 255 {
+                        inked += 1;
+                        assert!(
+                            v < 128,
+                            "pressure {pressure}: tone {v} would vanish in live ink"
+                        );
+                    }
+                }
+            }
+            assert!(
+                inked * 100 / total >= 80,
+                "pressure {pressure}: only {}% of the line core is inked",
+                inked * 100 / total
+            );
+        }
     }
 }
