@@ -366,7 +366,7 @@ mod tests {
         }
 
         assert!(should_keep_media(&MediaRef {
-            url: "https://brooker.co.za/blog/img/lsm_tree.png".into(),
+            url: "https://blog.example.com/blog/img/lsm_tree.png".into(),
             alt: Some("LSM tree".into()),
             width: Some(800),
             height: Some(450),

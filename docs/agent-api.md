@@ -38,7 +38,7 @@ curl -sS -X POST http://127.0.0.1:8787/docs \
   }'
 ```
 - `category`: `"plan"` | `"reading"` | `"sketch"`
-- `source` (optional): short badge shown on the Inbox row (e.g. `"AGENT"`, `"X BRIEF"`, `"ARXIV"`, `"BROOKER"`). Defaults to the category badge when omitted.
+- `source` (optional): short badge shown on the Inbox row (e.g. `"AGENT"`, `"X BRIEF"`, `"ARXIV"`, `"DOE"`). Defaults to the category badge when omitted.
 - `kind`: `"markdown"` | `"plain_text"` | `"sketch"`
 - Returns `{ "id": "<doc-id>", "page_count": N, "summary": { ... } }`.
 

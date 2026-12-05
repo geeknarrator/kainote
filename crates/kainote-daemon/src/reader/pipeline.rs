@@ -1783,7 +1783,7 @@ mod tests {
         let mut sections = Vec::new();
         sections.push(
             "RocksDB compaction is a scheduling problem under heavy write bursts. \
-             Marc Brooker wrote: \"Compaction isn't free — every background merge competes with \
+             Jane Doe wrote: \"Compaction isn't free — every background merge competes with \
              foreground reads.\" Production p99 latency fell from 41 ms to 9 ms at 50,000 writes/s \
              while RocksDB space amplification stayed below 1.15x."
                 .to_string(),
@@ -1831,7 +1831,7 @@ mod tests {
 </body>
 </html>"#;
 
-        let url = "https://brooker.co.za/blog/bounded-compaction";
+        let url = "https://blog.example.com/blog/bounded-compaction";
         let extracted = extract_readable_html(fixture_html, Some(url));
         assert!(!extracted.markdown.contains("Accept all tracking cookies"));
         assert!(!extracted.markdown.contains("Share on X"));
@@ -1839,9 +1839,9 @@ mod tests {
 
         let input = ExpandedArticleInput {
             key: format!("url:{url}"),
-            source_badge: "BROOKER".into(),
+            source_badge: "DOE".into(),
             title: extracted.title.unwrap(),
-            author: Some("Marc Brooker".into()),
+            author: Some("Jane Doe".into()),
             published: Some("2026-12-04".into()),
             canonical_url: Some(url.into()),
             bookmarked_note: None,
@@ -1880,12 +1880,12 @@ mod tests {
     #[test]
     fn six_page_original_uses_path_b_and_respects_configurable_threshold() {
         let long_md = build_six_page_article_markdown();
-        let url = "https://brooker.co.za/blog/six-pages";
+        let url = "https://blog.example.com/blog/six-pages";
         let input = ExpandedArticleInput {
             key: format!("url:{url}"),
-            source_badge: "BROOKER".into(),
+            source_badge: "DOE".into(),
             title: "Six Page Compaction Study".into(),
-            author: Some("Marc Brooker".into()),
+            author: Some("Jane Doe".into()),
             published: Some("2026-12-04".into()),
             canonical_url: Some(url.into()),
             bookmarked_note: None,
@@ -1918,21 +1918,21 @@ mod tests {
                             "RocksDB space amplification stayed below 1.15x"
                         ],
                         "quotes": [
-                            {"text": "Compaction isn't free — every background merge competes with foreground reads.", "by": "Marc Brooker", "why": "important"}
+                            {"text": "Compaction isn't free — every background merge competes with foreground reads.", "by": "Jane Doe", "why": "important"}
                         ],
                         "figures": []
                     }"#.into())
                 } else {
                     Ok("# Six Page Compaction Study\n\n\
-                        *BROOKER · Marc Brooker · 2026-12-04 · condensed from 6 pages*\n\n\
+                        *DOE · Jane Doe · 2026-12-04 · condensed from 6 pages*\n\n\
                         ## Key points\n\n\
                         - Production p99 latency fell from 41 ms to 9 ms at 50,000 writes/s.\n\
                         - RocksDB space amplification stayed below 1.15x under write bursts.\n\n\
                         ## Scheduling\n\n\
                         RocksDB paces background compaction carefully.\n\n\
                         > \"Compaction isn't free — every background merge competes with foreground reads.\"\n\
-                        > — Marc Brooker\n\n\
-                        Source: https://brooker.co.za/blog/six-pages"
+                        > — Jane Doe\n\n\
+                        Source: https://blog.example.com/blog/six-pages"
                         .into())
                 }
             },
@@ -1984,12 +1984,12 @@ mod tests {
     #[test]
     fn verifier_retries_once_with_failures_then_succeeds_or_falls_back_to_original() {
         let long_md = build_six_page_article_markdown();
-        let url = "https://brooker.co.za/blog/retry-test";
+        let url = "https://blog.example.com/blog/retry-test";
         let input = ExpandedArticleInput {
             key: format!("url:{url}"),
-            source_badge: "BROOKER".into(),
+            source_badge: "DOE".into(),
             title: "Verifier Retry Study".into(),
-            author: Some("Marc Brooker".into()),
+            author: Some("Jane Doe".into()),
             published: Some("2026-12-04".into()),
             canonical_url: Some(url.into()),
             bookmarked_note: None,
@@ -2004,7 +2004,7 @@ mod tests {
                 "RocksDB space amplification stayed below 1.15x"
             ],
             "quotes": [
-                {"text": "Compaction isn't free — every background merge competes with foreground reads.", "by": "Marc Brooker", "why": "important"}
+                {"text": "Compaction isn't free — every background merge competes with foreground reads.", "by": "Jane Doe", "why": "important"}
             ],
             "figures": []
         }"#;
@@ -2021,12 +2021,12 @@ mod tests {
                 match cur {
                     0 => Ok(extract_json.into()),
                     1 => Ok("# Verifier Retry Study\n\n\
-                        *BROOKER · condensed from 6 pages*\n\n\
+                        *DOE · condensed from 6 pages*\n\n\
                         ## Key points\n\n\
                         - Production p99 latency fell from 41 ms to 9 ms at 50,000 writes/s with 888 threads.\n\n\
                         > \"Compaction isn't free — every background merge competes with foreground reads.\"\n\
-                        > — Marc Brooker\n\n\
-                        Source: https://brooker.co.za/blog/retry-test"
+                        > — Jane Doe\n\n\
+                        Source: https://blog.example.com/blog/retry-test"
                         .into()),
                     2 => {
                         assert!(req.prompt.contains("PREVIOUS DRAFT FAILED VERIFICATION"));
@@ -2035,13 +2035,13 @@ mod tests {
                             "missing key detail: RocksDB space amplification stayed below 1.15x"
                         ));
                         Ok("# Verifier Retry Study\n\n\
-                            *BROOKER · Marc Brooker · condensed from 6 pages*\n\n\
+                            *DOE · Jane Doe · condensed from 6 pages*\n\n\
                             ## Key points\n\n\
                             - Production p99 latency fell from 41 ms to 9 ms at 50,000 writes/s.\n\
                             - RocksDB space amplification stayed below 1.15x.\n\n\
                             > \"Compaction isn't free — every background merge competes with foreground reads.\"\n\
-                            > — Marc Brooker\n\n\
-                            Source: https://brooker.co.za/blog/retry-test"
+                            > — Jane Doe\n\n\
+                            Source: https://blog.example.com/blog/retry-test"
                             .into())
                     }
                     _ => panic!("unexpected extra bot call"),
@@ -2073,7 +2073,7 @@ mod tests {
                 if cur == 0 {
                     Ok(extract_json.into())
                 } else {
-                    Ok("# Bad Draft\n\nInvented 7777 ms and omitted every quote.\n\nSource: https://brooker.co.za/blog/retry-test".into())
+                    Ok("# Bad Draft\n\nInvented 7777 ms and omitted every quote.\n\nSource: https://blog.example.com/blog/retry-test".into())
                 }
             },
             || {
@@ -2152,7 +2152,7 @@ mod tests {
                         r#"<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0">
   <channel>
-    <title>Marc Brooker</title>
+    <title>Jane Doe</title>
     <item>
       <title>Deterministic Simulation for Storage Engines</title>
       <link>{base_for_rss}/posts/sim.html?utm_source=rss</link>
@@ -2218,7 +2218,7 @@ mod tests {
             },
             ReaderSourceConfig {
                 kind: ReaderSourceKind::Rss,
-                name: Some("Marc Brooker".into()),
+                name: Some("Jane Doe".into()),
                 every: Some("6h".into()),
                 limit: Some(5),
                 enabled: true,
@@ -2268,7 +2268,7 @@ mod tests {
             assert!(dry_text.contains("Deterministic Simulation for Storage Engines"));
             assert!(dry_text.contains("kept_original"));
 
-            // 2. Real run pushes `DocCategory::Reading` with `source = Some("MARC BROOKER")` and persists `seen`.
+            // 2. Real run pushes `DocCategory::Reading` with `source = Some("JANE DOE")` and persists `seen`.
             let key_for_real = expected_key.clone();
             let real_rep = with_mock(
                 move |_bot, req| {
@@ -2293,7 +2293,7 @@ mod tests {
             assert_eq!(real_rep.pushed_docs.len(), 1);
             let summary = &real_rep.pushed_docs[0];
             assert_eq!(summary.category, DocCategory::Reading);
-            assert_eq!(summary.source.as_deref(), Some("MARC BROOKER"));
+            assert_eq!(summary.source.as_deref(), Some("JANE DOE"));
             assert_eq!(
                 summary.source_url.as_deref(),
                 Some(canonical_article_url.as_str())
@@ -2421,29 +2421,29 @@ mod tests {
         long_md
             .push_str("\n\n![Latency cdf](fig:0)\n\n![Compaction tiers](fig:1)\n\n![Photo](fig:2)");
         let input_b = ExpandedArticleInput {
-            key: "url:https://brooker.co.za/blog/figs".into(),
-            source_badge: "BROOKER".into(),
+            key: "url:https://blog.example.com/blog/figs".into(),
+            source_badge: "DOE".into(),
             title: "Six Page With Figures".into(),
-            author: Some("Marc Brooker".into()),
+            author: Some("Jane Doe".into()),
             published: Some("2026-12-04".into()),
-            canonical_url: Some("https://brooker.co.za/blog/figs".into()),
+            canonical_url: Some("https://blog.example.com/blog/figs".into()),
             bookmarked_note: None,
             cleaned_md: long_md,
             media: vec![
                 MediaRef {
-                    url: "https://brooker.co.za/img/fig0.png".into(),
+                    url: "https://blog.example.com/img/fig0.png".into(),
                     alt: Some("Latency cdf".into()),
                     width: Some(640),
                     height: Some(400),
                 },
                 MediaRef {
-                    url: "https://brooker.co.za/img/fig1.png".into(),
+                    url: "https://blog.example.com/img/fig1.png".into(),
                     alt: Some("Compaction tiers".into()),
                     width: Some(640),
                     height: Some(400),
                 },
                 MediaRef {
-                    url: "https://brooker.co.za/img/fig2.png".into(),
+                    url: "https://blog.example.com/img/fig2.png".into(),
                     alt: Some("Photo".into()),
                     width: Some(640),
                     height: Some(400),
@@ -2461,18 +2461,18 @@ mod tests {
                 if idx == 0 {
                     Ok(r#"{
                         "key_details": ["p99 latency fell from 41 ms to 9 ms at 50,000 writes/s"],
-                        "quotes": [{"text": "Compaction isn't free — every background merge competes with foreground reads.", "by": "Marc Brooker", "why": "key"}],
+                        "quotes": [{"text": "Compaction isn't free — every background merge competes with foreground reads.", "by": "Jane Doe", "why": "key"}],
                         "figures": [0, 1]
                     }"#.into())
                 } else {
                     Ok("# Six Page With Figures\n\n\
-                        *BROOKER · Marc Brooker · condensed from 6 pages*\n\n\
+                        *DOE · Jane Doe · condensed from 6 pages*\n\n\
                         ## Key points\n\n\
                         - Production p99 latency fell from 41 ms to 9 ms at 50,000 writes/s.\n\n\
                         ![Compaction tiers](fig:1)\n\n\
                         > \"Compaction isn't free — every background merge competes with foreground reads.\"\n\
-                        > — Marc Brooker\n\n\
-                        Source: https://brooker.co.za/blog/figs"
+                        > — Jane Doe\n\n\
+                        Source: https://blog.example.com/blog/figs"
                         .into())
                 }
             },
@@ -2496,7 +2496,7 @@ mod tests {
             vec![
                 "https://example.com/img/good0.png",
                 "https://example.com/img/tiny1.png",
-                "https://brooker.co.za/img/fig1.png",
+                "https://blog.example.com/img/fig1.png",
             ]
         );
     }

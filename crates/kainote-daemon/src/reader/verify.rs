@@ -1235,7 +1235,7 @@ fn is_sentence_period(chars: &[char], idx: usize, cur_sentence: &str) -> bool {
         return false;
     }
 
-    // Single uppercase initial (`M. Brooker`)
+    // Single uppercase initial (`J. Doe`)
     if last_tok.len() == 1 && last_tok.chars().all(|c| c.is_ascii_uppercase()) {
         return false;
     }
@@ -1442,7 +1442,7 @@ mod tests {
 
     fn sample_source() -> &'static str {
         "RocksDB compaction is a scheduling problem under heavy write bursts. \
-         Marc Brooker observed: \u{201C}Compaction isn\u{2019}t free \u{2014} every background merge \
+         Jane Doe observed: \u{201C}Compaction isn\u{2019}t free \u{2014} every background merge \
          competes with foreground reads.\u{201D} In production benchmarks, p99 latency fell from \
          41 ms to 9 ms at 50,000 writes/s while space amplification stayed below 1.15x."
     }
@@ -1457,7 +1457,7 @@ mod tests {
                 text:
                     "Compaction isn't free - every background merge competes with foreground reads."
                         .into(),
-                by: "Marc Brooker".into(),
+                by: "Jane Doe".into(),
                 why: "important".into(),
             }],
             figures: vec![0],
@@ -1466,7 +1466,7 @@ mod tests {
 
     fn valid_condensed_doc() -> &'static str {
         "# RocksDB Compaction Under Load\n\n\
-         *BROOKER · Marc Brooker · 2026-12-04 · condensed from 7 pages*\n\n\
+         *DOE · Jane Doe · 2026-12-04 · condensed from 7 pages*\n\n\
          ## Key points\n\n\
          - Production p99 latency fell from 41 ms to 9 ms at 50,000 writes/s.\n\
          - RocksDB space amplification stayed below 1.15x during heavy bursts.\n\
@@ -1475,14 +1475,14 @@ mod tests {
          RocksDB treats compaction as a scheduling problem during write bursts. \
          ![Compaction throughput chart](fig:0)\n\n\
          > \"Compaction isn't free — every background merge competes with foreground reads.\"\n\
-         > — Marc Brooker\n\n\
+         > — Jane Doe\n\n\
          ```svg\n\
          <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 900 240\">\n\
            <rect x=\"20\" y=\"20\" width=\"860\" height=\"200\" fill=\"white\" stroke=\"black\" stroke-width=\"3\"/>\n\
            <text x=\"60\" y=\"120\" font-size=\"24\">Memtable -&gt; SSTable</text>\n\
          </svg>\n\
          ```\n\n\
-         Source: https://brooker.co.za/blog/2026/12/04/compaction.html"
+         Source: https://blog.example.com/blog/2026/12/04/compaction.html"
     }
 
     #[test]
@@ -1508,12 +1508,12 @@ mod tests {
             quotes: vec![
                 ExtractedQuote {
                     text: "\"Compaction isn't free - every background merge   competes\nwith foreground reads.\"".into(),
-                    by: "Marc Brooker".into(),
+                    by: "Jane Doe".into(),
                     why: "important".into(),
                 },
                 ExtractedQuote {
                     text: "Compaction is completely free on NVMe drives.".into(),
-                    by: "Marc Brooker".into(),
+                    by: "Jane Doe".into(),
                     why: "fabricated".into(),
                 },
             ],
@@ -1575,10 +1575,10 @@ mod tests {
         );
 
         // 3. Missing extracted quote completely
-        let missing_quote = "# Title\n\n*BROOKER · condensed from 7 pages*\n\n## Key points\n\n\
+        let missing_quote = "# Title\n\n*DOE · condensed from 7 pages*\n\n## Key points\n\n\
             - Production p99 latency fell from 41 ms to 9 ms at 50,000 writes/s.\n\
             - RocksDB space amplification stayed below 1.15x.\n\n\
-            Source: https://brooker.co.za/blog";
+            Source: https://blog.example.com/blog";
         let f_miss = verify_condensed(
             missing_quote,
             sample_source(),
@@ -1595,7 +1595,7 @@ mod tests {
         );
 
         // 4. Extracted quote present verbatim, but speaker attribution omitted
-        let no_attr = valid_condensed_doc().replace("Marc Brooker", "Anonymous");
+        let no_attr = valid_condensed_doc().replace("Jane Doe", "Anonymous");
         let f_attr = verify_condensed(&no_attr, sample_source(), &sample_extraction(), 1, 4, 3);
         assert!(
             f_attr

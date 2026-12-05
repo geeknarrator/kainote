@@ -2,7 +2,7 @@
   "data": [
     {
       "id": "18202",
-      "author_id": "u_marc",
+      "author_id": "u_jane",
       "conversation_id": "18201",
       "created_at": "2026-12-03T18:02:00.000Z",
       "text": "2/2 Tiered compaction with bounded L0 fanout cut p99 read stalls from 38 ms to 7 ms &amp; kept write amp under 4.2x: https://t.co/lsm2026 https://t.co/pic18202",
@@ -10,13 +10,13 @@
         "urls": [
           {
             "url": "https://t.co/lsm2026",
-            "expanded_url": "https://brooker.co.za/blog/2026/12/tiered-lsm.html?utm_source=x",
-            "unwound_url": "https://brooker.co.za/blog/2026/12/tiered-lsm.html",
-            "display_url": "brooker.co.za/blog/2026/12/tiered-lsm.html"
+            "expanded_url": "https://blog.example.com/blog/2026/12/tiered-lsm.html?utm_source=x",
+            "unwound_url": "https://blog.example.com/blog/2026/12/tiered-lsm.html",
+            "display_url": "blog.example.com/blog/2026/12/tiered-lsm.html"
           },
           {
             "url": "https://t.co/pic18202",
-            "expanded_url": "https://x.com/MarcJBrooker/status/18202/photo/1",
+            "expanded_url": "https://x.com/janedoe_writes/status/18202/photo/1",
             "display_url": "pic.x.com/pic18202"
           }
         ]
@@ -33,14 +33,14 @@
     },
     {
       "id": "18201",
-      "author_id": "u_marc",
+      "author_id": "u_jane",
       "conversation_id": "18201",
       "created_at": "2026-12-03T18:00:00.000Z",
       "text": "1/2 Notes on scheduling LSM compaction when NVMe read queues saturate during bursty point lookups."
     },
     {
       "id": "18203",
-      "author_id": "u_phil",
+      "author_id": "u_john",
       "conversation_id": "18203",
       "created_at": "2026-12-03T15:30:00.000Z",
       "text": "Why deterministic simulation testing catches distributed consensus bugs faster than cluster chaos runs…",
@@ -50,9 +50,9 @@
           "urls": [
             {
               "url": "https://t.co/dst2026",
-              "expanded_url": "https://notes.eatonphil.com/2026-dst-storage.html",
-              "unwound_url": "https://notes.eatonphil.com/2026-dst-storage.html",
-              "display_url": "notes.eatonphil.com/2026-dst-storage.html"
+              "expanded_url": "https://notes.example.org/2026-dst-storage.html",
+              "unwound_url": "https://notes.example.org/2026-dst-storage.html",
+              "display_url": "notes.example.org/2026-dst-storage.html"
             }
           ]
         }
@@ -62,14 +62,14 @@
   "includes": {
     "users": [
       {
-        "id": "u_marc",
-        "name": "Marc Brooker",
-        "username": "MarcJBrooker"
+        "id": "u_jane",
+        "name": "Jane Doe",
+        "username": "janedoe_writes"
       },
       {
-        "id": "u_phil",
-        "name": "Phil Eaton",
-        "username": "eatonphil"
+        "id": "u_john",
+        "name": "John Roe",
+        "username": "johnroe_notes"
       }
     ],
     "media": [

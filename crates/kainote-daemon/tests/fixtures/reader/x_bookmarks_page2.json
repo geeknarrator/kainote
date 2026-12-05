@@ -10,12 +10,12 @@
         "urls": [
           {
             "url": "https://t.co/quote18150",
-            "expanded_url": "https://x.com/kleppmann/status/18150",
-            "display_url": "x.com/kleppmann/status/18150"
+            "expanded_url": "https://x.com/sam_placeholder/status/18150",
+            "display_url": "x.com/sam_placeholder/status/18150"
           },
           {
             "url": "https://t.co/vid18190",
-            "expanded_url": "https://x.com/danluu/status/18190/video/1",
+            "expanded_url": "https://x.com/alexpoe_dev/status/18190/video/1",
             "display_url": "pic.x.com/vid18190"
           }
         ]
@@ -42,13 +42,13 @@
     "users": [
       {
         "id": "u_dan",
-        "name": "Dan Luu",
-        "username": "danluu"
+        "name": "Alex Poe",
+        "username": "alexpoe_dev"
       },
       {
         "id": "u_martin",
-        "name": "Martin Kleppmann",
-        "username": "kleppmann"
+        "name": "Sam Placeholder",
+        "username": "sam_placeholder"
       },
       {
         "id": "u_simon",
@@ -67,9 +67,9 @@
           "urls": [
             {
               "url": "https://t.co/crdt2026",
-              "expanded_url": "https://martin.kleppmann.com/2026/12/crdt-b-trees.html",
-              "unwound_url": "https://martin.kleppmann.com/2026/12/crdt-b-trees.html",
-              "display_url": "martin.kleppmann.com/2026/12/crdt-b-trees.html"
+              "expanded_url": "https://sam.example.net/2026/12/crdt-b-trees.html",
+              "unwound_url": "https://sam.example.net/2026/12/crdt-b-trees.html",
+              "display_url": "sam.example.net/2026/12/crdt-b-trees.html"
             }
           ]
         },

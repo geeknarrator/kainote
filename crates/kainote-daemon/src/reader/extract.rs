@@ -18,7 +18,7 @@ pub struct MediaRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candidate {
     pub key: String,    // "x:<tweet id>", "url:<canonical url>", "arxiv:<id>"
-    pub source: String, // badge: "X BOOKMARK", "BROOKER", "ARXIV", "SEARCH", etc.
+    pub source: String, // badge: "X BOOKMARK", "DOE", "ARXIV", "SEARCH", etc.
     pub url: Option<String>,
     pub title: Option<String>,
     pub author: Option<String>,
@@ -1786,10 +1786,10 @@ mod tests {
     fn canonicalizes_urls_strips_tracking_and_prefers_canonical_hint() {
         assert_eq!(
             canonicalize_url(
-                "HTTPS://Brooker.co.za:443/blog/2026/lsm/?utm_source=x&b=2&ref=rss&a=1#compaction",
+                "HTTPS://Blog.Example.com:443/blog/2026/lsm/?utm_source=x&b=2&ref=rss&a=1#compaction",
                 None
             ),
-            "https://brooker.co.za/blog/2026/lsm?a=1&b=2"
+            "https://blog.example.com/blog/2026/lsm?a=1&b=2"
         );
         assert_eq!(
             canonicalize_url(
@@ -1800,25 +1800,25 @@ mod tests {
         );
         assert_eq!(
             canonicalize_url(
-                "https://x.com/MarcJBrooker/status/19001/?s=20&t=xyz123",
+                "https://x.com/janedoe_writes/status/19001/?s=20&t=xyz123",
                 None
             ),
-            "https://x.com/MarcJBrooker/status/19001"
+            "https://x.com/janedoe_writes/status/19001"
         );
         // Root-relative and absolute `<link rel="canonical">` hints override raw URL.
         assert_eq!(
             canonicalize_url(
-                "https://notes.eatonphil.com/2026-lsm-draft.html?utm_medium=social",
+                "https://notes.example.org/2026-lsm-draft.html?utm_medium=social",
                 Some("/2026-lsm.html")
             ),
-            "https://notes.eatonphil.com/2026-lsm.html"
+            "https://notes.example.org/2026-lsm.html"
         );
         assert_eq!(
             canonicalize_url(
                 "https://mirror.example.org/repost/lsm",
-                Some("https://brooker.co.za/blog/2026/lsm.html/")
+                Some("https://blog.example.com/blog/2026/lsm.html/")
             ),
-            "https://brooker.co.za/blog/2026/lsm.html"
+            "https://blog.example.com/blog/2026/lsm.html"
         );
     }
 
@@ -1827,25 +1827,25 @@ mod tests {
         assert!(is_shortener_url("https://t.co/AbCdEf123"));
         assert!(is_shortener_url("https://bit.ly/3xyz"));
         assert!(is_shortener_url("https://tinyurl.com/abc"));
-        assert!(!is_shortener_url("https://brooker.co.za/blog/lsm.html"));
+        assert!(!is_shortener_url("https://blog.example.com/blog/lsm.html"));
 
         let resolved = resolve_short_url_with("https://t.co/AbCdEf123", |u| {
             assert_eq!(u, "https://t.co/AbCdEf123");
-            Some("https://brooker.co.za/blog/2026/lsm.html?utm_source=twitter".into())
+            Some("https://blog.example.com/blog/2026/lsm.html?utm_source=twitter".into())
         });
         assert_eq!(
             canonicalize_url(&resolved, None),
-            "https://brooker.co.za/blog/2026/lsm.html"
+            "https://blog.example.com/blog/2026/lsm.html"
         );
 
         // Non-shortener URL never invokes resolver or network.
-        let untouched = resolve_short_url_with("https://brooker.co.za/blog/lsm.html", |_| {
+        let untouched = resolve_short_url_with("https://blog.example.com/blog/lsm.html", |_| {
             panic!("resolver should not be called for non-shortener URLs");
         });
-        assert_eq!(untouched, "https://brooker.co.za/blog/lsm.html");
+        assert_eq!(untouched, "https://blog.example.com/blog/lsm.html");
         assert_eq!(
-            resolve_short_url("https://brooker.co.za/blog/lsm.html"),
-            "https://brooker.co.za/blog/lsm.html"
+            resolve_short_url("https://blog.example.com/blog/lsm.html"),
+            "https://blog.example.com/blog/lsm.html"
         );
         assert!(fetch_url_as_markdown("file:///etc/passwd").is_err());
     }
@@ -1854,16 +1854,16 @@ mod tests {
     fn dedupe_merges_bookmark_and_rss_and_skips_seen_candidates() {
         let mut state = ReaderStateFile::default();
         state.mark_seen(
-            "url:https://brooker.co.za/blog/already-read.html".into(),
+            "url:https://blog.example.com/blog/already-read.html".into(),
             1_750_000_000,
         );
 
         let seen_rss = Candidate {
-            key: "url:https://brooker.co.za/blog/already-read.html?utm_source=rss".into(),
-            source: "MARC BROOKER".into(),
-            url: Some("https://brooker.co.za/blog/already-read.html?utm_source=rss".into()),
+            key: "url:https://blog.example.com/blog/already-read.html?utm_source=rss".into(),
+            source: "JANE DOE".into(),
+            url: Some("https://blog.example.com/blog/already-read.html?utm_source=rss".into()),
             title: Some("Already Read".into()),
-            author: Some("Marc Brooker".into()),
+            author: Some("Jane Doe".into()),
             published: None,
             text: "Old post".into(),
             links: vec![],
@@ -1874,9 +1874,9 @@ mod tests {
         let bookmark = Candidate {
             key: "x:99887766".into(),
             source: "X BOOKMARK".into(),
-            url: Some("https://x.com/MarcJBrooker/status/99887766?s=20".into()),
+            url: Some("https://x.com/janedoe_writes/status/99887766?s=20".into()),
             title: None,
-            author: Some("@MarcJBrooker".into()),
+            author: Some("@janedoe_writes".into()),
             published: Some("2026-11-30".into()),
             text: "Deep dive on tiered compaction latency.".into(),
             links: vec!["https://t.co/lsm2026".into()],
@@ -1885,16 +1885,16 @@ mod tests {
         };
 
         let rss_same = Candidate {
-            key: "url:https://brooker.co.za/blog/2026/lsm.html?ref=rss#top".into(),
-            source: "MARC BROOKER".into(),
-            url: Some("https://brooker.co.za/blog/2026/lsm.html?ref=rss#top".into()),
+            key: "url:https://blog.example.com/blog/2026/lsm.html?ref=rss#top".into(),
+            source: "JANE DOE".into(),
+            url: Some("https://blog.example.com/blog/2026/lsm.html?ref=rss#top".into()),
             title: Some("Tiered Compaction Under Tail LatencySLO".into()),
-            author: Some("Marc Brooker".into()),
+            author: Some("Jane Doe".into()),
             published: Some("2026-11-30".into()),
             text: "Full RSS summary body with concrete numbers.".into(),
-            links: vec!["https://brooker.co.za/blog/2026/lsm.html".into()],
+            links: vec!["https://blog.example.com/blog/2026/lsm.html".into()],
             media: vec![MediaRef {
-                url: "https://brooker.co.za/img/lsm.png".into(),
+                url: "https://blog.example.com/img/lsm.png".into(),
                 alt: Some("Compaction diagram".into()),
                 width: Some(800),
                 height: Some(450),
@@ -1904,7 +1904,7 @@ mod tests {
 
         let deduped = dedupe_candidates_with(vec![seen_rss, bookmark, rss_same], &state, |short| {
             if short == "https://t.co/lsm2026" {
-                Some("https://brooker.co.za/blog/2026/lsm.html?utm_source=x".into())
+                Some("https://blog.example.com/blog/2026/lsm.html?utm_source=x".into())
             } else {
                 None
             }
@@ -1916,7 +1916,7 @@ mod tests {
         assert_eq!(merged.source, "X BOOKMARK");
         assert_eq!(
             merged.url.as_deref(),
-            Some("https://brooker.co.za/blog/2026/lsm.html")
+            Some("https://blog.example.com/blog/2026/lsm.html")
         );
         assert_eq!(
             merged.title.as_deref(),
@@ -1924,7 +1924,7 @@ mod tests {
         );
         assert!(merged
             .text
-            .contains("> Bookmarked: @MarcJBrooker — Deep dive on tiered compaction latency."));
+            .contains("> Bookmarked: @janedoe_writes — Deep dive on tiered compaction latency."));
         assert!(merged
             .text
             .contains("Full RSS summary body with concrete numbers."));
@@ -1939,7 +1939,7 @@ mod tests {
     fn extracts_fixture_removing_all_boilerplate_while_preserving_author_words_math_and_figures() {
         let article = extract_readable_html(
             ARTICLE_FIXTURE,
-            Some("https://brooker.co.za/blog/2026/lsm-draft?utm_source=rss"),
+            Some("https://blog.example.com/blog/2026/lsm-draft?utm_source=rss"),
         );
 
         assert_eq!(
@@ -1948,9 +1948,9 @@ mod tests {
         );
         assert_eq!(
             article.canonical_url.as_deref(),
-            Some("https://brooker.co.za/blog/2026/lsm-compaction")
+            Some("https://blog.example.com/blog/2026/lsm-compaction")
         );
-        assert_eq!(article.author.as_deref(), Some("Marc Brooker"));
+        assert_eq!(article.author.as_deref(), Some("Jane Doe"));
         assert_eq!(article.published.as_deref(), Some("2026-11-28T09:00:00Z"));
 
         // Content figure survives at fig:0 with <figcaption> text (not duplicated), 1x1 ad pixel dropped.
@@ -1958,7 +1958,7 @@ mod tests {
         assert_eq!(
             article.media[0],
             MediaRef {
-                url: "https://brooker.co.za/img/lsm_compaction.png".into(),
+                url: "https://blog.example.com/img/lsm_compaction.png".into(),
                 alt: Some("LSM tree levels".into()),
                 width: Some(800),
                 height: Some(450),

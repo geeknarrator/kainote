@@ -571,19 +571,19 @@ mod tests {
 
     #[test]
     fn formats_clean_uppercase_source_badges_within_14_chars() {
-        assert_eq!(source_badge_from_name("Marc Brooker"), "MARC BROOKER");
+        assert_eq!(source_badge_from_name("Jane Doe"), "JANE DOE");
         assert_eq!(
-            source_badge_from_name("Phil Eaton (Notes on DBs & Systems)"),
-            "PHIL EATON"
+            source_badge_from_name("John Roe (Notes on DBs & Systems)"),
+            "JOHN ROE"
         );
-        assert_eq!(source_badge_from_name("Martin Kleppmann"), "KLEPPMANN");
+        assert_eq!(source_badge_from_name("Sam Placeholder"), "PLACEHOLDER");
         assert_eq!(source_badge_from_name("Lil'Log (AI Research)"), "LIL'LOG");
         assert_eq!(source_badge_from_name("   "), "RSS");
 
         for sample in [
-            "Marc Brooker",
-            "Phil Eaton (Notes on DBs & Systems)",
-            "Martin Kleppmann",
+            "Jane Doe",
+            "John Roe (Notes on DBs & Systems)",
+            "Sam Placeholder",
             "Distributed Systems Engineering Journal",
         ] {
             let badge = source_badge_from_name(sample);
@@ -596,34 +596,34 @@ mod tests {
     fn parses_rss_and_atom_fixtures_resolves_links_and_enforces_limit() {
         let rss_all = parse_rss_or_atom_xml(
             RSS_FIXTURE,
-            "Marc Brooker",
-            "https://brooker.co.za/blog/rss.xml",
+            "Jane Doe",
+            "https://blog.example.com/blog/rss.xml",
             10,
         )
         .unwrap();
         assert_eq!(rss_all.len(), 3);
-        assert_eq!(rss_all[0].source, "MARC BROOKER");
+        assert_eq!(rss_all[0].source, "JANE DOE");
         assert_eq!(
             rss_all[0].key,
-            "url:https://brooker.co.za/blog/2026/11/lsm-compaction.html"
+            "url:https://blog.example.com/blog/2026/11/lsm-compaction.html"
         );
         assert_eq!(
             rss_all[0].url.as_deref(),
-            Some("https://brooker.co.za/blog/2026/11/lsm-compaction.html")
+            Some("https://blog.example.com/blog/2026/11/lsm-compaction.html")
         );
-        assert_eq!(rss_all[0].author.as_deref(), Some("Marc Brooker"));
+        assert_eq!(rss_all[0].author.as_deref(), Some("Jane Doe"));
         assert!(rss_all[0].published.is_some());
         assert!(rss_all[0].text.contains("write amplification"));
         assert_eq!(rss_all[0].media.len(), 1);
         assert_eq!(
             rss_all[0].media[0].url,
-            "https://brooker.co.za/blog/img/compaction_tiers.png"
+            "https://blog.example.com/blog/img/compaction_tiers.png"
         );
 
         let rss_limited = parse_rss_or_atom_xml(
             RSS_FIXTURE,
-            "Marc Brooker",
-            "https://brooker.co.za/blog/rss.xml",
+            "Jane Doe",
+            "https://blog.example.com/blog/rss.xml",
             2,
         )
         .unwrap();
@@ -631,31 +631,31 @@ mod tests {
 
         let atom_all = parse_rss_or_atom_xml(
             ATOM_FIXTURE,
-            "Phil Eaton (Notes on DBs & Systems)",
-            "https://notes.eatonphil.com/atom.xml",
+            "John Roe (Notes on DBs & Systems)",
+            "https://notes.example.org/atom.xml",
             10,
         )
         .unwrap();
         assert_eq!(atom_all.len(), 2);
-        assert_eq!(atom_all[0].source, "PHIL EATON");
+        assert_eq!(atom_all[0].source, "JOHN ROE");
         assert_eq!(
             atom_all[0].url.as_deref(),
-            Some("https://notes.eatonphil.com/2026-wal-group-commit.html")
+            Some("https://notes.example.org/2026-wal-group-commit.html")
         );
-        assert_eq!(atom_all[0].author.as_deref(), Some("Phil Eaton"));
+        assert_eq!(atom_all[0].author.as_deref(), Some("John Roe"));
         assert!(atom_all[0].text.contains("group commit"));
 
         let atom_limited = parse_rss_or_atom_xml(
             ATOM_FIXTURE,
-            "Phil Eaton (Notes on DBs & Systems)",
-            "https://notes.eatonphil.com/atom.xml",
+            "John Roe (Notes on DBs & Systems)",
+            "https://notes.example.org/atom.xml",
             1,
         )
         .unwrap();
         assert_eq!(atom_limited.len(), 1);
 
         assert!(
-            collect_rss("Marc Brooker", "https://brooker.co.za/blog/rss.xml", 0)
+            collect_rss("Jane Doe", "https://blog.example.com/blog/rss.xml", 0)
                 .unwrap()
                 .is_empty()
         );
@@ -680,7 +680,10 @@ mod tests {
             extract_arxiv_id("cs/0601001v1"),
             Some("cs/0601001v1".into())
         );
-        assert_eq!(extract_arxiv_id("https://brooker.co.za/blog/rss.xml"), None);
+        assert_eq!(
+            extract_arxiv_id("https://blog.example.com/blog/rss.xml"),
+            None
+        );
 
         let cands = parse_arxiv_atom_xml(ARXIV_FIXTURE, 2).unwrap();
         assert_eq!(cands.len(), 2);
@@ -695,7 +698,7 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("Learned Compaction Scheduling"));
-        assert!(cands[0].author.as_deref().unwrap().contains("Ada Lovelace"));
+        assert!(cands[0].author.as_deref().unwrap().contains("Ada Example"));
         assert!(cands[0].text.contains("tail read latency"));
 
         let all_three = parse_arxiv_atom_xml(ARXIV_FIXTURE, 10).unwrap();
@@ -753,7 +756,7 @@ mod tests {
                 Ok(r#"```json
 [
   {
-    "url": "https://brooker.co.za/blog/2026/lsm.html?utm_source=x#top",
+    "url": "https://blog.example.com/blog/2026/lsm.html?utm_source=x#top",
     "title": "Compaction Scheduling Under Load",
     "why": "Primary benchmark data on tiered vs leveled LSM compaction"
   },
@@ -763,7 +766,7 @@ mod tests {
     "why": "Should be ignored"
   },
   {
-    "url": "https://notes.eatonphil.com/wal.html",
+    "url": "https://notes.example.org/wal.html",
     "title": "Write-Ahead Log Internals",
     "why": "Concrete Rust implementation of group commit"
   },
@@ -795,12 +798,12 @@ mod tests {
         assert_eq!(candidates.len(), 2);
         assert_eq!(
             candidates[0].key,
-            "url:https://brooker.co.za/blog/2026/lsm.html"
+            "url:https://blog.example.com/blog/2026/lsm.html"
         );
         assert_eq!(candidates[0].source, "SEARCH");
         assert_eq!(
             candidates[0].url.as_deref(),
-            Some("https://brooker.co.za/blog/2026/lsm.html")
+            Some("https://blog.example.com/blog/2026/lsm.html")
         );
         assert_eq!(
             candidates[0].title.as_deref(),
@@ -811,9 +814,6 @@ mod tests {
             "Primary benchmark data on tiered vs leveled LSM compaction"
         );
         assert!(!candidates[0].skip_triage);
-        assert_eq!(
-            candidates[1].key,
-            "url:https://notes.eatonphil.com/wal.html"
-        );
+        assert_eq!(candidates[1].key, "url:https://notes.example.org/wal.html");
     }
 }

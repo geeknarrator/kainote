@@ -374,11 +374,11 @@ mod tests {
         let mut cfg = AppConfig::load_or_create(&tmp).unwrap();
         cfg.reader.sources = vec![ReaderSourceConfig {
             kind: ReaderSourceKind::Rss,
-            name: Some("Marc Brooker".into()),
+            name: Some("Jane Doe".into()),
             every: Some("6h".into()),
             limit: Some(4),
             enabled: true,
-            url: Some("https://brooker.co.za/blog/rss.xml".into()),
+            url: Some("https://blog.example.com/blog/rss.xml".into()),
             categories: Vec::new(),
             query: None,
             mode: None,
@@ -391,14 +391,14 @@ mod tests {
         state
             .last_error
             .insert(sid, "HTTP 503 Service Unavailable".into());
-        state.mark_seen("url:https://brooker.co.za/blog/p1".into(), 1_700_000_000);
+        state.mark_seen("url:https://blog.example.com/blog/p1".into(), 1_700_000_000);
         state.record_outcome(
-            "Bounded Compaction (MARC BROOKER) -> kept_original (3 pages) — 3 pages <= rewrite_over_pages (5)".into(),
+            "Bounded Compaction (JANE DOE) -> kept_original (3 pages) — 3 pages <= rewrite_over_pages (5)".into(),
         );
         state.save(&tmp).unwrap();
 
         let status = format_reader_status(&tmp).unwrap();
-        assert!(status.contains("Marc Brooker"));
+        assert!(status.contains("Jane Doe"));
         assert!(status.contains("seen items:         1"));
         assert!(status.contains("HTTP 503 Service Unavailable"));
         assert!(status.contains("Bounded Compaction"));
