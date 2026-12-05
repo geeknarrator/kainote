@@ -48,9 +48,6 @@ const INBOX_AUTO_SYNC_SECS: u64 = 8;
 const PEN_QUIET_BEFORE_POLL_MS: u64 = 750;
 /// Optimal EPDC pen-ink interval (~35 Hz) keeps active i.MX6 LUT slots (~4/16) completely collision-free.
 const INK_FLUSH_INTERVAL_MS: u64 = 28;
-/// The live highlighter uses a grayscale update (~230 ms per update), so its updates are batched
-/// more coarsely. Batching avoids a queue of overlapping updates that would lag behind the pen.
-const HIGHLIGHTER_FLUSH_INTERVAL_MS: u64 = 120;
 const AUTOSAVE_DEBOUNCE_MS: u64 = 1200;
 const AUTOSAVE_ERR_BACKOFF_SECS: u64 = 8;
 const OFFLINE_REPLAY_INTERVAL_SECS: u64 = 12;
@@ -280,7 +277,7 @@ impl InkSurface {
                     author_is_ai: false,
                 });
                 let dirty =
-                    draw_stroke_segment(canvas, tool, width * zoom, screen_pt, screen_pt, Some(vp));
+                    draw_live_segment(canvas, tool, width * zoom, screen_pt, screen_pt, Some(vp));
                 (dirty, None)
             }
             _ => (Rect::new(0, 0, 0, 0), None),
@@ -330,7 +327,7 @@ impl InkSurface {
                         y: cam_y + sy / zoom,
                         pressure,
                     };
-                    let dirty = draw_stroke_segment(
+                    let dirty = draw_live_segment(
                         canvas,
                         stroke.tool,
                         stroke.width * zoom,
@@ -856,6 +853,38 @@ impl App {
         }
     }
 
+    /// Redraws `region` of the drawing area from the document and its strokes, so a finished
+    /// highlighter stroke replaces its dotted preview with the real gray. Returns the area drawn.
+    fn repaint_ink_region(&mut self, region: Rect) -> Rect {
+        let canvas = &mut self.canvas;
+        let clip = match &self.screen {
+            Screen::Reader(r) => {
+                let clip = clamp_rect_to(region, r.viewport());
+                if !clip.is_empty() {
+                    paint_reader_region(canvas, r, clip);
+                }
+                clip
+            }
+            Screen::Sketchpad(s) => {
+                let clip = clamp_rect_to(region, s.viewport());
+                if !clip.is_empty() {
+                    paint_sketch_region(canvas, s, clip);
+                }
+                clip
+            }
+            Screen::App(a) => {
+                let clip = clamp_rect_to(region, a.viewport());
+                if !clip.is_empty() {
+                    paint_app_region(canvas, a, clip);
+                }
+                clip
+            }
+            Screen::Inbox => Rect::new(0, 0, 0, 0),
+        };
+        canvas.take_dirty();
+        clip
+    }
+
     pub fn run(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
         self.init(backend)?;
         let mut events = Vec::with_capacity(64);
@@ -898,24 +927,16 @@ impl App {
                 break;
             }
 
-            let stroke_tool = trace.as_ref().map(|t| t.tool);
-            // Pen and pencil ink goes out as fast black-and-white updates. The highlighter is a
-            // light gray that a black-and-white update can't show, so it uses a grayscale one.
-            let (ink_mode, ink_interval_ms) = if stroke_tool == Some(ToolKind::Highlighter) {
-                (RefreshMode::FastUi, HIGHLIGHTER_FLUSH_INTERVAL_MS)
-            } else {
-                (RefreshMode::FastInk, INK_FLUSH_INTERVAL_MS)
-            };
-
-            // Flush at once on the first segment and on pen-up, otherwise every `ink_interval_ms`.
+            // Live ink goes out as fast black-and-white updates: at once on the first segment and
+            // on pen-up, otherwise every INK_FLUSH_INTERVAL_MS.
             if !pending_ink_dirty.is_empty()
                 && (pen_started
                     || pen_lifted
-                    || last_ink_flush.elapsed() >= Duration::from_millis(ink_interval_ms))
+                    || last_ink_flush.elapsed() >= Duration::from_millis(INK_FLUSH_INTERVAL_MS))
             {
                 self.canvas.take_dirty();
                 let t0 = Instant::now();
-                backend.present(&self.canvas, pending_ink_dirty, ink_mode)?;
+                backend.present(&self.canvas, pending_ink_dirty, RefreshMode::FastInk)?;
                 if let Some(t) = &mut trace {
                     t.record_present(t0.elapsed());
                 }
@@ -925,10 +946,18 @@ impl App {
 
             if pen_lifted && self.active_ink_tool().is_none() {
                 if let Some(t) = trace.take() {
-                    // Pencil grays were shown in black and white while drawing; show the real
-                    // tones now. (The highlighter was already drawn with grayscale updates.)
-                    if t.tool == ToolKind::Pencil && !t.dirty.is_empty() {
-                        backend.present(&self.canvas, t.dirty, RefreshMode::FastUi)?;
+                    // One grayscale update per stroke, after the pen is lifted: pencil grays
+                    // were shown in black and white while drawing, and the highlighter's dotted
+                    // preview is replaced by its real tint.
+                    let gray_area = match t.tool {
+                        ToolKind::Pencil => t.dirty,
+                        ToolKind::Highlighter if !t.dirty.is_empty() => {
+                            self.repaint_ink_region(t.dirty)
+                        }
+                        _ => Rect::new(0, 0, 0, 0),
+                    };
+                    if !gray_area.is_empty() {
+                        backend.present(&self.canvas, gray_area, RefreshMode::FastUi)?;
                     }
                     t.log();
                 }
@@ -1009,7 +1038,7 @@ impl App {
 
             // Kernel poll() wakeup (<0.2ms latency on pen/touch/button, 0% idle CPU!).
             let wait_ms = if !pending_ink_dirty.is_empty() {
-                ink_interval_ms
+                INK_FLUSH_INTERVAL_MS
                     .saturating_sub(last_ink_flush.elapsed().as_millis() as u64)
                     .max(1) as i32
             } else if actively_drawing {
@@ -2661,31 +2690,10 @@ impl App {
                                 let (doc_x, doc_y) = r.screen_to_doc(x, y);
                                 if let Some(doc_patch) = erase_near(r, doc_x, doc_y) {
                                     mark_reader_dirty(r, &self.journal);
-                                    let pidx = r.page_idx;
                                     let screen_patch = r.doc_rect_to_screen(doc_patch);
                                     let clamped = clamp_rect_to(screen_patch, vp);
                                     if !clamped.is_empty() {
-                                        if let Some(bg) = r.page_cache.get(&pidx) {
-                                            self.canvas.blit_zoomed_region(
-                                                bg, clamped, r.zoom, r.pan_x, r.pan_y, true,
-                                            );
-                                        } else {
-                                            self.canvas.fill_rect(clamped, 255);
-                                        }
-                                        for s in r.strokes.iter().filter(|s| s.page == pidx) {
-                                            if s.bounds().is_some_and(|b| {
-                                                rects_intersect(r.doc_rect_to_screen(b), clamped)
-                                            }) {
-                                                replay_stroke_zoomed(
-                                                    &mut self.canvas,
-                                                    s,
-                                                    r.zoom,
-                                                    r.pan_x,
-                                                    r.pan_y,
-                                                    Some(clamped),
-                                                );
-                                            }
-                                        }
+                                        paint_reader_region(&mut self.canvas, r, clamped);
                                         self.canvas.take_dirty();
                                         // Best-effort fast partial repaint of erased Reader region.
                                         let _ = backend.present(
@@ -2716,7 +2724,7 @@ impl App {
                                     timestamp_ms: now_ms(),
                                     author_is_ai: false,
                                 };
-                                let dirty = draw_stroke_segment(
+                                let dirty = draw_live_segment(
                                     &mut self.canvas,
                                     tool,
                                     width * r.zoom,
@@ -2841,31 +2849,10 @@ impl App {
                         let (doc_x, doc_y) = r.screen_to_doc(x, y);
                         if let Some(doc_patch) = erase_near(r, doc_x, doc_y) {
                             mark_reader_dirty(r, &self.journal);
-                            let pidx = r.page_idx;
                             let screen_patch = r.doc_rect_to_screen(doc_patch);
                             let clamped = clamp_rect_to(screen_patch, vp);
                             if !clamped.is_empty() {
-                                if let Some(bg) = r.page_cache.get(&pidx) {
-                                    self.canvas.blit_zoomed_region(
-                                        bg, clamped, r.zoom, r.pan_x, r.pan_y, true,
-                                    );
-                                } else {
-                                    self.canvas.fill_rect(clamped, 255);
-                                }
-                                for s in r.strokes.iter().filter(|s| s.page == pidx) {
-                                    if s.bounds().is_some_and(|b| {
-                                        rects_intersect(r.doc_rect_to_screen(b), clamped)
-                                    }) {
-                                        replay_stroke_zoomed(
-                                            &mut self.canvas,
-                                            s,
-                                            r.zoom,
-                                            r.pan_x,
-                                            r.pan_y,
-                                            Some(clamped),
-                                        );
-                                    }
-                                }
+                                paint_reader_region(&mut self.canvas, r, clamped);
                                 self.canvas.take_dirty();
                                 // Best-effort fast partial repaint of erased Reader region.
                                 let _ = backend.present(&self.canvas, clamped, RefreshMode::FastUi);
@@ -2892,7 +2879,7 @@ impl App {
                                     y: pan_y + y / zoom,
                                     pressure,
                                 };
-                                let dirty = draw_stroke_segment(
+                                let dirty = draw_live_segment(
                                     &mut self.canvas,
                                     stroke.tool,
                                     stroke.width * zoom,
@@ -3068,31 +3055,10 @@ impl App {
                     let (doc_x, doc_y) = r.screen_to_doc(x, y);
                     if let Some(doc_patch) = erase_near(r, doc_x, doc_y) {
                         mark_reader_dirty(r, &self.journal);
-                        let pidx = r.page_idx;
                         let screen_patch = r.doc_rect_to_screen(doc_patch);
                         let clamped = clamp_rect_to(screen_patch, vp);
                         if !clamped.is_empty() {
-                            if let Some(bg) = r.page_cache.get(&pidx) {
-                                self.canvas.blit_zoomed_region(
-                                    bg, clamped, r.zoom, r.pan_x, r.pan_y, true,
-                                );
-                            } else {
-                                self.canvas.fill_rect(clamped, 255);
-                            }
-                            for s in r.strokes.iter().filter(|s| s.page == pidx) {
-                                if s.bounds().is_some_and(|b| {
-                                    rects_intersect(r.doc_rect_to_screen(b), clamped)
-                                }) {
-                                    replay_stroke_zoomed(
-                                        &mut self.canvas,
-                                        s,
-                                        r.zoom,
-                                        r.pan_x,
-                                        r.pan_y,
-                                        Some(clamped),
-                                    );
-                                }
-                            }
+                            paint_reader_region(&mut self.canvas, r, clamped);
                             self.canvas.take_dirty();
                             // Best-effort fast partial repaint of erased Reader region.
                             let _ = backend.present(&self.canvas, clamped, RefreshMode::FastUi);
@@ -6436,6 +6402,24 @@ fn collect_recent_unasked_cluster(r: &ReaderState) -> Vec<Stroke> {
         .collect()
 }
 
+/// Draws a segment of the stroke being drawn right now. Same as `draw_stroke_segment`, except
+/// the highlighter draws a dotted black-and-white preview that the fast pen update can show.
+/// On pen-up the stroke area is repainted with the real gray (see `App::repaint_ink_region`).
+fn draw_live_segment(
+    canvas: &mut Canvas,
+    tool: ToolKind,
+    base_width: f32,
+    p0: StrokePoint,
+    p1: StrokePoint,
+    clip: Option<Rect>,
+) -> Rect {
+    if tool == ToolKind::Highlighter {
+        canvas.draw_highlighter_preview_segment(p0.x, p0.y, p1.x, p1.y, base_width, clip)
+    } else {
+        draw_stroke_segment(canvas, tool, base_width, p0, p1, clip)
+    }
+}
+
 fn draw_stroke_segment(
     canvas: &mut Canvas,
     tool: ToolKind,
@@ -6525,9 +6509,7 @@ fn repaint_sketch_erase(
     mark_sketch_dirty(s, journal);
     let clamped = clamp_rect_to(screen_patch, vp);
     if !clamped.is_empty() {
-        draw_infinite_dot_grid(canvas, clamped, s.cam_x, s.cam_y, s.zoom);
-        s.surface
-            .render_strokes(canvas, s.cam_x, s.cam_y, s.zoom, Some(clamped));
+        paint_sketch_region(canvas, s, clamped);
         canvas.take_dirty();
         // Best-effort fast partial repaint of erased Sketchpad region.
         let _ = backend.present(canvas, clamped, RefreshMode::FastUi);
@@ -6544,13 +6526,41 @@ fn repaint_app_erase(
     a.sync_unsent_with_surface();
     let clamped = clamp_rect_to(screen_patch, vp);
     if !clamped.is_empty() {
-        canvas.fill_rect(clamped, 255);
-        a.surface
-            .render_strokes(canvas, 0.0, 0.0, 1.0, Some(clamped));
+        paint_app_region(canvas, a, clamped);
         canvas.take_dirty();
         // Best-effort fast partial repaint of erased App region.
         let _ = backend.present(canvas, clamped, RefreshMode::FastUi);
     }
+}
+
+/// Redraws the page image and the current page's strokes inside `clip` (screen pixels).
+fn paint_reader_region(canvas: &mut Canvas, r: &ReaderState, clip: Rect) {
+    let pidx = r.page_idx;
+    if let Some(bg) = r.page_cache.get(&pidx) {
+        canvas.blit_zoomed_region(bg, clip, r.zoom, r.pan_x, r.pan_y, true);
+    } else {
+        canvas.fill_rect(clip, 255);
+    }
+    for s in r.strokes.iter().filter(|s| s.page == pidx) {
+        if s.bounds()
+            .is_some_and(|b| rects_intersect(r.doc_rect_to_screen(b), clip))
+        {
+            replay_stroke_zoomed(canvas, s, r.zoom, r.pan_x, r.pan_y, Some(clip));
+        }
+    }
+}
+
+/// Redraws the dot grid and the strokes of a sketchpad inside `clip`.
+fn paint_sketch_region(canvas: &mut Canvas, s: &SketchpadState, clip: Rect) {
+    draw_infinite_dot_grid(canvas, clip, s.cam_x, s.cam_y, s.zoom);
+    s.surface
+        .render_strokes(canvas, s.cam_x, s.cam_y, s.zoom, Some(clip));
+}
+
+/// Redraws the blank page and the strokes of an extension app inside `clip`.
+fn paint_app_region(canvas: &mut Canvas, a: &AppState, clip: Rect) {
+    canvas.fill_rect(clip, 255);
+    a.surface.render_strokes(canvas, 0.0, 0.0, 1.0, Some(clip));
 }
 
 fn clamp_rect_to(a: Rect, bounds: Rect) -> Rect {
@@ -7971,16 +7981,25 @@ mod tests {
     }
 
     #[test]
-    fn highlighter_ink_uses_gray_updates_and_keeps_a_light_tint() {
+    fn highlighter_shows_a_fast_dotted_preview_then_one_gray_repaint_on_pen_up() {
         let (presented, app) = run_stroke(ToolKind::Highlighter);
-        assert!(!presented.is_empty());
+        let (last_rect, last_mode) = *presented.last().unwrap();
+        assert_eq!(last_mode, RefreshMode::FastUi, "{presented:?}");
+        assert!(presented[..presented.len() - 1]
+            .iter()
+            .all(|(_, m)| *m == RefreshMode::FastInk));
         assert!(
-            presented.iter().all(|(_, m)| *m == RefreshMode::FastUi),
-            "{presented:?}"
+            last_rect.x <= 400 && last_rect.right() >= 600,
+            "{last_rect:?}"
         );
-        // Mid-stroke paper is the light tint, not the near-black of a repeated multiply.
-        let v = app.canvas.get_pixel(500, 900);
-        assert!(v >= 150, "highlighter pixel is {v}");
+        // After the repaint the stroke is the light tint, with no black preview dots left.
+        for y in 896..905 {
+            for x in 420..580 {
+                let v = app.canvas.get_pixel(x, y);
+                assert!(v > 100, "pixel ({x},{y}) is {v}");
+            }
+        }
+        assert_eq!(app.canvas.get_pixel(501, 901), 198);
     }
 
     #[test]

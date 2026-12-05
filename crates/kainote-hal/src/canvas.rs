@@ -346,7 +346,10 @@ impl Canvas {
                         if noise < grain_threshold * edge_falloff {
                             let ux = px as u32;
                             let uy = py as u32;
-                            if self.get_pixel(ux, uy) > ink_tone {
+                            // Ink only paper-light pixels. A pixel inked once is never changed
+                            // again, so the e-ink controller never has to wait for a pixel
+                            // that is still mid-refresh (that wait is what made the pencil lag).
+                            if self.get_pixel(ux, uy) >= 128 {
                                 self.set_pixel_raw(ux, uy, ink_tone);
                             }
                         }
@@ -370,6 +373,41 @@ impl Canvas {
         diameter: f32,
         shade: u8,
         clip: Option<Rect>,
+    ) -> Rect {
+        self.map_capsule(x0, y0, x1, y1, diameter, clip, |_, _, cur| {
+            (cur > shade).then_some(shade)
+        })
+    }
+
+    /// Draws the live preview of a highlighter segment: black dots on every other pixel of every
+    /// other row (a light dotted gray). Black and white only, so it shows with the fast pen update.
+    /// Text and earlier dots are left alone, so each pixel changes at most once per stroke.
+    pub fn draw_highlighter_preview_segment(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        diameter: f32,
+        clip: Option<Rect>,
+    ) -> Rect {
+        self.map_capsule(x0, y0, x1, y1, diameter, clip, |px, py, cur| {
+            (px % 2 == 0 && py % 2 == 0 && cur >= 128).then_some(0)
+        })
+    }
+
+    /// Applies `f(x, y, current)` to every pixel within `diameter / 2` (at least 4) of the
+    /// segment, writing the value it returns. Returns the dirty rect.
+    #[allow(clippy::too_many_arguments)]
+    fn map_capsule(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        diameter: f32,
+        clip: Option<Rect>,
+        f: impl Fn(u32, u32, u8) -> Option<u8>,
     ) -> Rect {
         let radius = (diameter * 0.5).max(4.0);
         let dx = x1 - x0;
@@ -415,8 +453,8 @@ impl Canvas {
                 };
                 if d2 <= r2 {
                     let idx = row_off + px as usize;
-                    if self.pixels[idx] > shade {
-                        self.pixels[idx] = shade;
+                    if let Some(v) = f(px, py, self.pixels[idx]) {
+                        self.pixels[idx] = v;
                     }
                 }
             }
@@ -636,6 +674,33 @@ mod tests {
                 "pressure {pressure}: only {}% of the line core is inked",
                 inked * 100 / total
             );
+        }
+    }
+
+    #[test]
+    fn highlighter_preview_is_sparse_black_dots_that_skip_text_and_never_change_twice() {
+        let mut c = white(200, 60);
+        c.fill_rect(Rect::new(100, 25, 4, 10), 20);
+        c.draw_highlighter_preview_segment(20.0, 30.0, 180.0, 30.0, 26.0, None);
+        let before = c.pixels.clone();
+        c.draw_highlighter_preview_segment(20.0, 30.0, 180.0, 30.0, 26.0, None);
+        assert_eq!(c.pixels, before, "a second pass changes nothing");
+        assert_eq!(c.get_pixel(60, 30), 0);
+        assert_eq!(c.get_pixel(61, 30), 255);
+        assert_eq!(c.get_pixel(60, 31), 255);
+        assert_eq!(c.get_pixel(101, 30), 20, "text is left alone");
+    }
+
+    #[test]
+    fn pencil_never_changes_a_pixel_it_already_inked() {
+        let mut c = white(200, 60);
+        c.draw_pencil_segment(20.0, 30.0, 180.0, 30.0, 6.0, 0.2, None);
+        let light = c.pixels.clone();
+        c.draw_pencil_segment(20.0, 30.0, 180.0, 30.0, 6.0, 1.0, None);
+        for (i, (a, b)) in light.iter().zip(&c.pixels).enumerate() {
+            if *a < 255 {
+                assert_eq!(a, b, "pixel {i} was inked and then changed");
+            }
         }
     }
 }
