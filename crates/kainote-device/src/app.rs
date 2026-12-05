@@ -3538,11 +3538,15 @@ impl App {
                                 synced: true,
                             };
                             self.journal.save(&entry);
-                            self.status_msg = Some(format!(
-                                "EXPORTED {} REGION{} TO REVIEW.MD",
-                                exp.items.len(),
-                                if exp.items.len() == 1 { "" } else { "S" }
-                            ));
+                            let n = exp.items.len();
+                            self.status_msg = Some(if n == 0 {
+                                "NOTHING TO EXPORT YET".to_string()
+                            } else {
+                                format!(
+                                    "EXPORTED {n} REGION{} · AI SUMMARY ON MAC",
+                                    if n == 1 { "" } else { "S" }
+                                )
+                            });
                         }
                         Err(e) => {
                             self.online = false;

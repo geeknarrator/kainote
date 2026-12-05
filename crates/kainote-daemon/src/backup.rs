@@ -376,6 +376,14 @@ pub fn export_doc_to_vault(store: &Store, vault_dir: &Path, doc_id: &str) -> Res
                 let _ = copy_png_files_into(&candidate, &dst_crops)?;
             }
 
+            let vault_learnings = doc_vault_folder.join("LEARNINGS.md");
+            let learnings = review_dir.join("learnings.md");
+            if learnings.exists() {
+                fs::copy(&learnings, &vault_learnings)?;
+            } else if vault_learnings.exists() {
+                fs::remove_file(&vault_learnings)?;
+            }
+
             let readme_path = doc_vault_folder.join("README.md");
             atomic_write(&readme_path, out.as_bytes())?;
             Ok(readme_path)

@@ -403,6 +403,33 @@ fn precheck_auth_headers<'a>(
     None
 }
 
+/// Writes `learnings.md` in the background so the tablet's EXPORT tap returns at once.
+fn spawn_learnings(state: &ServerState, export: kainote_protocol::ReviewExport) {
+    let store = Arc::clone(&state.store);
+    let sem = Arc::clone(&state.heavy_sem);
+    let cfg = AppConfig::load_or_create(store.root()).unwrap_or_else(|_| state.config.clone());
+    thread::spawn(move || {
+        let id = export.doc_id.clone();
+        let Some(_permit) = sem.try_acquire(Duration::from_secs(300)) else {
+            eprintln!("[learnings] id={id} skipped: no free AI slot within 300s");
+            return;
+        };
+        match crate::learnings::write(&store, &cfg, &export) {
+            Ok(path) => {
+                println!("[learnings] id={id} -> {}", path.display());
+                if cfg.backups_enabled {
+                    if let Err(e) =
+                        crate::backup::export_doc_to_vault(&store, &cfg.resolved_vault_dir(), &id)
+                    {
+                        eprintln!("[learnings] id={id} vault mirror failed: {e:#}");
+                    }
+                }
+            }
+            Err(e) => eprintln!("[learnings] id={id} failed: {e:#}"),
+        }
+    });
+}
+
 fn validate_route_ids(segments: &[&str]) -> bool {
     if segments.contains(&"..") {
         return false;
@@ -800,6 +827,13 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                         export.items.len(),
                         export.review_markdown_path
                     );
+                    // A summary from an earlier export must not outlive the notes it described.
+                    let stale = store.review_dir(id).join("learnings.md");
+                    if stale.exists() {
+                        if let Err(e) = std::fs::remove_file(&stale) {
+                            eprintln!("[learnings] id={id} could not remove stale summary: {e}");
+                        }
+                    }
                     if cfg.backups_enabled {
                         // Vault mirror is best-effort and must not fail primary review export response.
                         let _ = crate::backup::export_doc_to_vault(
@@ -807,6 +841,9 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                             &cfg.resolved_vault_dir(),
                             id,
                         );
+                    }
+                    if !export.items.is_empty() {
+                        spawn_learnings(state, export.clone());
                     }
                     write_json(&mut stream, 200, &export)
                 }

@@ -7,6 +7,7 @@ Replace the stock Qt software (`xochitl`) on your **reMarkable 1** with a fast R
 - **Live margin replies & Unlimited Sketchpad:** Handwrite a question in the margin (or circle a note with Lasso) and tap `ASK AI` to get a reply card anchored beside your ink — answered by your configured `[bots.*]` entry (e.g. local `claude` CLI) or queued for any external agent (`reply = ""`).
 - **Zero-trust HMAC-SHA256 authentication & multi-endpoint failover:** Every device-to-daemon and CLI request is signed with `auth_token` (`~/.kainote/config.toml`, `0600`), failing over automatically across USB (`10.11.99.2:8787`), LAN/mDNS, and optional HTTPS (`KAINOTE_CLOUD_URL`).
 - **Privacy sleep screen & dual backups:** Draws a clean lock screen before Linux `mem` suspend-to-RAM, and exports readable Markdown/SVG notes to `~/Documents/Kainote-Archive/` alongside `0600` rolling `.tar.gz` snapshots in `~/.kainote/backups/`.
+- **EXPORT → what you learnt:** Tapping EXPORT in a document writes `review.md` (your highlights, margin notes, stamps and AI Q&A mapped to the source), then the `reply` bot writes `LEARNINGS.md` next to it in the archive: takeaways, open questions, follow-ups, plus your highlights quoted word for word.
 - **Shareable agent handbook:** Hand [AGENT_INSTRUCTIONS.md](AGENT_INSTRUCTIONS.md) to any coding or research agent so it can push plans/articles and answer handwritten margin questions.
 
 ## Quick Start (Mac Simulator — Zero API Keys)

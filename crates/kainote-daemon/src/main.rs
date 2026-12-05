@@ -5,6 +5,7 @@ mod config;
 mod exporter;
 mod extensions;
 mod ink;
+mod learnings;
 mod net;
 mod paginator;
 mod proc;
