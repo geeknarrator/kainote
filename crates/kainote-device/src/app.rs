@@ -23,6 +23,8 @@ use crate::journal::{JournalEntry, LocalJournal};
 // geometry (226 DPI 1404x1872 Carta portrait):
 // - Ultra-slim 64px top header strip (no bottom bar in Reader -> full vertical paper height.)
 // - Slim 60px collapsible left vector icon rail (never overlaps existing 64px-margin pages.)
+const BRAND_NAME: &str = "KAINOTE";
+const BRAND_TAGLINE: &str = "BUILT FOR THINKERS";
 const READER_TOP_H: u32 = 64;
 const RAIL_W: u32 = 60;
 const INBOX_TOP_H: u32 = 96;
@@ -3800,17 +3802,27 @@ impl App {
         self.canvas
             .draw_hline(0, INBOX_TOP_H - 3, DISPLAY_WIDTH, 3, 18);
 
-        // Brand plate: KAINOTE // 01
+        // Brand plate: name with the tagline underneath.
         let brand = Rect::new(36, 20, 290, 54);
         self.canvas.fill_rect(brand, 255);
         self.canvas.stroke_rect(brand, 3, 18);
         self.text.draw_text(
             &mut self.canvas,
             56,
-            34,
-            "KAINOTE // 01",
-            26.0,
+            25,
+            BRAND_NAME,
+            22.0,
             15,
+            FontStyle::Mono,
+            Some(brand),
+        );
+        self.text.draw_text(
+            &mut self.canvas,
+            56,
+            49,
+            BRAND_TAGLINE,
+            15.0,
+            60,
             FontStyle::Mono,
             Some(brand),
         );
@@ -6797,8 +6809,9 @@ fn draw_sleep_screen(canvas: &mut Canvas, text: &TextRenderer) {
     canvas.stroke_rect(outer, 2, 135);
     canvas.stroke_rect(inner, 1, 185);
 
-    // Small top-center mono label: KAINOTE // 01
-    let brand = "KAINOTE // 01";
+    // Small top-center mono label with the tagline.
+    let brand = format!("{BRAND_NAME} · {BRAND_TAGLINE}");
+    let brand = brand.as_str();
     let bw = text.measure_width(brand, 22.0, FontStyle::Mono);
     text.draw_text(
         canvas,
