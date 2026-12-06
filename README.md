@@ -16,7 +16,7 @@
 
 ```mermaid
 flowchart LR
-  subgraph Computer["Your computer (macOS)"]
+  subgraph Computer["Your computer (macOS, or Linux: Raspberry Pi, VPS)"]
     D["kainote-daemon<br/>reader · layout · AI · storage"]
     AI["AI bot of your choice<br/>claude CLI · Anthropic · xAI · OpenAI-compatible"]
     D <--> AI
@@ -33,7 +33,7 @@ The tablet is a thin, fast client: it draws pages and captures ink. Everything e
 You need:
 
 - a **reMarkable 1** (not the reMarkable 2 or Paper Pro) and its USB cable
-- a **Mac** with [Rust](https://rustup.rs) and the Xcode command line tools (`xcode-select --install`)
+- a **Mac** with [Rust](https://rustup.rs) and the Xcode command line tools (`xcode-select --install`), or a **Linux machine** for the daemon: a Raspberry Pi, a VPS or a home server (see [Run it on a Raspberry Pi or a VPS](#run-it-on-a-raspberry-pi-or-a-vps))
 - for AI features, the [`claude` CLI](https://docs.claude.com/en/docs/claude-code/setup), logged in, or an API key for another provider (see [Configure](#configure))
 
 > **Let an agent do it.** Open this repository in a coding agent (Claude Code, Codex, Cursor, …) and say *"Set up Kainote on my reMarkable 1."* It follows [AGENTS.md](AGENTS.md) and stops to ask you for the two things only you can do: typing the tablet's password once, and saying yes before it replaces the tablet's software.
@@ -79,9 +79,18 @@ To deploy over Wi-Fi instead of USB, pass the tablet's address: `./deploy/deploy
 | Switch between Kainote and the stock software for a moment | Hold the **Left + Right** buttons on the tablet |
 | Go back to the stock software for good | `./deploy/rollback.sh` |
 | Put Kainote back after a reMarkable OS update | `ssh root@10.11.99.1 /home/root/reinstall-kainote.sh` |
-| Stop the daemon on your Mac | `./target/release/kainote-daemon uninstall-service` |
+| Stop the daemon on your Mac or Linux host | `./target/release/kainote-daemon uninstall-service` |
 
 Your stock notebooks are never touched. Kainote only stops the stock app while it runs.
+
+### Run it on a Raspberry Pi or a VPS
+
+The daemon also runs on Linux with systemd, so your Mac doesn't have to stay on. [docs/self-hosting.md](docs/self-hosting.md) covers two layouts, written so a coding agent can follow it step by step:
+
+- **All on a Raspberry Pi** (Pi 4 or 5) on your home Wi-Fi: run `./deploy/deploy.sh <tablet-ip>` on the Pi.
+- **Daemon on a server** (a VPS behind HTTPS, or a smaller Pi): start it with `kainote-daemon install-service`, then set up the tablet from your laptop with `./deploy/deploy.sh --tablet-only`.
+
+Say *"Set up Kainote with the daemon on my Raspberry Pi"* (or *"on my VPS"*) to a coding agent in this repository.
 
 ## Use it
 
@@ -146,9 +155,9 @@ url = "https://brooker.co.za/blog/rss.xml"
 - **reMarkable 1 only.** The deploy script refuses other models. Kainote drives the rM1 display directly.
 - **Tested on firmware 3.29.1.** A reMarkable OS update replaces the system partition and brings the stock software back. Kainote's files survive in `/home/root`, and `reinstall-kainote.sh` puts it back in seconds.
 - **It replaces the stock app while it runs.** Stock notebooks, reMarkable cloud sync and handwriting conversion are not available until you switch back (Left + Right).
-- **Your computer must be on for new content and AI.** Reading and writing work offline. Ink is saved on the tablet and sent when the computer is back.
-- **The host side is macOS-first.** The daemon builds on Linux, but the auto-start installer (`install-service`) is macOS only. Windows is untested.
-- **Wi-Fi traffic is not encrypted.** Every request is signed, so others can't forge or change it, but someone on the same network can read your documents. Use USB or a trusted network, or put your own HTTPS tunnel in front (`KAINOTE_CLOUD_URL`).
+- **Your computer must be on for new content and AI.** Reading and writing work offline. To avoid that, run the daemon on an always-on Raspberry Pi or VPS ([docs/self-hosting.md](docs/self-hosting.md)). Ink is saved on the tablet and sent when the computer is back.
+- **The host runs macOS or Linux.** `install-service` sets up a LaunchAgent on macOS and a systemd user service on Linux. The Linux setup is newer and less tested than the Mac one. Windows is untested.
+- **Wi-Fi traffic is not encrypted.** Every request is signed, so others can't forge or change it, but someone on the same network can read your documents. Use USB or a trusted network, or put HTTPS in front (`KAINOTE_CLOUD_URL`, or a VPS behind Caddy as in [docs/self-hosting.md](docs/self-hosting.md)).
 - **The Mac's Wi-Fi address is saved at deploy time.** If it changes, run the deploy again, or use USB.
 - **AI sees what you ask about.** A margin question sends the paragraph and a picture of your handwriting to the bot you configured.
 - **X sources cost money** and need your own X developer app. Other sources are free.

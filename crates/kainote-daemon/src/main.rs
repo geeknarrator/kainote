@@ -27,7 +27,7 @@ use kainote_protocol::{AgentReplyRequest, DocCategory, DocKind, PushDocRequest, 
 use crate::config::AppConfig;
 use crate::reader::extract::fetch_url_as_markdown;
 use crate::reader::{format_reader_status, run_reader_pipeline, ReaderRunOptions};
-use crate::service::{install_launchd_service, uninstall_launchd_service};
+use crate::service::{install_service, uninstall_service};
 use crate::store::Store;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -184,12 +184,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Install macOS LaunchAgent so kainote-daemon stays running automatically in the background
+    /// Keep kainote-daemon running in the background (macOS LaunchAgent or Linux systemd user service)
     InstallService {
         #[arg(long, default_value_t = format!("0.0.0.0:{DEFAULT_PORT}"))]
         bind: String,
     },
-    /// Stop and remove the macOS LaunchAgent
+    /// Stop and remove the background service installed by install-service
     UninstallService,
     /// Re-render all existing documents from source.txt using the latest full-width paginator layout
     Rerender,
@@ -515,8 +515,8 @@ fn main() -> Result<()> {
                 thread::sleep(Duration::from_millis(500));
             }
         }
-        Command::InstallService { bind } => install_launchd_service(&bind, &data_dir),
-        Command::UninstallService => uninstall_launchd_service(),
+        Command::InstallService { bind } => install_service(&bind, &data_dir),
+        Command::UninstallService => uninstall_service(),
         Command::Rerender => {
             let (docs, pages) = store.rerender_all_docs()?;
             println!("Re-rendered {docs} documents ({pages} full-width pages).");
