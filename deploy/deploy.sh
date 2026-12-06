@@ -7,12 +7,18 @@ set -euo pipefail
 #   ./deploy/deploy.sh --check              # check everything, change nothing
 #   ./deploy/deploy.sh                      # deploy over USB (tablet at 10.11.99.1)
 #   ./deploy/deploy.sh 192.168.1.50         # deploy over Wi-Fi to that tablet address
+#   ./deploy/deploy.sh --tablet-only [ip]   # the daemon runs elsewhere (Raspberry Pi, VPS):
+#                                           # install only the tablet app; needs
+#                                           # KAINOTE_SERVER_OVERRIDE and KAINOTE_DAEMON_SSH.
+#                                           # See docs/self-hosting.md.
 #
 # Environment overrides:
 #   RM1_HOST                 tablet address (same as the positional argument)
 #   KAINOTE_CONFIG           daemon config (default ~/.kainote/config.toml)
 #   KAINOTE_SERVER_OVERRIDE  exact comma-separated daemon URLs for the tablet to try
 #   KAINOTE_CLOUD_URL        extra HTTPS URL appended to the list (a tunnel or relay you run)
+#   KAINOTE_DAEMON_SSH       with --tablet-only: user@host of the daemon machine; its auth_token
+#                            is read from there over SSH and never printed
 #   KAINOTE_ALLOW_ANY_MODEL  set to 1 to skip the "is this a reMarkable 1" check (not recommended)
 #
 # What it changes on the tablet (all undone by ./deploy/rollback.sh):
@@ -21,11 +27,13 @@ set -euo pipefail
 #   /etc/systemd/system/kainote*.service; disables xochitl.service and rm-sync.service.
 
 CHECK_ONLY=0
+TABLET_ONLY=0
 POSITIONAL=""
 for arg in "$@"; do
   case "${arg}" in
     --check) CHECK_ONLY=1 ;;
-    -h|--help) sed -n '3,21p' "$0"; exit 0 ;;
+    --tablet-only) TABLET_ONLY=1 ;;
+    -h|--help) sed -n '3,28p' "$0"; exit 0 ;;
     *) POSITIONAL="${arg}" ;;
   esac
 done
@@ -61,13 +69,43 @@ if command -v rustup >/dev/null 2>&1; then
     fail "Rust target ${TARGET} missing. Fix: rustup target add ${TARGET}"
   fi
 fi
-if [[ "$(uname -s)" != "Darwin" ]]; then
-  warn "Not macOS: the daemon builds and runs, but 'install-service' (auto start) is macOS only."
-fi
-if command -v claude >/dev/null 2>&1; then
-  ok "claude CLI found (used by the default bot)"
+if [[ "${TABLET_ONLY}" -eq 1 ]]; then
+  echo "==> Checking the daemon machine (--tablet-only)"
+  if [[ -z "${KAINOTE_SERVER_OVERRIDE:-}" ]]; then
+    fail "KAINOTE_SERVER_OVERRIDE is not set. Set it to the daemon URL(s) the tablet should use,
+          e.g. KAINOTE_SERVER_OVERRIDE=http://raspberrypi.local:8787 or https://kainote.example.com"
+  else
+    IFS=',' read -r -a SERVER_URLS <<< "${KAINOTE_SERVER_OVERRIDE}"
+    for url in "${SERVER_URLS[@]}"; do
+      if curl -fsS --max-time 6 "${url%/}/health" >/dev/null 2>&1; then
+        ok "daemon answers at ${url}"
+      else
+        warn "no answer from ${url}/health from this computer (fine only if just the tablet can reach it)"
+      fi
+    done
+  fi
+  if [[ -z "${KAINOTE_DAEMON_SSH:-}" ]]; then
+    fail "KAINOTE_DAEMON_SSH is not set. Set it to user@host of the daemon machine, e.g. pi@raspberrypi.local"
+  elif ssh "${SSH_PROBE[@]}" "${KAINOTE_DAEMON_SSH}" true 2>/dev/null; then
+    ok "SSH to ${KAINOTE_DAEMON_SSH} works"
+  else
+    fail "cannot SSH to ${KAINOTE_DAEMON_SSH} with a key. Fix: ssh-copy-id ${KAINOTE_DAEMON_SSH}"
+  fi
 else
-  warn "claude CLI not found: AI replies and the reader need a bot in [bots.*] of ${CONFIG_PATH}"
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    if command -v systemctl >/dev/null 2>&1; then
+      ok "systemctl found (install-service sets up a systemd user service)"
+    else
+      warn "systemctl not found: start the daemon yourself with './${HOST_DAEMON_BIN} serve'"
+    fi
+  elif [[ "$(uname -s)" != "Darwin" ]]; then
+    warn "Not macOS or Linux: the daemon may build, but start it yourself with './${HOST_DAEMON_BIN} serve'"
+  fi
+  if command -v claude >/dev/null 2>&1; then
+    ok "claude CLI found (used by the default bot)"
+  else
+    warn "claude CLI not found: AI replies and the reader need a bot in [bots.*] of ${CONFIG_PATH}"
+  fi
 fi
 
 echo "==> Checking the tablet at root@${RM1_HOST}"
@@ -108,6 +146,25 @@ fi
 # ---------------------------------------------------------------------------
 # Step 1: build and start the daemon on this computer
 # ---------------------------------------------------------------------------
+extract_auth_token() {
+  [[ -f "$1" ]] || return 0
+  sed -nE \
+    -e 's/^[[:space:]]*auth_token[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' \
+    -e "s/^[[:space:]]*auth_token[[:space:]]*=[[:space:]]*'([^']+)'.*/\1/p" \
+    "$1" | head -n 1
+}
+
+if [[ "${TABLET_ONLY}" -eq 1 ]]; then
+  echo "==> [1/4] Skipping the local daemon (--tablet-only); reading auth_token from ${KAINOTE_DAEMON_SSH}"
+  # The remote shell expands ~; the token comes back over SSH and is never printed.
+  AUTH_TOKEN="$(ssh "${SSH_PROBE[@]}" "${KAINOTE_DAEMON_SSH}" \
+    "sed -nE 's/^[[:space:]]*auth_token[[:space:]]*=[[:space:]]*\"([^\"]+)\".*/\\1/p' \${KAINOTE_DATA_DIR:-\$HOME/.kainote}/config.toml | head -n 1" || true)"
+  if [[ -z "${AUTH_TOKEN}" ]]; then
+    echo "ERROR: no auth_token in ~/.kainote/config.toml on ${KAINOTE_DAEMON_SSH}." >&2
+    echo "       Install and start the daemon there first (docs/self-hosting.md)." >&2
+    exit 1
+  fi
+else
 echo "==> [1/4] Building kainote-daemon (release)"
 cargo build --release -p kainote-daemon
 
@@ -133,17 +190,14 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     fi
   fi
   sleep 1
+elif [[ "$(uname -s)" == "Linux" ]] && command -v systemctl >/dev/null 2>&1; then
+  echo "==> Installing or restarting the daemon as a systemd user service (listens on port 8787)"
+  "./${HOST_DAEMON_BIN}" install-service
+  sleep 1
 else
   echo "==> Start the daemon yourself on this machine: ./${HOST_DAEMON_BIN} serve"
 fi
 
-extract_auth_token() {
-  [[ -f "$1" ]] || return 0
-  sed -nE \
-    -e 's/^[[:space:]]*auth_token[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' \
-    -e "s/^[[:space:]]*auth_token[[:space:]]*=[[:space:]]*'([^']+)'.*/\1/p" \
-    "$1" | head -n 1
-}
 AUTH_TOKEN="$(extract_auth_token "${CONFIG_PATH}")"
 if [[ -z "${AUTH_TOKEN}" ]]; then
   # Any daemon command creates the config with a fresh random auth_token (file mode 0600).
@@ -155,6 +209,7 @@ if [[ -z "${AUTH_TOKEN}" ]]; then
   exit 1
 fi
 echo "==> Using the auth_token from ${CONFIG_PATH} (${#AUTH_TOKEN} characters, not shown)"
+fi
 
 # ---------------------------------------------------------------------------
 # Step 2: addresses the tablet will try, in order

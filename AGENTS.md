@@ -6,7 +6,9 @@ Kainote replaces the stock app on a **reMarkable 1** with a fast reading and not
 
 ## If the user asks you to set up Kainote
 
-Follow these steps in order. Run each check, and don't skip ahead when one fails. Tell the user in one line what each step does before you run it.
+**Daemon on a Raspberry Pi, a VPS or another Linux machine?** If the user mentions one, or says their computer won't always be on, follow [docs/self-hosting.md](docs/self-hosting.md) instead of the steps below. It uses the same rules and reuses steps 2 and 3 for the tablet.
+
+Otherwise, follow these steps in order. Run each check, and don't skip ahead when one fails. Tell the user in one line what each step does before you run it.
 
 ### Rules
 
@@ -18,7 +20,7 @@ Follow these steps in order. Run each check, and don't skip ahead when one fails
 
 ### Steps
 
-1. **Check the computer.** macOS is the supported host.
+1. **Check the computer.** These steps assume a Mac. On Linux they work too (the deploy installs a systemd user service), but read [docs/self-hosting.md](docs/self-hosting.md) first for build tools and `loginctl enable-linger`.
 
    ```bash
    cargo --version && rustup --version && clang --version | head -1
@@ -88,7 +90,7 @@ Follow these steps in order. Run each check, and don't skip ahead when one fails
 | `ssh: connect … timed out` on 10.11.99.1 | The USB cable is charge-only, or the tablet is locked or asleep. Try another cable and unlock the tablet. |
 | `Permission denied (publickey…)` | The key isn't installed yet. Repeat step 3. |
 | `model '…' is not a reMarkable 1` | Stop. Kainote supports only the reMarkable 1. |
-| Tablet shows Kainote but says it can't reach the computer | The daemon isn't running (`launchctl kickstart -k gui/$(id -u)/com.kainote.daemon`), the macOS firewall blocked it, or the Mac's Wi-Fi IP changed (run the deploy again, or use USB). |
+| Tablet shows Kainote but says it can't reach the computer | The daemon isn't running (macOS: `launchctl kickstart -k gui/$(id -u)/com.kainote.daemon`; Linux: `systemctl --user restart kainote-daemon`), the macOS firewall blocked it, or the computer's Wi-Fi IP changed (run the deploy again, or use USB). |
 | Margin answers say no bot is configured | Install and log in to the `claude` CLI, or add another bot under `[bots.*]` in `~/.kainote/config.toml`. |
 | After a reMarkable OS update the stock app is back | `ssh root@10.11.99.1 /home/root/reinstall-kainote.sh` |
 
