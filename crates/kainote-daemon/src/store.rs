@@ -10,9 +10,9 @@ use chrono::Utc;
 use kainote_protocol::auth::is_safe_id;
 use kainote_protocol::{
     AgentReplyRequest, AskInlineRequest, AskInlineResponse, AutosaveRequest, DocCategory, DocKind,
-    DocManifest, DocStatus, DocSummary, InlineReply, PendingQuestion, PushDocRequest,
-    PushDocResponse, ReviewExport, ReviewSubmission, SketchAskRequest, SketchAskResponse,
-    SketchTaskStatus, Stroke,
+    DocManifest, DocSearchResponse, DocStatus, DocSummary, InlineReply, PendingQuestion,
+    PushDocRequest, PushDocResponse, ReviewExport, ReviewSubmission, SketchAskRequest,
+    SketchAskResponse, SketchTaskStatus, Stroke,
 };
 use uuid::Uuid;
 
@@ -208,6 +208,7 @@ impl Store {
             annotation_count: 0,
             reply_count: 0,
             archived: false,
+            last_page: None,
         };
         let manifest = DocManifest {
             summary: summary.clone(),
@@ -329,7 +330,9 @@ impl Store {
             if manifest_path.exists() {
                 if let Ok(raw) = fs::read_to_string(&manifest_path) {
                     if let Ok(m) = serde_json::from_str::<DocManifest>(&raw) {
-                        docs.push(m.summary);
+                        let mut summary = m.summary;
+                        summary.last_page = self.read_last_page(&summary.id);
+                        docs.push(summary);
                     }
                 }
             }
@@ -346,7 +349,64 @@ impl Store {
     }
 
     pub fn load_manifest(&self, id: &str) -> Result<DocManifest> {
-        self.load_manifest_unlocked(id)
+        let mut m = self.load_manifest_unlocked(id)?;
+        m.summary.last_page = self.read_last_page(id);
+        Ok(m)
+    }
+
+    fn position_path(&self, id: &str) -> PathBuf {
+        self.doc_dir(id).join("position.json")
+    }
+
+    /// The page the reader was last on, kept apart from the manifest so that turning a page
+    /// never rewrites the manifest or moves the document in the inbox.
+    pub fn read_last_page(&self, id: &str) -> Option<usize> {
+        if !is_safe_id(id) {
+            return None;
+        }
+        let raw = fs::read_to_string(self.position_path(id)).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        v.get("page")?.as_u64().map(|p| p as usize)
+    }
+
+    pub fn set_last_page(&self, id: &str, page: usize) -> Result<()> {
+        if !is_safe_id(id) {
+            bail!("invalid document id `{id}`");
+        }
+        if !self.doc_dir(id).join("manifest.json").exists() {
+            bail!("document `{id}` not found");
+        }
+        let body = serde_json::json!({ "page": page, "updated_at": Utc::now().to_rfc3339() });
+        atomic_write(&self.position_path(id), body.to_string().as_bytes())
+    }
+
+    /// Full-text search over one document's source, mapped to pages.
+    pub fn search_doc(&self, id: &str, query: &str) -> Result<DocSearchResponse> {
+        let manifest = self.load_manifest(id)?;
+        let source = fs::read_to_string(self.doc_dir(id).join("source.txt")).unwrap_or_default();
+        Ok(crate::search::search_doc(&manifest, &source, query))
+    }
+
+    /// Reads a handwritten search query with the configured reply bot (or the sketch bot).
+    pub fn read_handwritten_query(&self, cfg: &AppConfig, strokes: &[Stroke]) -> Result<String> {
+        let name = [cfg.reply.trim(), cfg.sketch.trim()]
+            .into_iter()
+            .find(|n| !n.is_empty())
+            .context("no AI bot is configured to read handwriting (set `reply` in config.toml)")?;
+        let bot = cfg.bot(name)?.clone();
+        let png = crate::search::render_query_png(strokes)?;
+        let raw = crate::bots::complete(
+            &bot,
+            &BotRequest {
+                system: "",
+                prompt: crate::search::READ_QUERY_PROMPT,
+                images: std::slice::from_ref(&png),
+                search: None,
+                max_output_tokens: 60,
+            },
+        )
+        .context("reading the handwritten query failed")?;
+        Ok(crate::search::clean_read_query(&raw))
     }
 
     pub fn load_page_png(&self, id: &str, page: usize) -> Result<Vec<u8>> {

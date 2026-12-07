@@ -14,7 +14,8 @@ use kainote_protocol::auth::{
 };
 use kainote_protocol::{
     AgentReplyRequest, AppInkRequest, ArchiveDocRequest, AskInlineRequest, AutosaveRequest,
-    HealthResponse, PushDocRequest, ReviewSubmission, SketchAskRequest, Stroke,
+    DocSearchRequest, HealthResponse, PushDocRequest, ReadingPositionRequest, ReviewSubmission,
+    SketchAskRequest, Stroke,
 };
 
 use crate::config::AppConfig;
@@ -741,6 +742,83 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                 Err(e) => write_json(
                     &mut stream,
                     400,
+                    &serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        ("POST", ["docs", id, "position"]) => {
+            let body: ReadingPositionRequest = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        &serde_json::json!({ "error": format!("invalid position json: {e}") }),
+                    );
+                }
+            };
+            match store.set_last_page(id, body.page) {
+                Ok(()) => write_json(&mut stream, 200, &serde_json::json!({ "page": body.page })),
+                Err(e) => write_json(
+                    &mut stream,
+                    404,
+                    &serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        ("POST", ["docs", id, "search"]) => {
+            let body: DocSearchRequest = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        &serde_json::json!({ "error": format!("invalid search json: {e}") }),
+                    );
+                }
+            };
+            let query = match body
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+            {
+                Some(q) => q.to_string(),
+                None => {
+                    let _interactive_wait = state.reader.begin_interactive_wait();
+                    let Some(_permit) = state.heavy_sem.try_acquire(state.heavy_wait_timeout)
+                    else {
+                        return write_json(
+                            &mut stream,
+                            429,
+                            &serde_json::json!({ "error": "too many concurrent requests" }),
+                        );
+                    };
+                    let fresh_cfg =
+                        AppConfig::load_or_create(store.root()).unwrap_or_else(|_| cfg.clone());
+                    match store.read_handwritten_query(&fresh_cfg, &body.strokes) {
+                        Ok(q) => q,
+                        Err(e) => {
+                            return write_json(
+                                &mut stream,
+                                422,
+                                &serde_json::json!({ "error": format!("{e:#}") }),
+                            );
+                        }
+                    }
+                }
+            };
+            match store.search_doc(id, &query) {
+                Ok(resp) => {
+                    println!(
+                        "[search] id={id} \"{}\" -> {} match(es)",
+                        resp.query, resp.total
+                    );
+                    write_json(&mut stream, 200, &resp)
+                }
+                Err(e) => write_json(
+                    &mut stream,
+                    404,
                     &serde_json::json!({ "error": e.to_string() }),
                 ),
             }

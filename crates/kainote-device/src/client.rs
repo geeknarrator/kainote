@@ -9,9 +9,9 @@ use kainote_protocol::auth::{sign_request, HEADER_SIGNATURE, HEADER_TIMESTAMP};
 use kainote_protocol::{
     AppInkRequest, AppInkResponse, AppSessionResponse, AppSummary, ArchiveDocRequest,
     AskInlineRequest, AskInlineResponse, AutosaveRequest, DocCategory, DocKind, DocManifest,
-    DocSummary, HealthResponse, InlineReply, PushDocRequest, PushDocResponse, ReviewExport,
-    ReviewSubmission, SketchAskRequest, SketchAskResponse, SketchTaskStatus, Stroke,
-    DISPLAY_HEIGHT, DISPLAY_WIDTH,
+    DocSearchRequest, DocSearchResponse, DocSummary, HealthResponse, InlineReply, PushDocRequest,
+    PushDocResponse, ReadingPositionRequest, ReviewExport, ReviewSubmission, SketchAskRequest,
+    SketchAskResponse, SketchTaskStatus, Stroke, DISPLAY_HEIGHT, DISPLAY_WIDTH,
 };
 
 const CACHE_DIR_PATH: &str = "/tmp/kainote_pages";
@@ -396,6 +396,44 @@ impl DaemonClient {
                 "POST /docs/{doc_id}/ask returned HTTP {status}: {}",
                 String::from_utf8_lossy(&body)
             );
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Remembers the page the reader is on, so the document reopens there.
+    pub fn set_position(&self, doc_id: &str, page: usize) -> Result<()> {
+        let payload = serde_json::to_vec(&ReadingPositionRequest { page })?;
+        let (status, body) = self.request(
+            "POST",
+            &format!("/docs/{doc_id}/position"),
+            Some(&payload),
+            8,
+        )?;
+        if status != 200 {
+            bail!(
+                "POST /docs/{doc_id}/position returned HTTP {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        Ok(())
+    }
+
+    /// Full-text search in one document. Handwriting is read by the daemon's AI first, which
+    /// can take a while, hence the long timeout.
+    pub fn search_doc(&self, doc_id: &str, req: &DocSearchRequest) -> Result<DocSearchResponse> {
+        let payload = serde_json::to_vec(req)?;
+        let (status, body) = self.request(
+            "POST",
+            &format!("/docs/{doc_id}/search"),
+            Some(&payload),
+            150,
+        )?;
+        if status != 200 {
+            let msg = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            bail!("{msg}");
         }
         Ok(serde_json::from_slice(&body)?)
     }
@@ -904,6 +942,7 @@ mod tests {
                                 annotation_count: 0,
                                 reply_count: 0,
                                 archived: req_obj.archived,
+                                last_page: None,
                             };
                             ("200 OK", serde_json::to_vec(&summary).unwrap())
                         } else if method == "GET" && path == "/docs" {

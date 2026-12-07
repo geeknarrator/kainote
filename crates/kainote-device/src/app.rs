@@ -10,15 +10,18 @@ use kainote_hal::{
     Canvas, FontStyle, InputEvent, PhysicalButton, PlatformBackend, RefreshMode, TextRenderer,
 };
 use kainote_protocol::{
-    AppInkResponse, AppSummary, AskInlineRequest, AskInlineResponse, AutosaveRequest, DocCategory,
-    DocManifest, DocStatus, DocSummary, InlineReply, Rect, ReviewSubmission, SketchAskRequest,
-    SketchAskResponse, SketchTaskStatus, Stamp, StampKind, Stroke, StrokePoint, ToolKind,
-    DISPLAY_HEIGHT, DISPLAY_WIDTH,
+    AppInkResponse, AppSummary, AskInlineRequest, AskInlineResponse, AutosaveRequest, BlockKind,
+    DocCategory, DocManifest, DocSearchRequest, DocSearchResponse, DocStatus, DocSummary,
+    InlineReply, Rect, ReviewSubmission, SketchAskRequest, SketchAskResponse, SketchTaskStatus,
+    Stamp, StampKind, Stroke, StrokePoint, ToolKind, DISPLAY_HEIGHT, DISPLAY_WIDTH,
 };
 use uuid::Uuid;
 
 use crate::client::DaemonClient;
 use crate::journal::{JournalEntry, LocalJournal};
+
+mod nav;
+use nav::{NavState, NavTab};
 
 // geometry (226 DPI 1404x1872 Carta portrait):
 // - Ultra-slim 64px top header strip (no bottom bar in Reader -> full vertical paper height.)
@@ -642,6 +645,12 @@ struct ReaderState {
     flush_immediately: bool,
     autosave_rx: Option<Receiver<(u64, u64, Result<()>)>>,
     last_autosave_err: Option<Instant>,
+    /// Contents / search / go-to-page panel, when open.
+    nav: Option<Box<NavState>>,
+    /// Page the reader was on before the last jump, for "back to page N".
+    jump_origin: Option<usize>,
+    /// Last page reported to the daemon as the reading position.
+    last_saved_page: usize,
 }
 
 impl ReaderState {
@@ -775,6 +784,18 @@ enum UiAction {
     ClearPage,
     PagePrev,
     PageNext,
+    // Navigator: contents, search, go to page
+    OpenNav(NavTab),
+    CloseNav,
+    NavListPrev,
+    NavListNext,
+    NavJump(usize),
+    NavReturn,
+    NavSearchRun,
+    NavSearchClear,
+    NavDigit(u8),
+    NavBackspace,
+    NavGo,
     // Floating Lasso selection actions
     SelectionAskAi,
     SelectionDelete,
@@ -964,7 +985,11 @@ impl App {
             }
 
             let actively_drawing = match &self.screen {
-                Screen::Reader(r) => r.active_stroke.is_some() || !r.lasso_points.is_empty(),
+                Screen::Reader(r) => {
+                    r.active_stroke.is_some()
+                        || !r.lasso_points.is_empty()
+                        || r.nav.as_ref().is_some_and(|n| n.search_active.is_some())
+                }
                 Screen::Sketchpad(s) => s.surface.active_stroke.is_some(),
                 Screen::App(a) => a.surface.active_stroke.is_some(),
                 Screen::Inbox => false,
@@ -977,7 +1002,10 @@ impl App {
                 if let Some(scope) = self.pending_refresh.take() {
                     pending_ink_dirty = Rect::new(0, 0, 0, 0);
                     let t0 = Instant::now();
+                    let nav_open = self.nav_open();
                     match scope {
+                        // The navigator covers the reader chrome these partial updates redraw.
+                        s if nav_open && !matches!(s, RefreshScope::Full(_)) => {}
                         RefreshScope::Full(mode) => {
                             self.render_screen(backend.battery_percent());
                             let t_render = t0.elapsed().as_millis();
@@ -1069,6 +1097,7 @@ impl App {
     }
 
     fn tick_background(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
+        self.poll_nav_search();
         if let Screen::Reader(r) = &mut self.screen {
             if let Some(rx) = &r.prefetch_rx {
                 while let Ok((pidx, pixels)) = rx.try_recv() {
@@ -2346,11 +2375,16 @@ impl App {
         let doc_index_label = format!("{:02}", idx + 1);
         let client = &self.client;
         let doc_id = summary.id.as_str();
+        // Reopen where the reader left off.
+        let start_page = summary
+            .last_page
+            .filter(|p| *p < summary.page_count)
+            .unwrap_or(0);
 
         // Fetch manifest, page 0, and existing review in parallel (1 roundtrip instead of 3 sequential!).
         let (manifest_res, page0_res, review_res) = thread::scope(|s| {
             let h_manifest = s.spawn(|| client.get_manifest(doc_id));
-            let h_page0 = s.spawn(|| client.get_page_gray(doc_id, 0));
+            let h_page0 = s.spawn(|| client.get_page_gray(doc_id, start_page));
             let h_review = s.spawn(|| client.get_review(doc_id));
             (
                 h_manifest
@@ -2365,9 +2399,14 @@ impl App {
 
         match manifest_res {
             Ok(manifest) => {
+                let start_page = if start_page < manifest.pages.len() {
+                    start_page
+                } else {
+                    0
+                };
                 let mut cache = HashMap::new();
                 if let Ok(bg) = page0_res {
-                    cache.insert(0, bg);
+                    cache.insert(start_page, bg);
                 }
                 let review_failed = review_res.is_err();
                 let existing = review_res.ok().flatten();
@@ -2397,7 +2436,7 @@ impl App {
                 self.screen = Screen::Reader(Box::new(ReaderState {
                     manifest,
                     doc_index_label,
-                    page_idx: 0,
+                    page_idx: start_page,
                     page_cache: cache,
                     prefetch_inflight: HashSet::new(),
                     prefetch_rx: Some(prefetch_rx),
@@ -2439,6 +2478,9 @@ impl App {
                     flush_immediately: false,
                     autosave_rx: None,
                     last_autosave_err: None,
+                    nav: None,
+                    jump_origin: None,
+                    last_saved_page: start_page,
                 }));
                 self.prefetch_nearby_pages();
                 self.status_msg = None;
@@ -2453,6 +2495,64 @@ impl App {
                 self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
             }
         }
+    }
+
+    /// Shows page `target` of the open document. A jump (from the navigator) remembers the
+    /// page it left, so the reader can go back; turning one page does not.
+    fn go_to_page(&mut self, target: usize, is_jump: bool) {
+        let (cur, total) = match &self.screen {
+            Screen::Reader(r) => (r.page_idx, r.manifest.pages.len()),
+            _ => return,
+        };
+        if total == 0 {
+            return;
+        }
+        let target = target.min(total - 1);
+        if target != cur {
+            self.trigger_immediate_reader_autosave();
+        }
+        if let Screen::Reader(r) = &mut self.screen {
+            r.nav = None;
+            if target != cur {
+                if is_jump {
+                    r.jump_origin = Some(cur);
+                }
+                r.page_idx = target;
+                r.reset_zoom();
+                r.comment_view = CommentView::Closed;
+                r.comments_overlay_rect = None;
+                r.selection = None;
+            }
+        }
+        self.ensure_current_page_loaded();
+        self.save_reading_position();
+        self.status_msg = None;
+        self.pending_refresh = Some(RefreshScope::Full(if is_jump {
+            RefreshMode::Crisp
+        } else {
+            RefreshMode::FastUi
+        }));
+    }
+
+    /// Tells the daemon which page is open, in the background, so the document reopens here.
+    fn save_reading_position(&mut self) {
+        let Screen::Reader(r) = &mut self.screen else {
+            return;
+        };
+        if r.page_idx == r.last_saved_page {
+            return;
+        }
+        r.last_saved_page = r.page_idx;
+        let (doc_id, page) = (r.manifest.summary.id.clone(), r.page_idx);
+        if let Some(d) = self.docs.iter_mut().find(|d| d.id == doc_id) {
+            d.last_page = Some(page);
+        }
+        let client = self.client.clone();
+        thread::spawn(move || {
+            if let Err(e) = client.set_position(&doc_id, page) {
+                eprintln!("[position] could not save page {page} of {doc_id}: {e}");
+            }
+        });
     }
 
     fn prefetch_nearby_pages(&mut self) {
@@ -2502,6 +2602,9 @@ impl App {
                 self.wake_from_sim_sleep(backend)?;
             }
             return Ok(ink_dirty);
+        }
+        if self.nav_open() && ev != InputEvent::Quit {
+            return self.handle_nav_event(ev, backend);
         }
         match ev {
             InputEvent::ForceRefresh => {
@@ -3755,40 +3858,32 @@ impl App {
                 }
             }
             UiAction::PagePrev => {
-                let can_turn = matches!(&self.screen, Screen::Reader(r) if r.page_idx > 0);
-                if can_turn {
-                    self.trigger_immediate_reader_autosave();
-                    if let Screen::Reader(r) = &mut self.screen {
-                        r.page_idx -= 1;
-                        r.reset_zoom();
-                        r.comment_view = CommentView::Closed;
-                        r.comments_overlay_rect = None;
-                        r.selection = None;
+                if let Screen::Reader(r) = &self.screen {
+                    if r.page_idx > 0 {
+                        let target = r.page_idx - 1;
+                        self.go_to_page(target, false);
                     }
-                    self.ensure_current_page_loaded();
-                    self.status_msg = None;
-                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
                 }
             }
             UiAction::PageNext => {
-                let can_turn = matches!(
-                    &self.screen,
-                    Screen::Reader(r) if r.page_idx + 1 < r.manifest.pages.len()
-                );
-                if can_turn {
-                    self.trigger_immediate_reader_autosave();
-                    if let Screen::Reader(r) = &mut self.screen {
-                        r.page_idx += 1;
-                        r.reset_zoom();
-                        r.comment_view = CommentView::Closed;
-                        r.comments_overlay_rect = None;
-                        r.selection = None;
+                if let Screen::Reader(r) = &self.screen {
+                    if r.page_idx + 1 < r.manifest.pages.len() {
+                        let target = r.page_idx + 1;
+                        self.go_to_page(target, false);
                     }
-                    self.ensure_current_page_loaded();
-                    self.status_msg = None;
-                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
                 }
             }
+            UiAction::OpenNav(_)
+            | UiAction::CloseNav
+            | UiAction::NavListPrev
+            | UiAction::NavListNext
+            | UiAction::NavJump(_)
+            | UiAction::NavReturn
+            | UiAction::NavSearchRun
+            | UiAction::NavSearchClear
+            | UiAction::NavDigit(_)
+            | UiAction::NavBackspace
+            | UiAction::NavGo => self.nav_action(action),
             UiAction::SelectionAskAi => {
                 let selected_strokes = if let Screen::Reader(r) = &mut self.screen {
                     if let Some(sel) = r.selection.take() {
@@ -4399,6 +4494,10 @@ impl App {
 
     /// Reader with 60px collapsible left vector icon rail & zero bottom bar.
     fn render_reader_swiss(&mut self, _battery: Option<u8>) {
+        if self.nav_open() {
+            self.render_nav();
+            return;
+        }
         // 1. Background page blit: single-memcpy at 1.0x, and ALWAYS razor-sharp precomputed
         //    bilinear 16-level grayscale interpolation (~10ms) when zoomed.
         if let Screen::Reader(r) = &self.screen {
@@ -5603,6 +5702,13 @@ impl App {
             FontStyle::Mono,
             Some(page_pill),
         );
+        if register {
+            // Tapping the page counter opens GO TO PAGE.
+            self.buttons.push(UiButton {
+                rect: page_pill,
+                action: UiAction::OpenNav(NavTab::GoTo),
+            });
+        }
 
         let exp_r = Rect::new(1290, 12, 102, 40);
         self.draw_swiss_icon_label_btn_opt(
@@ -5676,8 +5782,28 @@ impl App {
             UiAction::SelectTool(ToolKind::Eraser),
             register,
         );
+        y += step + 4;
+        self.canvas.draw_hline(10, y - 8, RAIL_W - 20, 2, 175);
+        y += 8;
 
-        // 3. Bottom-anchored page navigation chevrons
+        // 3. Finding your way: contents and search (go to page sits on the page counter).
+        self.draw_rail_icon(
+            Rect::new(tile_x, y, tile_w, tile_h),
+            Icon::Contents,
+            false,
+            UiAction::OpenNav(NavTab::Contents),
+            register,
+        );
+        y += step;
+        self.draw_rail_icon(
+            Rect::new(tile_x, y, tile_w, tile_h),
+            Icon::Search,
+            false,
+            UiAction::OpenNav(NavTab::Search),
+            register,
+        );
+
+        // 4. Bottom-anchored page navigation chevrons
         self.draw_rail_icon(
             Rect::new(tile_x, DISPLAY_HEIGHT - 148, tile_w, 56),
             Icon::ChevronLeft,
@@ -7040,6 +7166,7 @@ mod tests {
             annotation_count: 0,
             reply_count: 0,
             archived,
+            last_page: None,
         }
     }
 

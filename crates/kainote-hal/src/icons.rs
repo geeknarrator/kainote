@@ -67,6 +67,10 @@ pub enum Icon {
     CloseX,
     Archive,
     Trash,
+    /// Contents: a list with indented entries.
+    Contents,
+    /// Search: a magnifying glass.
+    Search,
 }
 
 /// Draws a vector icon centered inside `rect` in `fg` grayscale color.
@@ -370,6 +374,21 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, rect: Rect, fg: u8) {
             );
             draw_line(canvas, cx - 3, cy - 2, cx - 3, cy + 7, 2.2, fg);
             draw_line(canvas, cx + 3, cy - 2, cx + 3, cy + 7, 2.2, fg);
+        }
+        Icon::Contents => {
+            // Three entries, the middle one indented like a section under a chapter.
+            for (i, indent) in [(0, 0), (1, 6), (2, 0)] {
+                let y = cy - s + 8 + i * (s - 4);
+                canvas.fill_circle(cx - s + 7 + indent, y, 3, fg);
+                draw_line(canvas, cx - s + 14 + indent, y, cx + s - 5, y, 2.6, fg);
+            }
+        }
+        Icon::Search => {
+            let r = s - 9;
+            let (gx, gy) = (cx - 3, cy - 3);
+            canvas.stroke_circle(gx, gy, r, 3, fg);
+            let d = (r as f32 * 0.72) as i32;
+            draw_line(canvas, gx + d, gy + d, cx + s - 5, cy + s - 5, 3.4, fg);
         }
     }
 }

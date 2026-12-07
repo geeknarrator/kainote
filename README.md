@@ -100,6 +100,10 @@ Say *"Set up Kainote with the daemon on my Raspberry Pi"* (or *"on my VPS"*) to 
 | Pen in the margin, then **ASK AI** | The AI reads your handwriting and the paragraph, and answers beside it |
 | Stamps: **?**, **!**, **\***, **→** | Mark a question, key point, bookmark, or follow-up |
 | **EXPORT** | Writes your notes to `~/Documents/Kainote-Archive/` with a "what I learnt" summary |
+| **Contents** (list icon on the rail) | Chapters and sections with their page numbers; tap one to go there |
+| **Search** (magnifier on the rail) | Write a word or phrase by hand; the AI reads it and you get every page that mentions it, code and figures included |
+| The page counter (**12 / 517**) | Go to a page number, the first or last page, or back to where you jumped from |
+| Reopening a document | It opens on the page you last read |
 | Refresh | Runs the reader now instead of waiting for the schedule |
 
 From your Mac:
@@ -109,6 +113,7 @@ kainote-daemon push notes.md --category plan          # send any Markdown file
 kainote-daemon push "https://arxiv.org/abs/1234.5678"  # send an article or paper by URL
 kainote-daemon reader run --dry-run                    # see what the reader would pick, without sending
 kainote-daemon reader status                           # last runs, next runs, errors
+kainote-daemon search <doc-id> "checkpoint barrier"    # full-text search in one document
 ```
 
 (`kainote-daemon` is `./target/release/kainote-daemon` in this folder.)

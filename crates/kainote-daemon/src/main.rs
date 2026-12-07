@@ -10,6 +10,7 @@ mod net;
 mod paginator;
 mod proc;
 mod reader;
+mod search;
 mod server;
 mod service;
 mod sketch_ai;
@@ -145,6 +146,15 @@ enum Command {
     Pull {
         /// Document ID (8-char prefix)
         id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search the full text of one document and list matching pages
+    Search {
+        /// Document ID (8-char prefix)
+        id: String,
+        /// Word or phrase to find (case-insensitive)
+        query: String,
         #[arg(long)]
         json: bool,
     },
@@ -409,6 +419,18 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&exp)?);
             } else {
                 println!("{}", store.load_review_markdown(&id)?);
+            }
+            Ok(())
+        }
+        Command::Search { id, query, json } => {
+            let resp = store.search_doc(&id, &query)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!("{} match(es) for \"{}\"", resp.total, resp.query);
+                for h in &resp.hits {
+                    println!("p{:<4} {} | {}", h.page + 1, h.section, h.snippet);
+                }
             }
             Ok(())
         }
