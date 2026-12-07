@@ -1131,19 +1131,19 @@ mod tests {
                 r.nav = Some(Box::new(NavState::new(&r.manifest, 0, tab, profile)));
                 app.screen = Screen::Reader(Box::new(r));
                 app.render_screen(Some(90));
-                for i in 0..app.buttons.len() {
-                    let b_i = app.buttons[i].rect;
+                for (i, btn_i) in app.buttons.iter().enumerate() {
+                    let b_i = btn_i.rect;
                     assert!(
                         b_i.right() <= profile.width && b_i.bottom() <= profile.height,
                         "tab {tab:?} button {i} out of bounds on {:?}: {b_i:?}",
                         profile.id
                     );
-                    for j in (i + 1)..app.buttons.len() {
+                    for (j, btn_j) in app.buttons.iter().enumerate().skip(i + 1) {
                         assert!(
-                            !b_i.intersects(&app.buttons[j].rect),
+                            !b_i.intersects(&btn_j.rect),
                             "tab {tab:?} buttons {i} and {j} overlap on {:?}: {b_i:?} vs {:?}",
                             profile.id,
-                            app.buttons[j].rect
+                            btn_j.rect
                         );
                     }
                 }
