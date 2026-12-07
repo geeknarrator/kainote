@@ -5,8 +5,8 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use kainote_hal::{FontStyle, TextRenderer};
 use kainote_protocol::{
-    AskInlineRequest, BlockAnchor, BlockKind, DocManifest, InlineReply, PendingQuestion, Rect,
-    Stroke, ToolKind, DISPLAY_HEIGHT, DISPLAY_WIDTH, MARGIN_DIVIDER_X,
+    AskInlineRequest, BlockAnchor, BlockKind, DeviceId, DocManifest, InlineReply, PendingQuestion,
+    Rect, Stroke, ToolKind, MARGIN_DIVIDER_X,
 };
 use uuid::Uuid;
 
@@ -16,9 +16,24 @@ use crate::exporter::{
 };
 
 pub const REPLY_MARGIN_X: u32 = MARGIN_DIVIDER_X + 14;
-pub const REPLY_MARGIN_W: u32 = DISPLAY_WIDTH - REPLY_MARGIN_X - 24; // 410px
 const VIEWPORT_TOP: u32 = 96;
-const VIEWPORT_BOTTOM: u32 = 1780;
+
+/// Returns `(margin_divider_x, reply_x, reply_w, view_top, view_bottom)` for `(pw, ph)`.
+pub fn reply_geometry_for_dims(pw: u32, ph: u32) -> (u32, u32, u32, u32, u32) {
+    if pw <= 1150 {
+        let rw = 340u32.min(pw.saturating_sub(96));
+        let rx = pw.saturating_sub(rw + 64);
+        (pw, rx, rw, 80, ph.saturating_sub(68).max(160))
+    } else {
+        (
+            MARGIN_DIVIDER_X,
+            REPLY_MARGIN_X,
+            pw.saturating_sub(REPLY_MARGIN_X + 24),
+            VIEWPORT_TOP,
+            ph.saturating_sub(92).max(200),
+        )
+    }
+}
 
 pub struct PreparedInlineAsk {
     pub question: PendingQuestion,
@@ -51,9 +66,17 @@ pub fn prepare_inline_ask(
         bail!("no ink strokes supplied for inline reply");
     }
 
+    let mut page_w = page_meta.width;
+    let mut page_h = page_meta.height;
+    if page_w == 0 || page_h == 0 {
+        let p = req.device.unwrap_or(DeviceId::Rm1).profile();
+        page_w = p.width;
+        page_h = p.height;
+    }
+
     let mut new_bounds = Rect::new(0, 0, 0, 0);
     for s in &active_strokes {
-        if let Some(b) = s.bounds() {
+        if let Some(b) = s.bounds_for(page_w, page_h) {
             new_bounds = new_bounds.union(&b);
         }
     }
@@ -62,10 +85,10 @@ pub fn prepare_inline_ask(
 
     let page_rle = doc_dir.join(format!("page_{:03}.rle", req.page));
     let (pw, ph, gray) = if let Ok(rle_bytes) = fs::read(&page_rle) {
-        let expected = (DISPLAY_WIDTH * DISPLAY_HEIGHT) as usize;
+        let expected = (page_w * page_h) as usize;
         (
-            DISPLAY_WIDTH,
-            DISPLAY_HEIGHT,
+            page_w,
+            page_h,
             kainote_protocol::rle::decode_rle(&rle_bytes, expected),
         )
     } else {
@@ -112,8 +135,9 @@ pub fn prepare_inline_ask(
         crop_image_path: crop_path.display().to_string(),
         prior_replies: req.existing_replies.clone(),
         created_at: Utc::now().to_rfc3339(),
+        device: req.device,
     };
-    let pending_rect = compute_pending_pill_rect(new_bounds, &req.existing_replies);
+    let pending_rect = compute_pending_pill_rect_in(new_bounds, &req.existing_replies, pw, ph);
 
     Ok(PreparedInlineAsk {
         question,
@@ -226,26 +250,32 @@ pub fn sanitize_margin_reply(raw: &str) -> String {
         .join(" ")
 }
 
-fn compute_pending_pill_rect(stroke_bounds: Rect, existing_replies: &[InlineReply]) -> Rect {
-    let mut y = if stroke_bounds.x >= MARGIN_DIVIDER_X.saturating_sub(32) {
+fn compute_pending_pill_rect_in(
+    stroke_bounds: Rect,
+    existing_replies: &[InlineReply],
+    pw: u32,
+    ph: u32,
+) -> Rect {
+    let (divider_x, reply_x, _, view_top, view_bottom) = reply_geometry_for_dims(pw, ph);
+    let mut y = if stroke_bounds.x >= divider_x.saturating_sub(32) {
         stroke_bounds.bottom().saturating_add(12)
     } else {
-        stroke_bounds.y.max(VIEWPORT_TOP + 12)
+        stroke_bounds.y.max(view_top + 12)
     };
-    let mut candidate = Rect::new(REPLY_MARGIN_X, y, 276, 44);
+    let mut candidate = Rect::new(reply_x, y, 276, 44);
     for _ in 0..8 {
         if let Some(hit) = existing_replies
             .iter()
-            .find(|r| candidate.intersects(&r.placement.expand(6, DISPLAY_WIDTH, VIEWPORT_BOTTOM)))
+            .find(|r| candidate.intersects(&r.placement.expand(6, pw, view_bottom)))
         {
             y = hit.placement.bottom().saturating_add(10);
-            candidate = Rect::new(REPLY_MARGIN_X, y, 276, 44);
+            candidate = Rect::new(reply_x, y, 276, 44);
         } else {
             break;
         }
     }
-    if candidate.bottom() > VIEWPORT_BOTTOM {
-        candidate.y = VIEWPORT_BOTTOM.saturating_sub(candidate.h);
+    if candidate.bottom() > view_bottom {
+        candidate.y = view_bottom.saturating_sub(candidate.h);
     }
     candidate
 }
@@ -254,13 +284,16 @@ thread_local! {
     static THREAD_TEXT: TextRenderer = TextRenderer::load_system();
 }
 
-/// Computes a non-overlapping rectangle in the right margin directly beneath the user's strokes.
-pub fn compute_reply_placement(
+/// Computes a non-overlapping reply placement box constrained to page dimensions `(pw, ph)`.
+pub fn compute_reply_placement_in(
     stroke_bounds: Rect,
     reply_text: &str,
     existing_replies: &[InlineReply],
+    pw: u32,
+    ph: u32,
 ) -> Rect {
-    let inner_w = (REPLY_MARGIN_W.saturating_sub(26)) as f32;
+    let (divider_x, reply_x, reply_w, view_top, view_bottom) = reply_geometry_for_dims(pw, ph);
+    let inner_w = (reply_w.saturating_sub(26)) as f32;
     let line_count = THREAD_TEXT
         .with(|text| {
             text.wrap_text(reply_text, 20.0, FontStyle::Sans, inner_w)
@@ -269,32 +302,32 @@ pub fn compute_reply_placement(
         .clamp(1, 14) as u32;
     let card_h = 34 + line_count * 26 + 14;
 
-    let mut y = if stroke_bounds.x >= MARGIN_DIVIDER_X.saturating_sub(32) {
+    let mut y = if stroke_bounds.x >= divider_x.saturating_sub(32) {
         stroke_bounds.bottom().saturating_add(14)
     } else {
-        stroke_bounds.y.max(VIEWPORT_TOP + 12)
+        stroke_bounds.y.max(view_top + 12)
     };
 
-    let mut candidate = Rect::new(REPLY_MARGIN_X, y, REPLY_MARGIN_W, card_h);
+    let mut candidate = Rect::new(reply_x, y, reply_w, card_h);
     for _ in 0..8 {
         if let Some(hit) = existing_replies
             .iter()
-            .find(|r| candidate.intersects(&r.placement.expand(6, DISPLAY_WIDTH, VIEWPORT_BOTTOM)))
+            .find(|r| candidate.intersects(&r.placement.expand(6, pw, view_bottom)))
         {
             y = hit.placement.bottom().saturating_add(12);
-            candidate = Rect::new(REPLY_MARGIN_X, y, REPLY_MARGIN_W, card_h);
+            candidate = Rect::new(reply_x, y, reply_w, card_h);
         } else {
             break;
         }
     }
 
-    if candidate.bottom() > VIEWPORT_BOTTOM {
-        let clamped_y = VIEWPORT_BOTTOM.saturating_sub(card_h).max(VIEWPORT_TOP + 8);
+    if candidate.bottom() > view_bottom {
+        let clamped_y = view_bottom.saturating_sub(card_h).max(view_top + 8);
         candidate = Rect::new(
-            REPLY_MARGIN_X,
+            reply_x,
             clamped_y,
-            REPLY_MARGIN_W,
-            card_h.min(VIEWPORT_BOTTOM - clamped_y),
+            reply_w,
+            card_h.min(view_bottom - clamped_y),
         );
     }
 
@@ -362,6 +395,7 @@ mod tests {
                     new_strokes: vec![stroke1.clone()],
                     all_page_strokes: vec![stroke1.clone()],
                     existing_replies: vec![],
+                    device: None,
                 },
             )
             .unwrap();
@@ -428,6 +462,7 @@ mod tests {
                     new_strokes: vec![stroke2.clone()],
                     all_page_strokes: vec![stroke1, stroke2],
                     existing_replies: vec![reply1.clone()],
+                    device: None,
                 },
             )
             .unwrap();
@@ -509,6 +544,7 @@ mod tests {
                             new_strokes: vec![stroke_ok.clone()],
                             all_page_strokes: vec![stroke_ok],
                             existing_replies: vec![],
+                            device: None,
                         },
                         true,
                     )
@@ -558,6 +594,7 @@ mod tests {
                         new_strokes: vec![stroke_err.clone()],
                         all_page_strokes: vec![stroke_err],
                         existing_replies: vec![rep.clone()],
+                        device: None,
                     },
                     true,
                 )
@@ -638,6 +675,7 @@ mod tests {
                 new_strokes: vec![stroke.clone()],
                 all_page_strokes: vec![stroke],
                 existing_replies: vec![],
+                device: None,
             },
             true,
         );
@@ -646,6 +684,90 @@ mod tests {
         assert!(store.list_pending_questions().unwrap().is_empty());
 
         // Best-effort cleanup of temporary test directory.
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pw3_compact_inline_ask_uses_pw3_crop_and_reply_bounds() {
+        use crate::store::Store;
+        use kainote_protocol::{
+            AgentReplyRequest, DeviceId, DocCategory, DocKind, PushDocRequest, StrokePoint,
+        };
+
+        let tmp = std::env::temp_dir().join(format!("kainote_ai_pw3_{}", Uuid::new_v4()));
+        let store = Store::open(tmp.clone()).unwrap();
+        let cfg = AppConfig::default();
+
+        let pushed = store
+            .push_doc(PushDocRequest {
+                title: "Compact Ask Test".into(),
+                category: DocCategory::Reading,
+                source: None,
+                kind: DocKind::Markdown,
+                content: "# Compact Ask\n\nWait-free snapshot reads require monotonic counters.\n"
+                    .into(),
+                source_path: None,
+                source_url: None,
+                author: None,
+            })
+            .unwrap();
+
+        let stroke = Stroke {
+            id: "s_pw3".into(),
+            page: 0,
+            tool: ToolKind::Pen,
+            width: 3.2,
+            points: vec![
+                StrokePoint {
+                    x: 200.0,
+                    y: 340.0,
+                    pressure: 0.8,
+                },
+                StrokePoint {
+                    x: 420.0,
+                    y: 380.0,
+                    pressure: 0.8,
+                },
+            ],
+            timestamp_ms: 100,
+            author_is_ai: false,
+        };
+
+        let ask_resp = store
+            .ask_inline(
+                &pushed.id,
+                &cfg,
+                AskInlineRequest {
+                    doc_id: pushed.id.clone(),
+                    page: 0,
+                    new_strokes: vec![stroke.clone()],
+                    all_page_strokes: vec![stroke],
+                    existing_replies: vec![],
+                    device: Some(DeviceId::KindlePw3),
+                },
+            )
+            .unwrap();
+        let qid = ask_resp.pending_question_id.unwrap();
+        let pending = store.list_pending_questions().unwrap();
+        assert_eq!(pending[0].device, Some(DeviceId::KindlePw3));
+        assert!(Path::new(&pending[0].crop_image_path).exists());
+
+        let reply = store
+            .answer_question(
+                &qid,
+                AgentReplyRequest {
+                    reply_text: "Monotonic sequence IDs prevent torn reads cleanly.".into(),
+                    agent: Some("Claude".into()),
+                    handwriting_summary: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            reply.placement.right() <= 1072 && reply.placement.bottom() <= 1448,
+            "PW3 reply placement {:?} exceeds 1072x1448 viewport",
+            reply.placement
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

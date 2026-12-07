@@ -88,7 +88,7 @@ pub fn export_review(
             let mut over_text = false;
 
             for s in &strokes {
-                if let Some(b) = s.bounds() {
+                if let Some(b) = s.bounds_for(page_meta.width, page_meta.height) {
                     ink_bounds = ink_bounds.union(&b);
                     let cx = b.x + b.w / 2;
                     if cx >= page_meta.margin_divider_x.saturating_sub(24) {
@@ -704,6 +704,7 @@ mod tests {
                 created_at: "2026-11-29T12:01:00Z".into(),
             }],
             submitted_at: "2026-11-29T12:05:00Z".into(),
+            device: None,
         };
 
         let export = export_review(&manifest, &doc_dir, &review_dir, &submission).unwrap();

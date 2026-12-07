@@ -6,11 +6,11 @@ mod launcher;
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
-use kainote_protocol::DEFAULT_PORT;
+use kainote_protocol::{DeviceId, DEFAULT_PORT};
 
 use crate::app::App;
 use crate::client::DaemonClient;
@@ -18,10 +18,10 @@ use crate::client::DaemonClient;
 #[derive(Parser)]
 #[command(
     name = "kainote-device",
-    about = "Fast Rust e-ink review & annotation UI for reMarkable 1 (and Mac simulator)"
+    about = "Fast Rust e-ink review & annotation UI for reMarkable / Kindle (and Mac simulator)"
 )]
 struct Cli {
-    /// Companion daemon base URL (e.g. http://127.0.0.1:8787 on Mac or http://10.11.99.2:8787 on rM1 USB)
+    /// Companion daemon base URL (e.g. http://127.0.0.1:8787 on Mac or http://10.11.99.2:8787 on USB)
     #[arg(long)]
     server: Option<String>,
 
@@ -29,11 +29,15 @@ struct Cli {
     #[arg(long)]
     token: Option<String>,
 
-    /// Mac simulator window scale divisor (2 = 702x936, 1 = native 1404x1872)
+    /// Desktop simulator window scale divisor (2 = half size, 1 = native resolution)
     #[arg(long, default_value_t = 2)]
     scale: usize,
 
-    /// Run using the native reMarkable 1 /dev/fb0 + evdev driver (Linux only)
+    /// Target hardware profile (rm1, rm2, pw3; auto-detected on Linux hardware if omitted)
+    #[arg(long, value_name = "DEVICE")]
+    device: Option<String>,
+
+    /// Legacy alias for `--device rm1` (Linux only)
     #[arg(long)]
     rm1: bool,
 
@@ -53,43 +57,20 @@ fn main() -> Result<()> {
         return hotkey::run_hotkey_daemon();
     }
 
+    let env_map = load_env_map();
+    let requested_device = resolve_requested_device(
+        cli.device,
+        cli.rm1,
+        std::env::var("KAINOTE_DEVICE").ok(),
+        &env_map,
+    )?;
+
     if cli.launcher {
-        let choice = if cli.rm1 {
-            #[cfg(target_os = "linux")]
-            {
-                let mut backend = kainote_hal::rm1::Rm1Backend::open()?;
-                launcher::run_boot_launcher(&mut backend)?
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                anyhow::bail!("--rm1 is only supported on Linux (reMarkable 1 hardware)");
-            }
-        } else {
-            #[cfg(feature = "sim")]
-            {
-                let mut backend = kainote_hal::sim::SimBackend::new(
-                    "Kainote — Boot Selector Simulator",
-                    cli.scale,
-                )?;
-                launcher::run_boot_launcher(&mut backend)?
-            }
-            #[cfg(all(not(feature = "sim"), target_os = "linux"))]
-            {
-                let mut backend = kainote_hal::rm1::Rm1Backend::open()?;
-                launcher::run_boot_launcher(&mut backend)?
-            }
-            #[cfg(all(not(feature = "sim"), not(target_os = "linux")))]
-            {
-                anyhow::bail!(
-                    "build with `--features sim` for the desktop simulator or cross-compile for Linux rM1"
-                );
-            }
-        };
+        let choice = run_launcher_choice(requested_device, cli.rm1, cli.scale)?;
         std::process::exit(choice.exit_code());
     }
     journal::install_signal_handlers();
 
-    let env_map = load_env_map();
     let server = resolve_server(
         cli.server,
         std::env::var("KAINOTE_SERVER").ok(),
@@ -108,39 +89,108 @@ fn main() -> Result<()> {
         desktop_cfg_token,
     );
 
-    let client = DaemonClient::new(&server, token);
-    let mut app = App::new(client);
-
     if cli.rm1 {
         #[cfg(target_os = "linux")]
         {
-            let mut backend = kainote_hal::rm1::Rm1Backend::open()?;
-            return app.run(&mut backend);
+            let mut backend = kainote_hal::open_linux_backend(requested_device)?;
+            let profile = backend.profile();
+            let client = DaemonClient::new_with_profile(&server, token, profile);
+            let mut app = App::new(client);
+            return app.run(&mut *backend);
         }
         #[cfg(not(target_os = "linux"))]
         {
-            anyhow::bail!("--rm1 is only supported on Linux (reMarkable 1 hardware)");
+            anyhow::bail!("--rm1 is only supported on Linux hardware");
         }
     }
 
     #[cfg(feature = "sim")]
     {
+        let profile = requested_device.unwrap_or(DeviceId::Rm1).profile();
+        let title = format!("Kainote — {} Simulator", profile.name());
         let mut backend =
-            kainote_hal::sim::SimBackend::new("Kainote — reMarkable 1 Simulator", cli.scale)?;
+            kainote_hal::sim::SimBackend::new_with_profile(&title, cli.scale, profile)?;
+        let client = DaemonClient::new_with_profile(&server, token, profile);
+        let mut app = App::new(client);
         app.run(&mut backend)
     }
 
     #[cfg(all(not(feature = "sim"), target_os = "linux"))]
     {
-        let mut backend = kainote_hal::rm1::Rm1Backend::open()?;
-        app.run(&mut backend)
+        let mut backend = kainote_hal::open_linux_backend(requested_device)?;
+        let profile = backend.profile();
+        let client = DaemonClient::new_with_profile(&server, token, profile);
+        let mut app = App::new(client);
+        app.run(&mut *backend)
     }
 
     #[cfg(all(not(feature = "sim"), not(target_os = "linux")))]
     {
         anyhow::bail!(
-            "build with `--features sim` for the desktop simulator or cross-compile for Linux rM1"
+            "build with `--features sim` for the desktop simulator or cross-compile for Linux e-ink hardware"
         );
+    }
+}
+
+fn run_launcher_choice(
+    requested_device: Option<DeviceId>,
+    rm1: bool,
+    scale: usize,
+) -> Result<launcher::BootChoice> {
+    if rm1 {
+        #[cfg(target_os = "linux")]
+        {
+            let mut backend = kainote_hal::open_linux_backend(requested_device)?;
+            return launcher::run_boot_launcher(&mut *backend);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            anyhow::bail!("--rm1 is only supported on Linux hardware");
+        }
+    }
+
+    #[cfg(feature = "sim")]
+    {
+        let profile = requested_device.unwrap_or(DeviceId::Rm1).profile();
+        let mut backend = kainote_hal::sim::SimBackend::new_with_profile(
+            &format!("Kainote — {} Boot Selector", profile.short_label()),
+            scale,
+            profile,
+        )?;
+        launcher::run_boot_launcher(&mut backend)
+    }
+
+    #[cfg(all(not(feature = "sim"), target_os = "linux"))]
+    {
+        let _ = scale;
+        let mut backend = kainote_hal::open_linux_backend(requested_device)?;
+        launcher::run_boot_launcher(&mut *backend)
+    }
+
+    #[cfg(all(not(feature = "sim"), not(target_os = "linux")))]
+    {
+        let _ = (requested_device, scale);
+        anyhow::bail!(
+            "build with `--features sim` for the desktop simulator or cross-compile for Linux e-ink hardware"
+        );
+    }
+}
+
+fn resolve_requested_device(
+    cli_device: Option<String>,
+    cli_rm1: bool,
+    env_device: Option<String>,
+    env_map: &HashMap<String, String>,
+) -> Result<Option<DeviceId>> {
+    let raw = non_empty(cli_device)
+        .or_else(|| if cli_rm1 { Some("rm1".into()) } else { None })
+        .or_else(|| non_empty(env_device))
+        .or_else(|| non_empty(env_map.get("KAINOTE_DEVICE").cloned()));
+    match raw {
+        None => Ok(None),
+        Some(s) => DeviceId::from_str_id(&s).map(Some).ok_or_else(|| {
+            anyhow::anyhow!("unknown device profile `{s}` (expected one of: rm1, rm2, pw3)")
+        }),
     }
 }
 
@@ -149,19 +199,18 @@ fn non_empty(val: Option<String>) -> Option<String> {
 }
 
 fn load_env_map() -> HashMap<String, String> {
-    let etc_path = Path::new("/etc/kainote.env");
-    if etc_path.exists() {
-        if let Ok(contents) = fs::read_to_string(etc_path) {
+    let candidates = [
+        Some(PathBuf::from("/etc/kainote.env")),
+        Some(PathBuf::from("/mnt/us/kainote/device.env")),
+        std::env::var("HOME")
+            .ok()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(".kainote").join("device.env")),
+    ];
+    for path in candidates.into_iter().flatten() {
+        if let Ok(contents) = fs::read_to_string(&path) {
             return parse_env_contents(&contents);
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            let fallback = PathBuf::from(trimmed).join(".kainote").join("device.env");
-            if let Ok(contents) = fs::read_to_string(fallback) {
-                return parse_env_contents(&contents);
-            }
         }
     }
     HashMap::new()
@@ -346,5 +395,31 @@ mod tests {
             resolve_token(None, None, &HashMap::new(), cfg_tok).as_deref(),
             Some("kn_local_mac")
         );
+    }
+
+    #[test]
+    fn device_selection_priority_and_aliases() {
+        let map = parse_env_contents("KAINOTE_DEVICE=pw3\n");
+        assert_eq!(
+            resolve_requested_device(Some("kindle_pw3".into()), true, None, &map).unwrap(),
+            Some(DeviceId::KindlePw3)
+        );
+        assert_eq!(
+            resolve_requested_device(None, true, Some("pw3".into()), &map).unwrap(),
+            Some(DeviceId::Rm1)
+        );
+        assert_eq!(
+            resolve_requested_device(None, false, Some("rm2".into()), &map).unwrap(),
+            Some(DeviceId::Rm2)
+        );
+        assert_eq!(
+            resolve_requested_device(None, false, None, &map).unwrap(),
+            Some(DeviceId::KindlePw3)
+        );
+        assert_eq!(
+            resolve_requested_device(None, false, None, &HashMap::new()).unwrap(),
+            None
+        );
+        assert!(resolve_requested_device(Some("unknown".into()), false, None, &map).is_err());
     }
 }

@@ -91,6 +91,10 @@ impl TextRenderer {
             ),
             ("/usr/share/fonts/ttf/noto/NotoSans-Regular.ttf", 0),
             ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+            ("/mnt/us/kainote/fonts/sans.ttf", 0),
+            ("/usr/java/lib/fonts/Amazon-Ember-Regular.ttf", 0),
+            ("/usr/java/lib/fonts/AmazonEmber-Regular.ttf", 0),
+            ("/usr/java/lib/fonts/Helvetica_LT_65_Medium.ttf", 0),
             ("/System/Library/Fonts/Avenir Next.ttc", 7), // Avenir Next Regular
             ("/System/Library/Fonts/SFNS.ttf", 0),
             ("/System/Library/Fonts/Supplemental/Arial.ttf", 0),
@@ -104,6 +108,10 @@ impl TextRenderer {
                 0,
             ),
             ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
+            ("/mnt/us/kainote/fonts/sans-bold.ttf", 0),
+            ("/usr/java/lib/fonts/Amazon-Ember-Bold.ttf", 0),
+            ("/usr/java/lib/fonts/AmazonEmber-Bold.ttf", 0),
+            ("/usr/java/lib/fonts/Helvetica_LT_75_Bold.ttf", 0),
             ("/System/Library/Fonts/Avenir Next.ttc", 2), // Avenir Next Demi Bold
             ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 0),
         ]);
@@ -117,6 +125,9 @@ impl TextRenderer {
             ("/usr/share/fonts/ttf/noto/NotoSerif-Regular.ttf", 0),
             ("/usr/share/fonts/ttf/ebgaramond/EBGaramond-Regular.ttf", 0),
             ("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", 0),
+            ("/mnt/us/kainote/fonts/serif.ttf", 0),
+            ("/usr/java/lib/fonts/Bookerly-Regular.ttf", 0),
+            ("/usr/java/lib/fonts/Caecilia_LT_65_Medium.ttf", 0),
             ("/System/Library/Fonts/Supplemental/Charter.ttc", 0), // Charter Roman
             ("/System/Library/Fonts/NewYork.ttf", 0),
             ("/System/Library/Fonts/Supplemental/Iowan Old Style.ttc", 0),
@@ -126,6 +137,9 @@ impl TextRenderer {
         let serif_bold = load_first(&[
             ("/usr/share/fonts/ttf/noto/NotoSerif-Bold.ttf", 0),
             ("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf", 0),
+            ("/mnt/us/kainote/fonts/serif-bold.ttf", 0),
+            ("/usr/java/lib/fonts/Bookerly-Bold.ttf", 0),
+            ("/usr/java/lib/fonts/Caecilia_LT_75_Bold.ttf", 0),
             ("/System/Library/Fonts/Supplemental/Charter.ttc", 3), // Charter Bold
             ("/System/Library/Fonts/Supplemental/Iowan Old Style.ttc", 1),
             ("/System/Library/Fonts/Supplemental/Georgia Bold.ttf", 0),
@@ -138,6 +152,9 @@ impl TextRenderer {
             ),
             ("/usr/share/fonts/ttf/noto/NotoSerif-Italic.ttf", 0),
             ("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf", 0),
+            ("/mnt/us/kainote/fonts/serif-italic.ttf", 0),
+            ("/usr/java/lib/fonts/Bookerly-Italic.ttf", 0),
+            ("/usr/java/lib/fonts/Caecilia_LT_66_Medium_Italic.ttf", 0),
             ("/System/Library/Fonts/Supplemental/Charter.ttc", 1), // Charter Italic
             ("/System/Library/Fonts/NewYorkItalic.ttf", 0),
             ("/System/Library/Fonts/Supplemental/Iowan Old Style.ttc", 2),
@@ -155,6 +172,8 @@ impl TextRenderer {
             ),
             ("/usr/share/fonts/ttf/noto/NotoMono-Regular.ttf", 0),
             ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0),
+            ("/mnt/us/kainote/fonts/mono.ttf", 0),
+            ("/usr/java/lib/fonts/DroidSansMono.ttf", 0),
             ("/System/Library/Fonts/SFNSMono.ttf", 0),
             ("/System/Library/Fonts/Menlo.ttc", 0),
             ("/System/Library/Fonts/Supplemental/Andale Mono.ttf", 0),

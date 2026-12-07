@@ -6,19 +6,63 @@ use image::imageops::FilterType as ImgFilter;
 use image::GrayImage;
 use kainote_hal::{Canvas, FontStyle, TextRenderer};
 use kainote_protocol::{
-    BlockAnchor, BlockKind, DocCategory, DocKind, PageMeta, Rect, DISPLAY_WIDTH, MARGIN_DIVIDER_X,
+    BlockAnchor, BlockKind, DeviceProfile, DocCategory, DocKind, MarginLayout, PageMeta, Rect,
 };
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 use crate::reader::figures::{render_svg_for_eink, render_tex_via_command, GrayBitmap};
 
-// Editorial book proportions on 1404x1872 Carta e-ink (~66-72 chars/line optimal measure,
-// generous balanced book margins, and 148px right breathing room for notes & inline `C` pins).
-const CONTENT_LEFT: u32 = 148;
-const CONTENT_RIGHT: u32 = 1256;
-pub const CONTENT_WIDTH: u32 = CONTENT_RIGHT - CONTENT_LEFT; // 1108px
-const CONTENT_TOP: u32 = 108;
-const CONTENT_BOTTOM: u32 = 1784;
+// Default (reMarkable 1 / WideWithMargin) editorial layout width exported for reader pre-rasterization.
+pub const CONTENT_WIDTH: u32 = 1108;
+
+/// Responsive page geometry and typography scaling derived from a `DeviceProfile`.
+#[derive(Debug, Clone, Copy)]
+pub struct PageGeometry {
+    pub profile: DeviceProfile,
+    pub page_w: u32,
+    pub page_h: u32,
+    pub content_left: u32,
+    pub content_right: u32,
+    pub content_width: u32,
+    pub content_top: u32,
+    pub content_bottom: u32,
+    pub font_scale: f32,
+}
+
+impl PageGeometry {
+    pub const fn for_profile(profile: DeviceProfile) -> Self {
+        match profile.margin_layout {
+            MarginLayout::WideWithMargin => Self {
+                profile,
+                page_w: profile.width,
+                page_h: profile.height,
+                content_left: 148,
+                content_right: 1256,
+                content_width: 1108,
+                content_top: 108,
+                content_bottom: 1784,
+                font_scale: 1.0,
+            },
+            MarginLayout::CompactFullWidth => {
+                // Balanced 6" 300-DPI Kindle PW3 (`1072x1448`) book layout:
+                // crisp margins (`72px`) framing a `928px` measure with right-edge room for `C` pins.
+                let left = 72;
+                let right = profile.width - 72;
+                Self {
+                    profile,
+                    page_w: profile.width,
+                    page_h: profile.height,
+                    content_left: left,
+                    content_right: right,
+                    content_width: right - left,
+                    content_top: 86,
+                    content_bottom: profile.height - 76,
+                    font_scale: 0.88,
+                }
+            }
+        }
+    }
+}
 
 pub struct RenderedPage {
     pub meta: PageMeta,
@@ -80,8 +124,23 @@ pub fn render_document_with_options(
     figs: &HashMap<String, GrayBitmap>,
     mcmd: &[String],
 ) -> Result<Vec<RenderedPage>> {
+    render_document_for_profile(t, c, k, md, s, figs, mcmd, DeviceProfile::RM1)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_document_for_profile(
+    t: &str,
+    c: DocCategory,
+    k: DocKind,
+    md: &str,
+    s: Option<&str>,
+    figs: &HashMap<String, GrayBitmap>,
+    mcmd: &[String],
+    profile: DeviceProfile,
+) -> Result<Vec<RenderedPage>> {
     let text = TextRenderer::load_system();
-    let mut b = PageBuilder::new((t, c, k, s), &text, figs, mcmd);
+    let geom = PageGeometry::for_profile(profile);
+    let mut b = PageBuilder::new((t, c, k, s), geom, &text, figs, mcmd);
     match k {
         DocKind::Markdown => render_markdown(&mut b, md, s),
         DocKind::PlainText => render_plaintext(&mut b, md, s),
@@ -216,6 +275,7 @@ struct PageBuilder<'a> {
     source_label: Option<String>,
     category: DocCategory,
     kind: DocKind,
+    geom: PageGeometry,
     text: &'a TextRenderer,
     figures: &'a HashMap<String, GrayBitmap>,
     math_command: &'a [String],
@@ -231,6 +291,7 @@ struct PageBuilder<'a> {
 impl<'a> PageBuilder<'a> {
     fn new(
         doc: (&str, DocCategory, DocKind, Option<&str>),
+        geom: PageGeometry,
         text: &'a TextRenderer,
         figures: &'a HashMap<String, GrayBitmap>,
         math_command: &'a [String],
@@ -242,19 +303,30 @@ impl<'a> PageBuilder<'a> {
             source_label: clean_source_label(source_path),
             category,
             kind,
+            geom,
             text,
             figures,
             math_command,
-            canvas: Canvas::default(),
+            canvas: Canvas::new(geom.page_w, geom.page_h),
             pages: Vec::new(),
             current_blocks: Vec::new(),
-            cursor_y: CONTENT_TOP,
+            cursor_y: geom.content_top,
             block_seq: 0,
             section_seq: 0,
             seen_body_block: false,
         };
         pb.init_page_chrome();
         pb
+    }
+
+    #[inline]
+    fn fs(&self, base: f32) -> f32 {
+        base * self.geom.font_scale
+    }
+
+    #[inline]
+    fn lh(&self, base: u32) -> u32 {
+        (base as f32 * self.geom.font_scale).round().max(1.0) as u32
     }
 
     fn put(&mut self, x: i32, y: i32, s: &str, p: Pen) -> f32 {
@@ -268,97 +340,117 @@ impl<'a> PageBuilder<'a> {
     }
 
     fn init_page_chrome(&mut self) {
+        let left = self.geom.content_left;
+        let right = self.geom.content_right;
+        let width = self.geom.content_width;
+        let top = self.geom.content_top;
+
         self.canvas.clear(255);
-        self.cursor_y = CONTENT_TOP;
+        self.cursor_y = top;
         if self.kind == DocKind::Sketch {
             return;
         }
         let mono = FontStyle::Mono;
         if self.pages.is_empty() {
             let badge = self.category.badge();
-            let badge_w = (self.text.measure_width(badge, 16.5, mono) as u32 + 24).max(80);
+            let b_sz = self.fs(16.5);
+            let badge_w = (self.text.measure_width(badge, b_sz, mono) as u32 + 24).max(76);
             self.canvas
-                .fill_rect(Rect::new(CONTENT_LEFT, self.cursor_y, badge_w, 28), 18);
+                .fill_rect(Rect::new(left, self.cursor_y, badge_w, 28), 18);
             self.put(
-                (CONTENT_LEFT + 12) as i32,
+                (left + 12) as i32,
                 (self.cursor_y + 6) as i32,
                 badge,
-                (16.5, 255, mono),
+                (b_sz, 255, mono),
             );
 
             if let Some(src) = self.source_label.clone() {
-                let mx = CONTENT_LEFT + badge_w + 18;
-                let fit =
-                    self.text
-                        .fit_text(&src, 17.0, mono, CONTENT_RIGHT.saturating_sub(mx) as f32);
+                let mx = left + badge_w + 18;
+                let s_sz = self.fs(17.0);
+                let fit = self
+                    .text
+                    .fit_text(&src, s_sz, mono, right.saturating_sub(mx) as f32);
                 self.put(
                     mx as i32,
                     (self.cursor_y + 6) as i32,
                     &fit,
-                    (17.0, 110, mono),
+                    (s_sz, 110, mono),
                 );
             }
 
-            self.cursor_y += 46;
-            let h1 = (48.0, 12, FontStyle::SansBold);
+            self.cursor_y += self.lh(46);
+            let h1_sz = self.fs(48.0);
+            let h1_adv = self.lh(58);
+            let h1 = (h1_sz, 12, FontStyle::SansBold);
             for line in self
                 .text
-                .wrap_text(&self.title, 48.0, h1.2, CONTENT_WIDTH as f32)
+                .wrap_text(&self.title, h1_sz, h1.2, width as f32)
                 .iter()
                 .take(3)
             {
-                self.put(CONTENT_LEFT as i32, self.cursor_y as i32, line, h1);
-                self.cursor_y += 58;
+                self.put(left as i32, self.cursor_y as i32, line, h1);
+                self.cursor_y += h1_adv;
             }
             self.cursor_y += 10;
+            self.canvas.draw_hline(left, self.cursor_y, width, 3, 20);
             self.canvas
-                .draw_hline(CONTENT_LEFT, self.cursor_y, CONTENT_WIDTH, 3, 20);
-            self.canvas
-                .draw_hline(CONTENT_LEFT, self.cursor_y + 6, CONTENT_WIDTH, 1, 150);
-            self.cursor_y += 34;
+                .draw_hline(left, self.cursor_y + 6, width, 1, 150);
+            self.cursor_y += self.lh(34);
         } else {
+            let run_sz = self.fs(15.0);
+            let run_y = top.saturating_sub(34) as i32;
+            let rule_y = top.saturating_sub(12);
             let run = self.text.fit_text(
                 &self.title.to_ascii_uppercase(),
-                15.0,
+                run_sz,
                 mono,
-                (CONTENT_WIDTH - 140) as f32,
+                width.saturating_sub(140) as f32,
             );
-            self.put(CONTENT_LEFT as i32, 74, &run, (15.0, 135, mono));
+            self.put(left as i32, run_y, &run, (run_sz, 135, mono));
             let cat = self.category.badge();
-            let cw = self.text.measure_width(cat, 15.0, mono);
+            let cw = self.text.measure_width(cat, run_sz, mono);
             self.put(
-                (CONTENT_RIGHT as f32 - cw).round() as i32,
-                74,
+                (right as f32 - cw).round() as i32,
+                run_y,
                 cat,
-                (15.0, 145, mono),
+                (run_sz, 145, mono),
             );
-            self.canvas
-                .draw_hline(CONTENT_LEFT, 96, CONTENT_WIDTH, 1, 205);
-            self.cursor_y = CONTENT_TOP + 12;
+            self.canvas.draw_hline(left, rule_y, width, 1, 205);
+            self.cursor_y = top + 12;
         }
     }
 
     fn draw_page_folio(&mut self, page_idx: usize) {
         if self.kind != DocKind::Sketch {
+            let f_sz = self.fs(16.5);
             let folio = format!("— {:02} —", page_idx + 1);
-            let fw = self.text.measure_width(&folio, 16.5, FontStyle::Mono);
-            let fx = (CONTENT_LEFT as f32 + (CONTENT_WIDTH as f32 - fw) * 0.5).round() as i32;
-            self.put(fx, 1814, &folio, (16.5, 125, FontStyle::Mono));
+            let fw = self.text.measure_width(&folio, f_sz, FontStyle::Mono);
+            let fx = (self.geom.content_left as f32 + (self.geom.content_width as f32 - fw) * 0.5)
+                .round() as i32;
+            let fy = (self.geom.content_bottom + 30) as i32;
+            self.put(fx, fy, &folio, (f_sz, 125, FontStyle::Mono));
         }
     }
 
     fn draw_dot_grid(&mut self) {
-        for y in (CONTENT_TOP + 24..CONTENT_BOTTOM).step_by(36) {
-            for x in (92..DISPLAY_WIDTH - 76).step_by(36) {
+        let step = if self.geom.profile.is_compact() {
+            32
+        } else {
+            36
+        };
+        let x0 = self.geom.content_left.saturating_sub(56).max(32);
+        let x1 = self.geom.page_w.saturating_sub(56);
+        for y in (self.geom.content_top + 24..self.geom.content_bottom).step_by(step) {
+            for x in (x0..x1).step_by(step) {
                 self.canvas.fill_rect(Rect::new(x, y, 2, 2), 185);
             }
         }
         let label = format!("SKETCHPAD  //  {}", self.title.to_ascii_uppercase());
         self.put(
-            92,
-            (CONTENT_TOP - 20) as i32,
+            x0 as i32,
+            self.geom.content_top.saturating_sub(20) as i32,
             &label,
-            (18.0, 115, FontStyle::Mono),
+            (self.fs(18.0), 115, FontStyle::Mono),
         );
     }
 
@@ -378,7 +470,7 @@ impl<'a> PageBuilder<'a> {
             index,
             width,
             height,
-            margin_divider_x: MARGIN_DIVIDER_X,
+            margin_divider_x: self.geom.profile.margin_divider_x,
             blocks,
         };
         self.pages.push(RenderedPage {
@@ -400,7 +492,9 @@ impl<'a> PageBuilder<'a> {
     }
 
     fn ensure_space(&mut self, needed_h: u32) -> Result<()> {
-        if self.cursor_y + needed_h > CONTENT_BOTTOM && self.cursor_y > CONTENT_TOP + 40 {
+        if self.cursor_y + needed_h > self.geom.content_bottom
+            && self.cursor_y > self.geom.content_top + 40
+        {
             self.flush_page()?;
             self.init_page_chrome();
         }
@@ -410,8 +504,10 @@ impl<'a> PageBuilder<'a> {
     fn anchor(&mut self, kind: BlockKind, y: (u32, u32), src: Src<'_>, excerpt: String) {
         self.block_seq += 1;
         let h = y.1.saturating_sub(y.0).max(20);
-        let bbox = Rect::new(CONTENT_LEFT, y.0, CONTENT_WIDTH, h);
-        let margin_bbox = Rect::new(CONTENT_RIGHT, y.0, DISPLAY_WIDTH - CONTENT_RIGHT, h);
+        let left = self.geom.content_left;
+        let right = self.geom.content_right;
+        let bbox = Rect::new(left, y.0, self.geom.content_width, h);
+        let margin_bbox = Rect::new(right, y.0, self.geom.page_w.saturating_sub(right), h);
         let id = format!("b{:03}", self.block_seq);
         let (page, source_file, source_lines) =
             (self.pages.len(), src.0.map(str::to_string), src.1);
@@ -444,33 +540,35 @@ impl<'a> PageBuilder<'a> {
         if clean.is_empty() || (level <= 2 && self.is_duplicate_masthead_title(clean)) {
             return Ok(());
         }
+        let left = self.geom.content_left;
+        let width = self.geom.content_width;
         self.seen_body_block = true;
         let (size, line_h, pad_top, pad_bot) = match level {
-            1 => (38.0, 48, 34, 18),
-            2 => (33.0, 43, 34, 16),
-            _ => (27.5, 37, 24, 12),
+            1 => (self.fs(38.0), self.lh(48), self.lh(34), self.lh(18)),
+            2 => (self.fs(33.0), self.lh(43), self.lh(34), self.lh(16)),
+            _ => (self.fs(27.5), self.lh(37), self.lh(24), self.lh(12)),
         };
-        let kicker_h = u32::from(level == 2) * 24;
+        let kicker_h = u32::from(level == 2) * self.lh(24);
         let lines = self
             .text
-            .wrap_text(clean, size, FontStyle::SansBold, CONTENT_WIDTH as f32);
+            .wrap_text(clean, size, FontStyle::SansBold, width as f32);
         self.ensure_space(pad_top + kicker_h + lines.len() as u32 * line_h + pad_bot + 16)?;
-        self.cursor_y += u32::from(self.cursor_y > CONTENT_TOP + 24) * pad_top;
+        self.cursor_y += u32::from(self.cursor_y > self.geom.content_top + 24) * pad_top;
         let y0 = self.cursor_y;
         if level == 2 {
             self.section_seq += 1;
             let k = format!("§ {:02}", self.section_seq);
             self.put(
-                CONTENT_LEFT as i32,
+                left as i32,
                 y0 as i32,
                 &k,
-                (16.5, 115, FontStyle::Mono),
+                (self.fs(16.5), 115, FontStyle::Mono),
             );
             self.cursor_y += kicker_h;
         }
         for line in &lines {
             self.put(
-                CONTENT_LEFT as i32,
+                left as i32,
                 self.cursor_y as i32,
                 line,
                 (size, 14, FontStyle::SansBold),
@@ -479,7 +577,7 @@ impl<'a> PageBuilder<'a> {
         }
         if level <= 2 {
             self.canvas.draw_hline(
-                CONTENT_LEFT,
+                left,
                 self.cursor_y + 6,
                 if level == 1 { 128 } else { 84 },
                 3,
@@ -498,11 +596,16 @@ impl<'a> PageBuilder<'a> {
     }
 
     fn measure_word(&self, w: &StyledWord, sz: f32) -> f32 {
+        let code_pad = self.fs(5.5);
         match w.style {
             SpanStyle::Normal => self.text.measure_width(&w.text, sz, FontStyle::Serif),
             SpanStyle::Bold => self.text.measure_width(&w.text, sz, FontStyle::SerifBold),
             SpanStyle::Italic => self.text.measure_width(&w.text, sz, FontStyle::SerifItalic),
-            SpanStyle::Code => self.text.measure_width(&w.text, sz - 5.5, FontStyle::Mono) + 14.0,
+            SpanStyle::Code => {
+                self.text
+                    .measure_width(&w.text, sz - code_pad, FontStyle::Mono)
+                    + 14.0
+            }
         }
     }
 
@@ -573,64 +676,74 @@ impl<'a> PageBuilder<'a> {
         }
         self.seen_body_block = true;
 
+        let left = self.geom.content_left;
+        let width = self.geom.content_width;
         let (size, line_h, vpad) = if quote {
-            (27.5, 42u32, 28u32)
+            (self.fs(27.5), self.lh(42), self.lh(28))
         } else {
-            (29.0, 45u32, 0u32)
+            (self.fs(29.0), self.lh(45), 0u32)
         };
         let sp_w = self
             .text
             .measure_width(" ", size, FontStyle::Serif)
             .max(6.5);
-        let d_ind = li.map(|(_, d)| (d.min(4) as u32) * 36).unwrap_or(0);
+        let d_ind = li
+            .map(|(_, d)| (d.min(4) as u32) * self.lh(36))
+            .unwrap_or(0);
         let b_ind = match (quote, li) {
             (true, _) => 34,
             (_, Some((b, _))) if b == "•" || b.is_empty() => 34,
-            (_, Some((b, _))) => {
-                (self.text.measure_width(b, 23.0, FontStyle::Mono).ceil() as u32 + 18).max(40)
-            }
+            (_, Some((b, _))) => (self
+                .text
+                .measure_width(b, self.fs(23.0), FontStyle::Mono)
+                .ceil() as u32
+                + 18)
+                .max(40),
             _ => 0,
         };
         let indent = d_ind + b_ind;
         let lines = self.wrap_spans(
             spans,
             size,
-            CONTENT_WIDTH.saturating_sub(indent + u32::from(quote) * 22) as f32,
+            width.saturating_sub(indent + u32::from(quote) * 22) as f32,
         );
         let mut idx = 0usize;
         while idx < lines.len() {
-            if self.cursor_y + line_h + vpad + 8 > CONTENT_BOTTOM {
+            if self.cursor_y + line_h + vpad + 8 > self.geom.content_bottom {
                 self.flush_page()?;
                 self.init_page_chrome();
                 continue;
             }
             let take = (lines.len() - idx).min(
-                ((CONTENT_BOTTOM.saturating_sub(self.cursor_y + vpad + 8)) / line_h).max(1)
-                    as usize,
+                ((self
+                    .geom
+                    .content_bottom
+                    .saturating_sub(self.cursor_y + vpad + 8))
+                    / line_h)
+                    .max(1) as usize,
             );
             let chunk = &lines[idx..idx + take];
             let (y0, block_h) = (self.cursor_y, chunk.len() as u32 * line_h + vpad);
 
             if quote {
                 self.canvas
-                    .fill_rect(Rect::new(CONTENT_LEFT, y0, CONTENT_WIDTH, block_h), 246);
-                self.canvas
-                    .fill_rect(Rect::new(CONTENT_LEFT, y0, 5, block_h), 24);
-                self.cursor_y += 14;
+                    .fill_rect(Rect::new(left, y0, width, block_h), 246);
+                self.canvas.fill_rect(Rect::new(left, y0, 5, block_h), 24);
+                self.cursor_y += vpad / 2;
             }
             if let Some((b, d)) = (idx == 0)
                 .then_some(li)
                 .flatten()
                 .filter(|(b, _)| !b.is_empty())
             {
-                let bx = CONTENT_LEFT + d_ind;
-                let sq = Rect::new(bx + 10, self.cursor_y + 13, 8, 8);
+                let bx = left + d_ind;
+                let sq = Rect::new(bx + 10, self.cursor_y + self.lh(13), 8, 8);
                 if b != "•" {
                     self.put(
                         (bx + 4) as i32,
                         (self.cursor_y + 4) as i32,
                         b,
-                        (22.5, 35, FontStyle::Mono),
+                        (self.fs(22.5), 35, FontStyle::Mono),
                     );
                 } else if d == 0 {
                     self.canvas.fill_rect(sq, 24);
@@ -639,25 +752,24 @@ impl<'a> PageBuilder<'a> {
                 }
             }
             for line in chunk {
-                let mut pen_x = (CONTENT_LEFT + indent) as f32;
+                let mut pen_x = (left + indent) as f32;
                 for word in line {
                     pen_x += if word.space_before { sp_w } else { 0.0 };
                     let (px, py) = (pen_x.round() as i32, self.cursor_y as i32);
                     if word.style == SpanStyle::Code {
-                        let c_sz = size - 5.5;
+                        let c_sz = size - self.fs(5.5);
                         let pw = self
                             .text
                             .measure_width(&word.text, c_sz, FontStyle::Mono)
                             .ceil() as u32
                             + 12;
-                        // Size the pill from the mono font's metrics so descenders
-                        // (g, p, y) and underscores stay inside it instead of being
-                        // clipped. Capped so it never touches the next line's pill.
                         let (asc, desc) = self.text.line_metrics(c_sz, FontStyle::Mono);
                         let pill_y = self.cursor_y + 4;
                         let text_y = pill_y + 4;
                         let bottom = (text_y as f32 + asc + desc).ceil() as u32 + 3;
-                        let pill_h = bottom.saturating_sub(pill_y).clamp(29, line_h - 8);
+                        let pill_h = bottom
+                            .saturating_sub(pill_y)
+                            .clamp(self.lh(29), line_h.saturating_sub(self.lh(8)));
                         let pill = Rect::new(px as u32, pill_y, pw, pill_h);
                         self.canvas.fill_rect(pill, 240);
                         self.canvas.stroke_rect(pill, 1, 200);
@@ -688,7 +800,7 @@ impl<'a> PageBuilder<'a> {
                 }
                 self.cursor_y += line_h;
             }
-            self.cursor_y += u32::from(quote) * 14;
+            self.cursor_y += u32::from(quote) * (vpad / 2);
             let kind = if quote {
                 BlockKind::BlockQuote
             } else if li.is_some() {
@@ -708,7 +820,12 @@ impl<'a> PageBuilder<'a> {
                 self.init_page_chrome();
             }
         }
-        self.cursor_y += u32::from(!lines.is_empty()) * if li.is_some() { 13 } else { 24 };
+        self.cursor_y += u32::from(!lines.is_empty())
+            * if li.is_some() {
+                self.lh(13)
+            } else {
+                self.lh(24)
+            };
         Ok(())
     }
 
@@ -738,22 +855,26 @@ impl<'a> PageBuilder<'a> {
             return Ok(());
         }
         self.seen_body_block = true;
+        let left = self.geom.content_left;
+        let width = self.geom.content_width;
+        let cap_sz = self.fs(21.5);
+        let cap_lh = self.lh(30);
         let (cap, it) = (m.1.trim(), FontStyle::SerifItalic);
         let cap_lines = if cap.is_empty() {
             Vec::new()
         } else {
-            self.text.wrap_text(cap, 21.5, it, CONTENT_WIDTH as f32)
+            self.text.wrap_text(cap, cap_sz, it, width as f32)
         };
-        let cap_h = u32::from(!cap_lines.is_empty()) * (10 + cap_lines.len() as u32 * 30);
-        let max_h = CONTENT_BOTTOM
-            .saturating_sub(CONTENT_TOP + 40 + cap_h)
+        let cap_h = u32::from(!cap_lines.is_empty()) * (10 + cap_lines.len() as u32 * cap_lh);
+        let max_h = self
+            .geom
+            .content_bottom
+            .saturating_sub(self.geom.content_top + 40 + cap_h)
             .max(80);
-        let (dw, dh, px): (u32, u32, Cow<'_, [u8]>) = if bmp.height > max_h
-            || bmp.width > CONTENT_WIDTH
-        {
-            let s = (CONTENT_WIDTH as f32 / bmp.width as f32).min(max_h as f32 / bmp.height as f32);
+        let (dw, dh, px): (u32, u32, Cow<'_, [u8]>) = if bmp.height > max_h || bmp.width > width {
+            let s = (width as f32 / bmp.width as f32).min(max_h as f32 / bmp.height as f32);
             let (nw, nh) = (
-                ((bmp.width as f32 * s).round() as u32).clamp(1, CONTENT_WIDTH),
+                ((bmp.width as f32 * s).round() as u32).clamp(1, width),
                 ((bmp.height as f32 * s).round() as u32).clamp(1, max_h),
             );
             let Some(img) = GrayImage::from_raw(bmp.width, bmp.height, bmp.pixels.clone()) else {
@@ -768,31 +889,30 @@ impl<'a> PageBuilder<'a> {
             (bmp.width, bmp.height, Cow::Borrowed(&bmp.pixels))
         };
 
-        if self.cursor_y + dh + cap_h + 8 > CONTENT_BOTTOM && !self.current_blocks.is_empty() {
+        if self.cursor_y + dh + cap_h + 8 > self.geom.content_bottom
+            && !self.current_blocks.is_empty()
+        {
             self.flush_page()?;
             self.init_page_chrome();
         }
-        let (y0, dx) = (
-            self.cursor_y,
-            CONTENT_LEFT + CONTENT_WIDTH.saturating_sub(dw) / 2,
-        );
+        let (y0, dx) = (self.cursor_y, left + width.saturating_sub(dw) / 2);
         self.canvas.blit_gray(dx, y0, dw, dh, &px);
         if m.3 {
             self.canvas.stroke_rect(Rect::new(dx, y0, dw, dh), 1, 205);
         }
         self.cursor_y += dh + u32::from(!cap_lines.is_empty()) * 10;
         for l in &cap_lines {
-            let lx = CONTENT_LEFT as f32
-                + (CONTENT_WIDTH as f32 - self.text.measure_width(l, 21.5, it)).max(0.0) * 0.5;
-            self.put(lx.round() as i32, self.cursor_y as i32, l, (21.5, 60, it));
-            self.cursor_y += 30;
+            let lx = left as f32
+                + (width as f32 - self.text.measure_width(l, cap_sz, it)).max(0.0) * 0.5;
+            self.put(lx.round() as i32, self.cursor_y as i32, l, (cap_sz, 60, it));
+            self.cursor_y += cap_lh;
         }
         let ex =
             m.2.or((!cap.is_empty()).then_some(cap))
                 .unwrap_or("Figure")
                 .to_string();
         self.anchor(m.0, (y0, self.cursor_y), src, ex);
-        self.cursor_y += 24;
+        self.cursor_y += self.lh(24);
         Ok(())
     }
 
@@ -801,34 +921,38 @@ impl<'a> PageBuilder<'a> {
         if raw.is_empty() {
             return Ok(());
         }
-        if let Some(bmp) = render_tex_via_command(raw, true, self.math_command, CONTENT_WIDTH) {
+        let left = self.geom.content_left;
+        let width = self.geom.content_width;
+        if let Some(bmp) = render_tex_via_command(raw, true, self.math_command, width) {
             return self.add_bitmap(&bmp, (BlockKind::Math, "", Some(raw), false), src);
         }
         self.seen_body_block = true;
+        let m_sz = self.fs(30.0);
+        let m_lh = self.lh(44);
         let uni = tex_to_unicode(raw);
         let lines = self
             .text
-            .wrap_text(&uni, 30.0, it, (CONTENT_WIDTH - 96) as f32);
-        let box_h = lines.len() as u32 * 44 + 24;
+            .wrap_text(&uni, m_sz, it, width.saturating_sub(96) as f32);
+        let box_h = lines.len() as u32 * m_lh + 24;
         self.ensure_space(box_h + 12)?;
         let (y0, br) = (
             self.cursor_y,
-            Rect::new(CONTENT_LEFT + 20, self.cursor_y, CONTENT_WIDTH - 40, box_h),
+            Rect::new(left + 20, self.cursor_y, width - 40, box_h),
         );
         self.canvas.fill_rect(br, 248);
         self.canvas.draw_vline(br.x, br.y, br.h, 3, 95);
         self.cursor_y += 12;
         for line in &lines {
-            let lx = CONTENT_LEFT as f32
-                + (CONTENT_WIDTH as f32 - self.text.measure_width(line, 30.0, it)).max(48.0) * 0.5;
+            let lx = left as f32
+                + (width as f32 - self.text.measure_width(line, m_sz, it)).max(48.0) * 0.5;
             self.put_clip(
                 lx.round() as i32,
                 self.cursor_y as i32,
                 line,
-                (30.0, 16, it),
+                (m_sz, 16, it),
                 br,
             );
-            self.cursor_y += 44;
+            self.cursor_y += m_lh;
         }
         self.cursor_y += 12;
         let ex = if uni == raw {
@@ -860,12 +984,19 @@ impl<'a> PageBuilder<'a> {
         }
         self.seen_body_block = true;
 
+        let left = self.geom.content_left;
+        let width = self.geom.content_width;
+        let hdr_sz = self.fs(22.0);
+        let cell_sz = self.fs(23.0);
+        let row_step = self.lh(31);
+        let row_pad = self.lh(20);
+
         let mut weights = vec![96.0f32; cols];
         for &(is_h, row) in &all {
             let (sz, st) = if is_h {
-                (22.0, FontStyle::SansBold)
+                (hdr_sz, FontStyle::SansBold)
             } else {
-                (23.0, FontStyle::Serif)
+                (cell_sz, FontStyle::Serif)
             };
             for (c, cell) in row.iter().take(cols).enumerate() {
                 weights[c] =
@@ -874,11 +1005,11 @@ impl<'a> PageBuilder<'a> {
         }
         let (sum_w, mut col_w, mut used) = (weights.iter().sum::<f32>(), vec![0u32; cols], 0u32);
         for c in 0..cols {
-            let prop = ((weights[c] / sum_w) * CONTENT_WIDTH as f32).round() as u32;
+            let prop = ((weights[c] / sum_w) * width as f32).round() as u32;
             col_w[c] = if c + 1 == cols {
-                CONTENT_WIDTH.saturating_sub(used).max(60)
+                width.saturating_sub(used).max(60)
             } else {
-                prop.clamp(80, CONTENT_WIDTH.saturating_sub(used + 80))
+                prop.clamp(80, width.saturating_sub(used + 80))
             };
             used += col_w[c];
         }
@@ -887,9 +1018,9 @@ impl<'a> PageBuilder<'a> {
         for (is_hdr, row) in all {
             excerpt.push(row[..row.len().min(cols)].join(" | "));
             let p = if is_hdr {
-                (22.0, 12, FontStyle::SansBold)
+                (hdr_sz, 12, FontStyle::SansBold)
             } else {
-                (23.0, 20, FontStyle::Serif)
+                (cell_sz, 20, FontStyle::Serif)
             };
             let wrap_c = |c: usize| {
                 self.text.wrap_text(
@@ -900,12 +1031,14 @@ impl<'a> PageBuilder<'a> {
                 )
             };
             let cells: Vec<Vec<String>> = (0..cols).map(wrap_c).collect();
-            let row_h = cells.iter().map(Vec::len).max().unwrap_or(1).max(1) as u32 * 31 + 20;
+            let row_h =
+                cells.iter().map(Vec::len).max().unwrap_or(1).max(1) as u32 * row_step + row_pad;
 
-            if self.cursor_y + row_h + 8 > CONTENT_BOTTOM && !self.current_blocks.is_empty() {
+            if self.cursor_y + row_h + 8 > self.geom.content_bottom
+                && !self.current_blocks.is_empty()
+            {
                 if open {
-                    self.canvas
-                        .draw_hline(CONTENT_LEFT, self.cursor_y, CONTENT_WIDTH, 2, 35);
+                    self.canvas.draw_hline(left, self.cursor_y, width, 2, 35);
                     let ex = std::mem::take(&mut excerpt).join(" / ");
                     self.anchor(BlockKind::Table, (y0, self.cursor_y + 2), src, ex);
                 }
@@ -915,23 +1048,22 @@ impl<'a> PageBuilder<'a> {
             }
             if !open {
                 y0 = self.cursor_y;
-                self.canvas
-                    .draw_hline(CONTENT_LEFT, y0, CONTENT_WIDTH, 2, 24);
+                self.canvas.draw_hline(left, y0, width, 2, 24);
                 self.cursor_y += 2;
                 open = true;
             }
             let ry = self.cursor_y;
             if is_hdr {
                 self.canvas
-                    .fill_rect(Rect::new(CONTENT_LEFT, ry, CONTENT_WIDTH, row_h), 240);
+                    .fill_rect(Rect::new(left, ry, width, row_h), 240);
             }
-            let mut cx = CONTENT_LEFT;
+            let mut cx = left;
             for (c, clines) in cells.iter().enumerate() {
                 let clip = Rect::new(cx, ry, col_w[c], row_h);
                 for (li, ltxt) in clines.iter().enumerate() {
                     self.put_clip(
                         (cx + 10) as i32,
-                        (ry + 10 + li as u32 * 31) as i32,
+                        (ry + 10 + li as u32 * row_step) as i32,
                         ltxt,
                         p,
                         clip,
@@ -941,13 +1073,11 @@ impl<'a> PageBuilder<'a> {
             }
             self.cursor_y += row_h;
             let (th, col) = if is_hdr { (2, 28) } else { (1, 195) };
-            self.canvas
-                .draw_hline(CONTENT_LEFT, self.cursor_y, CONTENT_WIDTH, th, col);
+            self.canvas.draw_hline(left, self.cursor_y, width, th, col);
             self.cursor_y += th;
         }
         if open {
-            self.canvas
-                .draw_hline(CONTENT_LEFT, self.cursor_y, CONTENT_WIDTH, 2, 35);
+            self.canvas.draw_hline(left, self.cursor_y, width, 2, 35);
             self.cursor_y += 2;
             self.anchor(
                 BlockKind::Table,
@@ -956,14 +1086,26 @@ impl<'a> PageBuilder<'a> {
                 excerpt.join(" / "),
             );
         }
-        self.cursor_y += 24;
+        self.cursor_y += self.lh(24);
         Ok(())
     }
 
     fn add_code_block(&mut self, code: &str, src: Src<'_>) -> Result<()> {
         self.seen_body_block = true;
-        let (line_h, pad_x, pad_y, max_c, pen) =
-            (32u32, 22u32, 16u32, 72usize, (21.5, 22, FontStyle::Mono));
+        let left = self.geom.content_left;
+        let width = self.geom.content_width;
+        let code_sz = self.fs(21.5);
+        let char_w = self
+            .text
+            .measure_width("M", code_sz, FontStyle::Mono)
+            .max(8.0);
+        let pad_x = 22u32;
+        let max_c = if self.geom.profile.is_compact() {
+            ((width.saturating_sub(pad_x * 2) as f32 / char_w).floor() as usize).clamp(32, 72)
+        } else {
+            72usize
+        };
+        let (line_h, pad_y, pen) = (self.lh(32), self.lh(16), (code_sz, 22, FontStyle::Mono));
         let mut wrapped: Vec<String> = Vec::new();
         for raw in code.lines() {
             let exp = raw.replace('\t', "    ");
@@ -976,7 +1118,10 @@ impl<'a> PageBuilder<'a> {
         }
         let mut idx = 0usize;
         while idx < wrapped.len() {
-            let avail_h = CONTENT_BOTTOM.saturating_sub(self.cursor_y + pad_y * 2 + 8);
+            let avail_h = self
+                .geom
+                .content_bottom
+                .saturating_sub(self.cursor_y + pad_y * 2 + 8);
             if avail_h < line_h {
                 self.flush_page()?;
                 self.init_page_chrome();
@@ -987,7 +1132,7 @@ impl<'a> PageBuilder<'a> {
                 .min(wrapped.len() - idx);
             let chunk = &wrapped[idx..idx + take];
             let (y0, box_h) = (self.cursor_y, chunk.len() as u32 * line_h + pad_y * 2);
-            let box_rect = Rect::new(CONTENT_LEFT, y0, CONTENT_WIDTH, box_h);
+            let box_rect = Rect::new(left, y0, width, box_h);
 
             self.canvas.fill_rect(box_rect, 244);
             self.canvas.stroke_rect(box_rect, 2, 175);
@@ -996,7 +1141,7 @@ impl<'a> PageBuilder<'a> {
             self.cursor_y += pad_y;
             for line in chunk {
                 self.put_clip(
-                    (CONTENT_LEFT + pad_x) as i32,
+                    (left + pad_x) as i32,
                     self.cursor_y as i32,
                     line,
                     pen,
@@ -1017,18 +1162,25 @@ impl<'a> PageBuilder<'a> {
                 self.init_page_chrome();
             }
         }
-        self.cursor_y += if wrapped.is_empty() { 0 } else { 24 };
+        self.cursor_y += if wrapped.is_empty() { 0 } else { self.lh(24) };
         Ok(())
     }
 
     fn add_rule(&mut self) -> Result<()> {
         self.ensure_space(36)?;
         self.cursor_y += 14;
-        let mid = CONTENT_LEFT + CONTENT_WIDTH / 2;
+        let left = self.geom.content_left;
+        let right = self.geom.content_right;
+        let inset = if self.geom.profile.is_compact() {
+            110
+        } else {
+            180
+        };
+        let mid = left + self.geom.content_width / 2;
         self.canvas.draw_hline(
-            CONTENT_LEFT + 180,
+            left + inset,
             self.cursor_y + 4,
-            mid - CONTENT_LEFT - 230,
+            mid.saturating_sub(left + inset + 50),
             1,
             190,
         );
@@ -1039,7 +1191,7 @@ impl<'a> PageBuilder<'a> {
         self.canvas.draw_hline(
             mid + 50,
             self.cursor_y + 4,
-            CONTENT_RIGHT - 180 - (mid + 50),
+            right.saturating_sub(inset + mid + 50),
             1,
             190,
         );
@@ -1257,7 +1409,7 @@ fn render_markdown(builder: &mut PageBuilder, content: &str, source_path: Option
                             st.set(4, false);
                             let cap = extract_svg_caption(&st.bufs[0]);
                             let shown = if cap == "Diagram" { "" } else { cap.as_str() };
-                            match render_svg_for_eink(&st.bufs[0], CONTENT_WIDTH) {
+                            match render_svg_for_eink(&st.bufs[0], builder.geom.content_width) {
                                 Ok(bmp) => {
                                     // Ignore PNG encoding failure on SVG figure block during pagination.
                                     let _ = builder.add_figure(&bmp, shown, src);
@@ -1590,5 +1742,36 @@ $$\sum_{i=1}^n \alpha_i \times x_i^2 \le \infty$$
         assert!(blocks
             .iter()
             .any(|b| b.kind == BlockKind::Paragraph && b.text_excerpt.contains("[Diagram]")));
+    }
+
+    #[test]
+    fn renders_compact_pw3_viewport_with_valid_rle_and_bounds() {
+        let md = "# Compact Viewport\n\n## Section One\n\n\
+                  Body paragraph with **bold** and `inline_code` that wraps cleanly across the 1072x1448 Paperwhite 3 page.\n\n\
+                  | Key | Val |\n| --- | --- |\n| dpi | 300 |\n";
+        let pages = render_document_for_profile(
+            "Compact Viewport",
+            DocCategory::Reading,
+            DocKind::Markdown,
+            md,
+            Some("notes.md"),
+            &HashMap::new(),
+            &[],
+            DeviceProfile::KINDLE_PW3,
+        )
+        .unwrap();
+        assert!(!pages.is_empty());
+        let p0 = &pages[0];
+        assert_eq!(p0.meta.width, 1072);
+        assert_eq!(p0.meta.height, 1448);
+        assert_eq!(
+            p0.meta.margin_divider_x,
+            DeviceProfile::KINDLE_PW3.margin_divider_x
+        );
+        let decoded = kainote_protocol::rle::decode_rle(&p0.rle_bytes, 1072 * 1448);
+        assert_eq!(decoded.len(), 1072 * 1448);
+        for blk in &p0.meta.blocks {
+            assert!(blk.bbox.right() <= 1072 && blk.bbox.bottom() <= 1448);
+        }
     }
 }

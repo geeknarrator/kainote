@@ -5,12 +5,11 @@ use anyhow::{bail, Result};
 use chrono::Utc;
 use kainote_protocol::{
     InlineReply, Rect, SketchAskRequest, SketchAskResponse, SketchTaskStatus, Stroke, ToolKind,
-    DISPLAY_HEIGHT, DISPLAY_WIDTH,
 };
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::ai::{compute_reply_placement, parse_qa_reply, sanitize_margin_reply};
+use crate::ai::{compute_reply_placement_in, parse_qa_reply, sanitize_margin_reply};
 use crate::bots::{BotConfig, BotRequest};
 use crate::config::AppConfig;
 
@@ -538,13 +537,15 @@ fn build_sketch_inline_reply(
     } else {
         48
     };
+    let vw = req.view_w.round().clamp(320.0, 2400.0) as u32;
+    let vh = req.view_h.round().clamp(320.0, 2400.0) as u32;
     let anchor_rect = Rect::new(
-        DISPLAY_WIDTH.saturating_sub(420),
-        anchor_y.min(DISPLAY_HEIGHT.saturating_sub(140)),
+        vw.saturating_sub(420),
+        anchor_y.min(vh.saturating_sub(140)),
         320,
         anchor_h,
     );
-    let placement = compute_reply_placement(anchor_rect, &clean, &[]);
+    let placement = compute_reply_placement_in(anchor_rect, &clean, &[], vw, vh);
     let q_clean = question
         .map(|q| sanitize_margin_reply(&q))
         .filter(|q| !q.is_empty());

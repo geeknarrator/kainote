@@ -1,6 +1,6 @@
 # Kainote
 
-**Turn a reMarkable 1 into an AI reading tablet.** Your computer finds good articles and papers, lays them out for e-ink, and sends them to the tablet. You read, write a question in the margin, and an AI answer appears next to your handwriting.
+**Turn a reMarkable 1 or Kindle Paperwhite 3 into an AI reading tablet.** Your computer finds good articles and papers, lays them out for e-ink, and sends them to the tablet. You read, write a question in the margin, and an AI answer appears next to your handwriting.
 
 <p align="center">
   <img src="docs/images/page.png" width="420" alt="A Kainote page on the reMarkable 1: title, key points, a diagram, a quote and a table, in black and white">
@@ -23,12 +23,19 @@ flowchart LR
   end
   WEB["RSS · arXiv · web · X"] --> D
   AG["Your agents<br/>(push plans, read reviews)"] <--> D
-  D <-- "pages, ink, questions<br/>USB or Wi-Fi" --> T["reMarkable 1<br/>kainote-device"]
+  D <-- "pages, ink, questions<br/>USB or Wi-Fi" --> T["reMarkable 1 / Kindle PW3<br/>kainote-device"]
 ```
 
 The tablet is a thin, fast client: it draws pages and captures ink. Everything else (fetching, layout, AI, storage) runs on your computer, in `~/.kainote/`.
 
 ## Set it up
+
+Kainote supports two e-ink devices, each with its own setup flow:
+
+- **reMarkable 1** (`1404 × 1872`, EMR stylus) — follow the steps below.
+- **Kindle Paperwhite 3 (7th Gen)** (`1072 × 1448`, jailbroken, capacitive stylus + frontlight) — see the dedicated guide in [deploy/kindle/README.md](deploy/kindle/README.md).
+
+### reMarkable 1
 
 You need:
 
@@ -38,7 +45,7 @@ You need:
 
 > **Let an agent do it.** Open this repository in a coding agent (Claude Code, Codex, Cursor, …) and say *"Set up Kainote on my reMarkable 1."* It follows [AGENTS.md](AGENTS.md) and stops to ask you for the two things only you can do: typing the tablet's password once, and saying yes before it replaces the tablet's software.
 
-### 1. Connect your reMarkable
+#### 1. Connect your reMarkable
 
 1. Plug the tablet into your Mac with USB and unlock it. Over USB the tablet is always at **`10.11.99.1`** and your Mac is `10.11.99.2`.
 2. Find the tablet's root password: on the tablet, open **Settings → Help → Copyrights and licenses** (on some firmware: **General → Help → About → Copyrights and licenses**). The password and the tablet's IP addresses are under **GPLv3 Compliance** at the bottom.
@@ -50,7 +57,7 @@ You need:
 
    No SSH key yet? Run `ssh-keygen -t ed25519` first.
 
-### 2. Check everything
+#### 2. Check everything
 
 ```bash
 git clone https://github.com/geeknarrator/kainote.git && cd kainote
@@ -60,7 +67,7 @@ rustup target add armv7-unknown-linux-musleabihf
 
 `--check` changes nothing. It confirms your tools, the SSH login, that the device really is a reMarkable 1, its firmware, and free space. Fix anything marked `FAIL`, then run it again.
 
-### 3. Install
+#### 3. Install
 
 ```bash
 ./deploy/deploy.sh
@@ -72,7 +79,7 @@ macOS may ask whether `kainote-daemon` may accept incoming network connections. 
 
 To deploy over Wi-Fi instead of USB, pass the tablet's address: `./deploy/deploy.sh 192.168.1.50`.
 
-### Undo
+#### Undo
 
 | You want to | Run |
 |---|---|
@@ -118,7 +125,7 @@ kainote-daemon search <doc-id> "checkpoint barrier"    # full-text search in one
 
 (`kainote-daemon` is `./target/release/kainote-daemon` in this folder.)
 
-**No tablet?** Try it all on your Mac: run `cargo run -p kainote-daemon -- serve --seed-demo` in one terminal and `cargo run -p kainote-device` in another. A window simulates the tablet.
+**No tablet?** Try it all on your Mac: run `cargo run -p kainote-daemon -- serve --seed-demo` in one terminal and `cargo run -p kainote-device` (or `-- --device pw3 --scale 1` for the Kindle Paperwhite 3 layout) in another. A window simulates the tablet.
 
 ## Configure
 
@@ -157,7 +164,7 @@ url = "https://brooker.co.za/blog/rss.xml"
 
 ## Known limitations
 
-- **reMarkable 1 only.** The deploy script refuses other models. Kainote drives the rM1 display directly.
+- **reMarkable 1 and jailbroken Kindle Paperwhite 3 only.** `./deploy/deploy.sh` is for reMarkable 1 and refuses other models; Kindle PW3 uses its own USB launcher ([deploy/kindle/README.md](deploy/kindle/README.md)). reMarkable 2 and Paper Pro are not supported yet.
 - **Tested on firmware 3.29.1.** A reMarkable OS update replaces the system partition and brings the stock software back. Kainote's files survive in `/home/root`, and `reinstall-kainote.sh` puts it back in seconds.
 - **It replaces the stock app while it runs.** Stock notebooks, reMarkable cloud sync and handwriting conversion are not available until you switch back (Left + Right).
 - **Your computer must be on for new content and AI.** Reading and writing work offline. To avoid that, run the daemon on an always-on Raspberry Pi or VPS ([docs/self-hosting.md](docs/self-hosting.md)). Ink is saved on the tablet and sent when the computer is back.
@@ -179,7 +186,7 @@ cargo build --release --target armv7-unknown-linux-musleabihf -p kainote-device 
 | Crate | What it is |
 |---|---|
 | `kainote-protocol` | Types shared by tablet and daemon, request signing |
-| `kainote-hal` | Display, pen and buttons on the rM1, plus a desktop simulator |
+| `kainote-hal` | Shared Linux EPDC/evdev drivers for rM1 & Kindle PW3, plus a desktop simulator |
 | `kainote-device` | The tablet app |
 | `kainote-daemon` | The computer side: HTTP server, reader, layout, AI bots, extensions |
 
@@ -187,4 +194,4 @@ Design notes: [docs/design/reader-and-extensions.md](docs/design/reader-and-exte
 
 ## License
 
-[MIT](LICENSE). Not affiliated with reMarkable AS.
+[MIT](LICENSE). Not affiliated with reMarkable AS or Amazon.
