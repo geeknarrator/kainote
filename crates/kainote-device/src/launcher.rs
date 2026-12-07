@@ -6,25 +6,58 @@ use kainote_hal::icons::{draw_battery_icon, fill_dither_light};
 use kainote_hal::{
     Canvas, FontStyle, InputEvent, PhysicalButton, PlatformBackend, RefreshMode, TextRenderer,
 };
-use kainote_protocol::{Rect, DISPLAY_HEIGHT, DISPLAY_WIDTH};
+use kainote_protocol::{DeviceProfile, Rect};
 
 pub const KAINOTE_EXIT_CODE: i32 = 10;
 pub const STOCK_OS_EXIT_CODE: i32 = 20;
 
-const TOP_H: u32 = 108;
-const FOOTER_Y: u32 = DISPLAY_HEIGHT - 76;
+struct LauncherLayout {
+    w: u32,
+    h: u32,
+    top_h: u32,
+    footer_y: u32,
+    footer_h: u32,
+    card_kainote: Rect,
+    card_stock: Rect,
+    status_panel: Rect,
+    footer_left: Rect,
+    footer_right: Rect,
+    compact: bool,
+}
 
-const CARD_KAINOTE: Rect = Rect::new(72, 344, DISPLAY_WIDTH - 144, 492);
-const CARD_STOCK: Rect = Rect::new(72, 902, DISPLAY_WIDTH - 144, 492);
-const STATUS_PANEL: Rect = Rect::new(72, 1468, DISPLAY_WIDTH - 144, 212);
-
-const FOOTER_LEFT: Rect = Rect::new(0, FOOTER_Y, DISPLAY_WIDTH / 2, 76);
-const FOOTER_RIGHT: Rect = Rect::new(
-    DISPLAY_WIDTH / 2,
-    FOOTER_Y,
-    DISPLAY_WIDTH - DISPLAY_WIDTH / 2,
-    76,
-);
+impl LauncherLayout {
+    fn for_profile(profile: DeviceProfile) -> Self {
+        let w = profile.width;
+        let h = profile.height;
+        let compact = profile.is_compact();
+        let top_h = if compact { 88 } else { 108 };
+        let footer_h = if compact { 64 } else { 76 };
+        let footer_y = h - footer_h;
+        let pad_x = if compact { 40 } else { 72 };
+        let card_w = w - 2 * pad_x;
+        let card_h = if compact { 370 } else { 492 };
+        let k_y = if compact { 258 } else { 344 };
+        let gap = if compact { 38 } else { 66 };
+        let s_y = k_y + card_h + gap;
+        let st_y = s_y + card_h + gap;
+        let st_h = footer_y
+            .saturating_sub(st_y + if compact { 28 } else { 124 })
+            .min(if compact { 164 } else { 212 });
+        Self {
+            w,
+            h,
+            top_h,
+            footer_y,
+            footer_h,
+            card_kainote: Rect::new(pad_x, k_y, card_w, card_h),
+            card_stock: Rect::new(pad_x, s_y, card_w, card_h),
+            status_panel: Rect::new(pad_x, st_y, card_w, st_h),
+            footer_left: Rect::new(0, footer_y, w / 2, footer_h),
+            footer_right: Rect::new(w / 2, footer_y, w - w / 2, footer_h),
+            compact,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootChoice {
@@ -41,16 +74,18 @@ impl BootChoice {
     }
 }
 
-/// Interactive OS Boot Selector for reMarkable 1.
+/// Interactive OS Boot Selector for e-ink hardware.
 /// Waits cleanly for explicit user selection (finger touch, stylus tap, or Left/Right buttons).
 pub fn run_boot_launcher(backend: &mut dyn PlatformBackend) -> Result<BootChoice> {
-    let mut canvas = Canvas::default();
+    let profile = backend.profile();
+    let lay = LauncherLayout::for_profile(profile);
+    let mut canvas = Canvas::new(lay.w, lay.h);
     let mut text = TextRenderer::load_system();
     let battery = backend.battery_percent();
-    let full = Rect::new(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+    let full = Rect::new(0, 0, lay.w, lay.h);
     let started_at = Instant::now();
 
-    render_full(&mut canvas, &mut text, battery, None);
+    render_full(&mut canvas, &mut text, &lay, battery, None);
     // FullClear wipes the kernel boot splash cleanly with zero ghosting.
     backend.present(&canvas, full, RefreshMode::FullClear)?;
 
@@ -71,7 +106,7 @@ pub fn run_boot_launcher(backend: &mut dyn PlatformBackend) -> Result<BootChoice
                 match *ev {
                     InputEvent::Quit => return Ok(BootChoice::Kainote),
                     InputEvent::ForceRefresh => {
-                        render_full(&mut canvas, &mut text, battery, None);
+                        render_full(&mut canvas, &mut text, &lay, battery, None);
                         backend.present(&canvas, full, RefreshMode::FullClear)?;
                     }
                     InputEvent::ButtonPress(PhysicalButton::Left) => {
@@ -83,13 +118,13 @@ pub fn run_boot_launcher(backend: &mut dyn PlatformBackend) -> Result<BootChoice
                         break;
                     }
                     InputEvent::TouchTap { x, y } => {
-                        if let Some(c) = handle_tap(x, y) {
+                        if let Some(c) = handle_tap(&lay, x, y) {
                             choice = Some(c);
                             break;
                         }
                     }
                     InputEvent::PenDown { x, y, .. } => {
-                        if let Some(c) = handle_tap(x as u32, y as u32) {
+                        if let Some(c) = handle_tap(&lay, x as u32, y as u32) {
                             choice = Some(c);
                             break;
                         }
@@ -100,8 +135,8 @@ pub fn run_boot_launcher(backend: &mut dyn PlatformBackend) -> Result<BootChoice
         }
 
         if let Some(selected) = choice {
-            render_status_panel(&mut canvas, &mut text, Some(selected));
-            backend.present(&canvas, STATUS_PANEL, RefreshMode::Crisp)?;
+            render_status_panel(&mut canvas, &mut text, &lay, Some(selected));
+            backend.present(&canvas, lay.status_panel, RefreshMode::Crisp)?;
             // Give the EPDC a moment to display the confirmation banner before handoff.
             thread::sleep(Duration::from_millis(220));
             return Ok(selected);
@@ -113,11 +148,11 @@ pub fn run_boot_launcher(backend: &mut dyn PlatformBackend) -> Result<BootChoice
     Ok(BootChoice::Kainote)
 }
 
-fn handle_tap(x: u32, y: u32) -> Option<BootChoice> {
-    if CARD_KAINOTE.contains(x, y) || FOOTER_LEFT.contains(x, y) {
+fn handle_tap(lay: &LauncherLayout, x: u32, y: u32) -> Option<BootChoice> {
+    if lay.card_kainote.contains(x, y) || lay.footer_left.contains(x, y) {
         return Some(BootChoice::Kainote);
     }
-    if CARD_STOCK.contains(x, y) || FOOTER_RIGHT.contains(x, y) {
+    if lay.card_stock.contains(x, y) || lay.footer_right.contains(x, y) {
         return Some(BootChoice::StockOs);
     }
     None
@@ -126,73 +161,95 @@ fn handle_tap(x: u32, y: u32) -> Option<BootChoice> {
 fn render_full(
     canvas: &mut Canvas,
     text: &mut TextRenderer,
+    lay: &LauncherLayout,
     battery: Option<u8>,
     launching: Option<BootChoice>,
 ) {
     canvas.clear(255);
 
     // 1. Dithered Top Instrument Header
-    fill_dither_light(canvas, Rect::new(0, 0, DISPLAY_WIDTH, TOP_H), 246, 195);
-    canvas.draw_hline(0, TOP_H - 3, DISPLAY_WIDTH, 3, 18);
+    fill_dither_light(canvas, Rect::new(0, 0, lay.w, lay.top_h), 246, 195);
+    canvas.draw_hline(0, lay.top_h - 3, lay.w, 3, 18);
 
-    let brand = Rect::new(36, 24, 392, 58);
+    let brand_w = if lay.compact { 310 } else { 392 };
+    let brand = Rect::new(
+        if lay.compact { 24 } else { 36 },
+        20,
+        brand_w,
+        lay.top_h - 42,
+    );
     canvas.fill_rect(brand, 255);
     canvas.stroke_rect(brand, 3, 18);
     text.draw_text(
         canvas,
-        58,
-        39,
-        "REMARKABLE // BOOT",
-        26.0,
+        (brand.x + 18) as i32,
+        (brand.y + 13) as i32,
+        "KAINOTE // BOOT",
+        if lay.compact { 21.0 } else { 26.0 },
         15,
         FontStyle::Mono,
         Some(brand),
     );
 
     let bat = battery.unwrap_or(100);
-    let bat_plate = Rect::new(DISPLAY_WIDTH - 224, 26, 188, 54);
+    let bat_w = if lay.compact { 164 } else { 188 };
+    let bat_plate = Rect::new(
+        lay.w - bat_w - if lay.compact { 24 } else { 36 },
+        20,
+        bat_w,
+        lay.top_h - 42,
+    );
     canvas.fill_rect(bat_plate, 255);
     canvas.stroke_rect(bat_plate, 2, 18);
-    draw_battery_icon(canvas, bat_plate.x + 22, bat_plate.y + 19, bat);
+    draw_battery_icon(canvas, bat_plate.x + 18, bat_plate.y + 16, bat);
     text.draw_text(
         canvas,
-        (bat_plate.x + 70) as i32,
-        (bat_plate.y + 15) as i32,
+        (bat_plate.x + 64) as i32,
+        (bat_plate.y + 13) as i32,
         &format!("{bat}%"),
-        22.0,
+        if lay.compact { 19.0 } else { 22.0 },
         18,
         FontStyle::Mono,
         Some(bat_plate),
     );
 
     // 2. Title Block
+    let pad_x = lay.card_kainote.x;
+    let sub_sz = if lay.compact { 16.5 } else { 21.0 };
     text.draw_text(
         canvas,
-        74,
-        154,
-        "SYSTEM SELECTOR  •  TAP A CARD OR PRESS LEFT / RIGHT BUTTON",
-        21.0,
+        pad_x as i32,
+        if lay.compact { 114 } else { 154 },
+        "SYSTEM SELECTOR  •  TAP A CARD TO LAUNCH",
+        sub_sz,
         92,
         FontStyle::Mono,
         None,
     );
     text.draw_text(
         canvas,
-        72,
-        200,
+        pad_x as i32,
+        if lay.compact { 148 } else { 200 },
         "Choose Interface",
-        58.0,
+        if lay.compact { 46.0 } else { 58.0 },
         15,
         FontStyle::Sans,
         None,
     );
-    canvas.draw_hline(72, 286, DISPLAY_WIDTH - 144, 3, 18);
+    canvas.draw_hline(
+        pad_x,
+        if lay.compact { 214 } else { 286 },
+        lay.card_kainote.w,
+        3,
+        18,
+    );
 
     // 3. Card 01: Kainote
     draw_boot_card(
         canvas,
         text,
-        CARD_KAINOTE,
+        lay.card_kainote,
+        lay.compact,
         "01",
         "AGENTIC UI",
         true,
@@ -202,62 +259,59 @@ fn render_full(
         "[ LEFT BUTTON ]  OR  TAP TO LAUNCH",
     );
 
-    // 4. Card 02: Stock reMarkable OS
+    // 4. Card 02: Stock OS
     draw_boot_card(
         canvas,
         text,
-        CARD_STOCK,
+        lay.card_stock,
+        lay.compact,
         "02",
         "STOCK OS",
         false,
-        "REMARKABLE OS",
-        "Original reMarkable xochitl software & notebook library",
+        "STOCK SYSTEM",
+        "Original manufacturer software & notebook library",
         "Cloud sync  •  folders & PDFs  •  built-in templates",
         "[ RIGHT BUTTON ]  OR  TAP TO LAUNCH",
     );
 
     // 5. Persistent switch tip / launch confirmation panel
-    render_status_panel(canvas, text, launching);
+    render_status_panel(canvas, text, lay, launching);
 
     // 6. Hardware-button-aligned footer strip
-    canvas.draw_hline(0, FOOTER_Y, DISPLAY_WIDTH, 3, 18);
+    canvas.draw_hline(0, lay.footer_y, lay.w, 3, 18);
     fill_dither_light(
         canvas,
-        Rect::new(
-            0,
-            FOOTER_Y + 3,
-            DISPLAY_WIDTH,
-            DISPLAY_HEIGHT - FOOTER_Y - 3,
-        ),
+        Rect::new(0, lay.footer_y + 3, lay.w, lay.h - lay.footer_y - 3),
         248,
         208,
     );
-    canvas.draw_vline(FOOTER_RIGHT.x, FOOTER_Y, 76, 2, 18);
+    canvas.draw_vline(lay.footer_right.x, lay.footer_y, lay.footer_h, 2, 18);
 
+    let f_sz = if lay.compact { 18.0 } else { 22.0 };
     let left_lbl = "<   [01] LAUNCH KAINOTE";
-    let left_tw = text.measure_width(left_lbl, 22.0, FontStyle::Mono);
+    let left_tw = text.measure_width(left_lbl, f_sz, FontStyle::Mono);
     text.draw_text(
         canvas,
-        (FOOTER_LEFT.x as f32 + (FOOTER_LEFT.w as f32 - left_tw) * 0.5).round() as i32,
-        (FOOTER_Y + 26) as i32,
+        (lay.footer_left.x as f32 + (lay.footer_left.w as f32 - left_tw) * 0.5).round() as i32,
+        (lay.footer_y + (lay.footer_h - 22) / 2) as i32,
         left_lbl,
-        22.0,
+        f_sz,
         18,
         FontStyle::Mono,
-        Some(FOOTER_LEFT),
+        Some(lay.footer_left),
     );
 
-    let right_lbl = "[02] LAUNCH REMARKABLE OS   >";
-    let right_tw = text.measure_width(right_lbl, 22.0, FontStyle::Mono);
+    let right_lbl = "[02] LAUNCH STOCK OS   >";
+    let right_tw = text.measure_width(right_lbl, f_sz, FontStyle::Mono);
     text.draw_text(
         canvas,
-        (FOOTER_RIGHT.x as f32 + (FOOTER_RIGHT.w as f32 - right_tw) * 0.5).round() as i32,
-        (FOOTER_Y + 26) as i32,
+        (lay.footer_right.x as f32 + (lay.footer_right.w as f32 - right_tw) * 0.5).round() as i32,
+        (lay.footer_y + (lay.footer_h - 22) / 2) as i32,
         right_lbl,
-        22.0,
+        f_sz,
         18,
         FontStyle::Mono,
-        Some(FOOTER_RIGHT),
+        Some(lay.footer_right),
     );
 }
 
@@ -266,6 +320,7 @@ fn draw_boot_card(
     canvas: &mut Canvas,
     text: &mut TextRenderer,
     rect: Rect,
+    compact: bool,
     index: &str,
     badge: &str,
     primary: bool,
@@ -282,44 +337,50 @@ fn draw_boot_card(
 
     canvas.fill_rect(rect, 255);
 
+    let top_strip = if compact { 14 } else { 18 };
     if primary {
-        canvas.fill_rect(Rect::new(rect.x, rect.y, rect.w, 18), 18);
+        canvas.fill_rect(Rect::new(rect.x, rect.y, rect.w, top_strip), 18);
     } else {
-        fill_dither_light(canvas, Rect::new(rect.x, rect.y, rect.w, 18), 240, 175);
-        canvas.draw_hline(rect.x, rect.y + 18, rect.w, 2, 18);
+        fill_dither_light(
+            canvas,
+            Rect::new(rect.x, rect.y, rect.w, top_strip),
+            240,
+            175,
+        );
+        canvas.draw_hline(rect.x, rect.y + top_strip, rect.w, 2, 18);
     }
 
     canvas.stroke_rect(rect, if primary { 4 } else { 3 }, 18);
 
-    let idx_col_w = 232;
+    let idx_col_w = if compact { 164 } else { 232 };
     let sep_x = rect.x + idx_col_w;
-    canvas.draw_vline(sep_x, rect.y + 18, rect.h - 18, 2, 185);
+    canvas.draw_vline(sep_x, rect.y + top_strip, rect.h - top_strip, 2, 185);
     text.draw_text(
         canvas,
-        (rect.x + 48) as i32,
-        (rect.y + 178) as i32,
+        (rect.x + if compact { 30 } else { 48 }) as i32,
+        (rect.y + if compact { 130 } else { 178 }) as i32,
         index,
-        104.0,
+        if compact { 78.0 } else { 104.0 },
         if primary { 18 } else { 64 },
         FontStyle::Mono,
         Some(rect),
     );
 
-    let content_x = sep_x + 46;
-    let badge_rect = Rect::new(content_x, rect.y + 54, 176, 40);
+    let content_x = sep_x + if compact { 30 } else { 46 };
+    let badge_rect = Rect::new(content_x, rect.y + if compact { 36 } else { 54 }, 168, 36);
     if primary {
         canvas.fill_rect(badge_rect, 18);
     } else {
         canvas.fill_rect(badge_rect, 255);
         canvas.stroke_rect(badge_rect, 2, 18);
     }
-    let bw = text.measure_width(badge, 20.0, FontStyle::Mono);
+    let bw = text.measure_width(badge, 18.5, FontStyle::Mono);
     text.draw_text(
         canvas,
         (badge_rect.x as f32 + (badge_rect.w as f32 - bw) * 0.5).round() as i32,
-        (badge_rect.y + 10) as i32,
+        (badge_rect.y + 9) as i32,
         badge,
-        20.0,
+        18.5,
         if primary { 255 } else { 18 },
         FontStyle::Mono,
         Some(badge_rect),
@@ -328,44 +389,69 @@ fn draw_boot_card(
     text.draw_text(
         canvas,
         content_x as i32,
-        (rect.y + 124) as i32,
+        (rect.y + if compact { 92 } else { 124 }) as i32,
         title,
-        62.0,
+        if compact { 46.0 } else { 62.0 },
         15,
         FontStyle::Sans,
         Some(rect),
     );
 
-    text.draw_text(
-        canvas,
-        content_x as i32,
-        (rect.y + 224) as i32,
+    let avail_text_w = rect.right().saturating_sub(content_x + 24) as f32;
+    let l1_fit = text.fit_text(
         line1,
-        27.0,
-        42,
+        if compact { 21.0 } else { 27.0 },
         FontStyle::Sans,
-        Some(rect),
+        avail_text_w,
     );
     text.draw_text(
         canvas,
         content_x as i32,
-        (rect.y + 272) as i32,
+        (rect.y + if compact { 164 } else { 224 }) as i32,
+        &l1_fit,
+        if compact { 21.0 } else { 27.0 },
+        42,
+        FontStyle::Sans,
+        Some(rect),
+    );
+    let l2_fit = text.fit_text(
         line2,
-        23.0,
+        if compact { 18.0 } else { 23.0 },
+        FontStyle::Mono,
+        avail_text_w,
+    );
+    text.draw_text(
+        canvas,
+        content_x as i32,
+        (rect.y + if compact { 202 } else { 272 }) as i32,
+        &l2_fit,
+        if compact { 18.0 } else { 23.0 },
         96,
         FontStyle::Mono,
         Some(rect),
     );
 
-    let hint_rect = Rect::new(content_x, rect.y + rect.h - 98, 560, 56);
+    let hint_w = rect.right().saturating_sub(content_x + 24).min(560);
+    let hint_rect = Rect::new(
+        content_x,
+        rect.y + rect.h - if compact { 76 } else { 98 },
+        hint_w,
+        if compact { 48 } else { 56 },
+    );
     canvas.fill_rect(hint_rect, if primary { 242 } else { 250 });
     canvas.stroke_rect(hint_rect, 2, 18);
+    let hint_fit = text.fit_text(
+        hint,
+        if compact { 17.5 } else { 21.0 },
+        FontStyle::Mono,
+        (hint_rect.w.saturating_sub(28)) as f32,
+    );
     text.draw_text(
         canvas,
-        (hint_rect.x + 22) as i32,
-        (hint_rect.y + 17) as i32,
-        hint,
-        21.0,
+        (hint_rect.x + 16) as i32,
+        (hint_rect.y + if compact { 14 } else { 17 }) as i32,
+        &hint_fit,
+        if compact { 17.5 } else { 21.0 },
         18,
         FontStyle::Mono,
         Some(hint_rect),
@@ -375,76 +461,81 @@ fn draw_boot_card(
 fn render_status_panel(
     canvas: &mut Canvas,
     text: &mut TextRenderer,
+    lay: &LauncherLayout,
     launching: Option<BootChoice>,
 ) {
-    canvas.fill_rect(STATUS_PANEL, 255);
-    canvas.stroke_rect(STATUS_PANEL, 2, 18);
+    let panel = lay.status_panel;
+    canvas.fill_rect(panel, 255);
+    canvas.stroke_rect(panel, 2, 18);
 
     if let Some(choice) = launching {
-        canvas.fill_rect(STATUS_PANEL, 18);
+        canvas.fill_rect(panel, 18);
         let msg = match choice {
             BootChoice::Kainote => "LAUNCHING KAINOTE...",
-            BootChoice::StockOs => "LAUNCHING REMARKABLE OS...",
+            BootChoice::StockOs => "LAUNCHING STOCK OS...",
         };
-        let sz = 36.0;
+        let sz = if lay.compact { 28.0 } else { 36.0 };
         let tw = text.measure_width(msg, sz, FontStyle::Mono);
         text.draw_text(
             canvas,
-            (STATUS_PANEL.x as f32 + (STATUS_PANEL.w as f32 - tw) * 0.5).round() as i32,
-            (STATUS_PANEL.y + 62) as i32,
+            (panel.x as f32 + (panel.w as f32 - tw) * 0.5).round() as i32,
+            (panel.y + panel.h / 3) as i32,
             msg,
             sz,
             255,
             FontStyle::Mono,
-            Some(STATUS_PANEL),
+            Some(panel),
         );
         let sub = "HOLD [LEFT + RIGHT] BUTTONS TOGETHER ANYTIME TO SWITCH BACK";
-        let sw = text.measure_width(sub, 20.0, FontStyle::Mono);
+        let sw = text.measure_width(sub, if lay.compact { 16.0 } else { 20.0 }, FontStyle::Mono);
         text.draw_text(
             canvas,
-            (STATUS_PANEL.x as f32 + (STATUS_PANEL.w as f32 - sw) * 0.5).round() as i32,
-            (STATUS_PANEL.y + 132) as i32,
+            (panel.x as f32 + (panel.w as f32 - sw) * 0.5).round() as i32,
+            (panel.y + (panel.h * 2) / 3) as i32,
             sub,
-            20.0,
+            if lay.compact { 16.0 } else { 20.0 },
             215,
             FontStyle::Mono,
-            Some(STATUS_PANEL),
+            Some(panel),
         );
         return;
     }
 
     // Dithered subtle info panel reminding the user of the zero-reboot hardware switch chord
-    fill_dither_light(canvas, STATUS_PANEL, 250, 224);
-    canvas.stroke_rect(STATUS_PANEL, 2, 18);
+    fill_dither_light(canvas, panel, 250, 224);
+    canvas.stroke_rect(panel, 2, 18);
 
+    let sz1 = if lay.compact { 17.5 } else { 22.0 };
+    let sz2 = if lay.compact { 23.0 } else { 30.0 };
+    let sz3 = if lay.compact { 17.5 } else { 22.0 };
     text.draw_text(
         canvas,
-        (STATUS_PANEL.x + 36) as i32,
-        (STATUS_PANEL.y + 44) as i32,
+        (panel.x + 28) as i32,
+        (panel.y + 26) as i32,
         "INSTANT SWITCH SHORTCUT (NO REBOOT REQUIRED)",
-        22.0,
+        sz1,
         85,
         FontStyle::Mono,
-        Some(STATUS_PANEL),
+        Some(panel),
     );
     text.draw_text(
         canvas,
-        (STATUS_PANEL.x + 36) as i32,
-        (STATUS_PANEL.y + 92) as i32,
+        (panel.x + 28) as i32,
+        (panel.y + 66) as i32,
         "Hold  [ LEFT + RIGHT ]  buttons together for 0.5s",
-        30.0,
+        sz2,
         15,
         FontStyle::Sans,
-        Some(STATUS_PANEL),
+        Some(panel),
     );
     text.draw_text(
         canvas,
-        (STATUS_PANEL.x + 36) as i32,
-        (STATUS_PANEL.y + 144) as i32,
-        "Toggles seamlessly between Kainote and reMarkable OS from anywhere.",
-        22.0,
+        (panel.x + 28) as i32,
+        (panel.y + 114) as i32,
+        "Toggles seamlessly between Kainote and Stock OS from anywhere.",
+        sz3,
         75,
         FontStyle::Mono,
-        Some(STATUS_PANEL),
+        Some(panel),
     );
 }

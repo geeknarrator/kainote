@@ -11,9 +11,9 @@ use kainote_hal::{
 };
 use kainote_protocol::{
     AppInkResponse, AppSummary, AskInlineRequest, AskInlineResponse, AutosaveRequest, BlockKind,
-    DocCategory, DocManifest, DocSearchRequest, DocSearchResponse, DocStatus, DocSummary,
-    InlineReply, Rect, ReviewSubmission, SketchAskRequest, SketchAskResponse, SketchTaskStatus,
-    Stamp, StampKind, Stroke, StrokePoint, ToolKind, DISPLAY_HEIGHT, DISPLAY_WIDTH,
+    DeviceId, DeviceProfile, DocCategory, DocManifest, DocSearchRequest, DocSearchResponse,
+    DocStatus, DocSummary, InlineReply, Rect, ReviewSubmission, SketchAskRequest,
+    SketchAskResponse, SketchTaskStatus, Stamp, StampKind, Stroke, StrokePoint, ToolKind,
 };
 use uuid::Uuid;
 
@@ -23,25 +23,68 @@ use crate::journal::{JournalEntry, LocalJournal};
 mod nav;
 use nav::{NavState, NavTab};
 
-// geometry (226 DPI 1404x1872 Carta portrait):
-// - Ultra-slim 64px top header strip (no bottom bar in Reader -> full vertical paper height.)
-// - Slim 60px collapsible left vector icon rail (never overlaps existing 64px-margin pages.)
 const BRAND_NAME: &str = "KAINOTE";
 const BRAND_TAGLINE: &str = "BUILT FOR THINKERS";
-const READER_TOP_H: u32 = 64;
-const RAIL_W: u32 = 60;
-const INBOX_TOP_H: u32 = 96;
-const INBOX_TAB_H: u32 = 74;
-const INBOX_BOTTOM_Y: u32 = DISPLAY_HEIGHT - 74;
-const INBOX_ROWS_PER_PAGE: usize = 12;
 
-/// Collapsible comments drawer overlay (opened/closed via the top-bar `C` badge).
-const COMMENTS_OVERLAY_RECT: Rect = Rect::new(
-    748,
-    READER_TOP_H + 12,
-    DISPLAY_WIDTH - 748 - 20,
-    DISPLAY_HEIGHT - READER_TOP_H - 28,
-);
+/// Responsive UI chrome metrics computed from a target `DeviceProfile`.
+#[derive(Debug, Clone, Copy)]
+struct UiLayout {
+    w: u32,
+    h: u32,
+    compact: bool,
+    reader_top_h: u32,
+    rail_w: u32,
+    inbox_top_h: u32,
+    inbox_tab_h: u32,
+    inbox_bottom_h: u32,
+    inbox_bottom_y: u32,
+    inbox_row_h: u32,
+    inbox_rows_per_page: usize,
+    comments_overlay_rect: Rect,
+}
+
+impl UiLayout {
+    const fn for_profile(profile: DeviceProfile) -> Self {
+        let w = profile.width;
+        let h = profile.height;
+        let compact = profile.is_compact();
+        let reader_top_h = if compact { 58 } else { 64 };
+        let rail_w = if compact { 54 } else { 60 };
+        let inbox_top_h = if compact { 84 } else { 96 };
+        let inbox_tab_h = if compact { 62 } else { 74 };
+        let inbox_bottom_h = if compact { 66 } else { 74 };
+        let inbox_bottom_y = h - inbox_bottom_h;
+        let inbox_row_h = if compact { 120 } else { 128 };
+        let list_avail = inbox_bottom_y - (inbox_top_h + inbox_tab_h + 14);
+        let inbox_rows_per_page = (list_avail / inbox_row_h) as usize;
+        let ov_w = if compact {
+            let scaled = (w * 48) / 100;
+            if scaled < 480 {
+                480
+            } else {
+                scaled
+            }
+        } else {
+            w - 748 - 20
+        };
+        let ov_x = w - ov_w - 20;
+        let comments_overlay_rect = Rect::new(ov_x, reader_top_h + 12, ov_w, h - reader_top_h - 28);
+        Self {
+            w,
+            h,
+            compact,
+            reader_top_h,
+            rail_w,
+            inbox_top_h,
+            inbox_tab_h,
+            inbox_bottom_h,
+            inbox_bottom_y,
+            inbox_row_h,
+            inbox_rows_per_page,
+            comments_overlay_rect,
+        }
+    }
+}
 
 const REPLY_POLL_FAST_MS: u64 = 600;
 const REPLY_POLL_IDLE_MS: u64 = 4000;
@@ -243,6 +286,8 @@ impl InkSurface {
         cam_y: f32,
         zoom: f32,
         vp: Rect,
+        disp_w: u32,
+        disp_h: u32,
     ) -> (Rect, Option<Rect>) {
         self.last_pen_activity = Some(Instant::now());
         if !vp.contains(sx as u32, sy as u32) {
@@ -255,7 +300,7 @@ impl InkSurface {
                 let (wx, wy) = (cam_x + sx / zoom, cam_y + sy / zoom);
                 (
                     Rect::new(0, 0, 0, 0),
-                    self.erase_at(wx, wy, cam_x, cam_y, zoom),
+                    self.erase_at(wx, wy, cam_x, cam_y, zoom, disp_w, disp_h),
                 )
             }
             ActiveMode::Tool(tool @ (ToolKind::Pen | ToolKind::Pencil | ToolKind::Highlighter)) => {
@@ -298,13 +343,15 @@ impl InkSurface {
         cam_y: f32,
         zoom: f32,
         vp: Rect,
+        disp_w: u32,
+        disp_h: u32,
     ) -> (Rect, Option<Rect>) {
         self.last_pen_activity = Some(Instant::now());
         if self.eraser_active {
             let (wx, wy) = (cam_x + sx / zoom, cam_y + sy / zoom);
             return (
                 Rect::new(0, 0, 0, 0),
-                self.erase_at(wx, wy, cam_x, cam_y, zoom),
+                self.erase_at(wx, wy, cam_x, cam_y, zoom, disp_w, disp_h),
             );
         }
         if let Some(stroke) = &mut self.active_stroke {
@@ -347,7 +394,16 @@ impl InkSurface {
     }
 
     /// Erases any user or AI stroke within `28px / zoom` of `(wx, wy)` and returns the dirty screen `Rect`.
-    fn erase_at(&mut self, wx: f32, wy: f32, cam_x: f32, cam_y: f32, zoom: f32) -> Option<Rect> {
+    fn erase_at(
+        &mut self,
+        wx: f32,
+        wy: f32,
+        cam_x: f32,
+        cam_y: f32,
+        zoom: f32,
+        disp_w: u32,
+        disp_h: u32,
+    ) -> Option<Rect> {
         let world_rad = 28.0 / zoom.max(0.35);
         let rad_sq = world_rad * world_rad;
         let any_hit = self.strokes.iter().any(|st| {
@@ -372,16 +428,15 @@ impl InkSurface {
             let sy0 = (wb.1 - cam_y) * zoom;
             let sx1 = (wb.2 - cam_x) * zoom;
             let sy1 = (wb.3 - cam_y) * zoom;
-            if sx1 < 0.0 || sy1 < 0.0 || sx0 >= DISPLAY_WIDTH as f32 || sy0 >= DISPLAY_HEIGHT as f32
-            {
+            if sx1 < 0.0 || sy1 < 0.0 || sx0 >= disp_w as f32 || sy0 >= disp_h as f32 {
                 return None;
             }
-            let x0 = sx0.floor().clamp(0.0, DISPLAY_WIDTH as f32) as u32;
-            let y0 = sy0.floor().clamp(0.0, DISPLAY_HEIGHT as f32) as u32;
-            let x1 = sx1.ceil().clamp(0.0, DISPLAY_WIDTH as f32) as u32;
-            let y1 = sy1.ceil().clamp(0.0, DISPLAY_HEIGHT as f32) as u32;
+            let x0 = sx0.floor().clamp(0.0, disp_w as f32) as u32;
+            let y0 = sy0.floor().clamp(0.0, disp_h as f32) as u32;
+            let x1 = sx1.ceil().clamp(0.0, disp_w as f32) as u32;
+            let y1 = sy1.ceil().clamp(0.0, disp_h as f32) as u32;
             let r = Rect::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0));
-            Some(r.expand(pad_px, DISPLAY_WIDTH, DISPLAY_HEIGHT))
+            Some(r.expand(pad_px, disp_w, disp_h))
         };
 
         for st in self.strokes.drain(..) {
@@ -434,7 +489,7 @@ impl InkSurface {
     }
 }
 
-/// Fixed 1404x1872 extension app session (`Screen::App`), sharing `InkSurface` with `SketchpadState`.
+/// Fixed-page extension app session (`Screen::App`), sharing `InkSurface` with `SketchpadState`.
 struct AppState {
     id: String,
     name: String,
@@ -445,13 +500,8 @@ struct AppState {
 }
 
 impl AppState {
-    fn viewport(&self) -> Rect {
-        Rect::new(
-            0,
-            READER_TOP_H,
-            DISPLAY_WIDTH,
-            DISPLAY_HEIGHT - READER_TOP_H,
-        )
+    fn viewport(&self, lay: UiLayout) -> Rect {
+        Rect::new(0, lay.reader_top_h, lay.w, lay.h - lay.reader_top_h)
     }
 
     fn sync_unsent_with_surface(&mut self) {
@@ -494,10 +544,10 @@ struct SketchpadState {
 }
 
 impl SketchpadState {
-    fn viewport(&self) -> Rect {
-        let left = if self.rail_open { RAIL_W } else { 0 };
-        let top = if self.rail_open { READER_TOP_H } else { 0 };
-        Rect::new(left, top, DISPLAY_WIDTH - left, DISPLAY_HEIGHT - top)
+    fn viewport(&self, lay: UiLayout) -> Rect {
+        let left = if self.rail_open { lay.rail_w } else { 0 };
+        let top = if self.rail_open { lay.reader_top_h } else { 0 };
+        Rect::new(left, top, lay.w - left, lay.h - top)
     }
 
     #[inline]
@@ -651,13 +701,16 @@ struct ReaderState {
     jump_origin: Option<usize>,
     /// Last page reported to the daemon as the reading position.
     last_saved_page: usize,
+    /// Target viewport width/height for zoom & coordinate clamping.
+    disp_w: u32,
+    disp_h: u32,
 }
 
 impl ReaderState {
-    fn viewport(&self) -> Rect {
-        let left = if self.rail_open { RAIL_W } else { 0 };
-        let top = if self.rail_open { READER_TOP_H } else { 0 };
-        Rect::new(left, top, DISPLAY_WIDTH - left, DISPLAY_HEIGHT - top)
+    fn viewport(&self, lay: UiLayout) -> Rect {
+        let left = if self.rail_open { lay.rail_w } else { 0 };
+        let top = if self.rail_open { lay.reader_top_h } else { 0 };
+        Rect::new(left, top, self.disp_w - left, self.disp_h - top)
     }
 
     #[inline]
@@ -671,8 +724,8 @@ impl ReaderState {
             self.pan_x = 0.0;
             self.pan_y = 0.0;
         } else {
-            let max_px = (DISPLAY_WIDTH as f32 * (1.0 - 1.0 / self.zoom)).max(0.0);
-            let max_py = (DISPLAY_HEIGHT as f32 * (1.0 - 1.0 / self.zoom)).max(0.0);
+            let max_px = (self.disp_w as f32 * (1.0 - 1.0 / self.zoom)).max(0.0);
+            let max_py = (self.disp_h as f32 * (1.0 - 1.0 / self.zoom)).max(0.0);
             self.pan_x = self.pan_x.clamp(0.0, max_px);
             self.pan_y = self.pan_y.clamp(0.0, max_py);
         }
@@ -697,16 +750,16 @@ impl ReaderState {
         }
         let x0 = ((dr.x as f32 - self.pan_x) * self.zoom)
             .floor()
-            .clamp(0.0, DISPLAY_WIDTH as f32) as u32;
+            .clamp(0.0, self.disp_w as f32) as u32;
         let y0 = ((dr.y as f32 - self.pan_y) * self.zoom)
             .floor()
-            .clamp(0.0, DISPLAY_HEIGHT as f32) as u32;
+            .clamp(0.0, self.disp_h as f32) as u32;
         let x1 = ((dr.right() as f32 - self.pan_x) * self.zoom)
             .ceil()
-            .clamp(0.0, DISPLAY_WIDTH as f32) as u32;
+            .clamp(0.0, self.disp_w as f32) as u32;
         let y1 = ((dr.bottom() as f32 - self.pan_y) * self.zoom)
             .ceil()
-            .clamp(0.0, DISPLAY_HEIGHT as f32) as u32;
+            .clamp(0.0, self.disp_h as f32) as u32;
         Rect::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
     }
 
@@ -716,6 +769,62 @@ impl ReaderState {
         }
         self.undo_stack.push(op);
         self.redo_stack.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test(manifest: DocManifest, profile: DeviceProfile) -> Self {
+        let (prefetch_tx, prefetch_rx) = mpsc::channel();
+        Self {
+            manifest,
+            doc_index_label: "01".into(),
+            page_idx: 0,
+            page_cache: HashMap::new(),
+            prefetch_inflight: HashSet::new(),
+            prefetch_rx: Some(prefetch_rx),
+            prefetch_tx,
+            strokes: Vec::new(),
+            stamps: Vec::new(),
+            replies: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            active_stroke: None,
+            eraser_active: false,
+            erased_batch: Vec::new(),
+            lasso_points: Vec::new(),
+            selection: None,
+            mode: ActiveMode::Tool(ToolKind::Pen),
+            stroke_size: StrokeSize::Medium,
+            rail_open: true,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            gesture_active: false,
+            zoom_dirty: false,
+            last_gesture_event: Instant::now(),
+            last_gesture_flush: Instant::now(),
+            last_hud_flush: Instant::now(),
+            comment_view: CommentView::Closed,
+            comments_overlay_rect: None,
+            last_pen_activity: None,
+            answered_stroke_ids: HashSet::new(),
+            pending_ask: None,
+            queued_notes: Vec::new(),
+            last_reply_poll: Instant::now(),
+            reply_poll_rx: None,
+            dirty_rev: 0,
+            synced_rev: 0,
+            autosave_inflight_rev: 0,
+            last_dirty_ms: 0,
+            last_mutation: None,
+            flush_immediately: false,
+            autosave_rx: None,
+            last_autosave_err: None,
+            nav: None,
+            jump_origin: None,
+            last_saved_page: 0,
+            disp_w: profile.width,
+            disp_h: profile.height,
+        }
     }
 }
 
@@ -767,6 +876,9 @@ enum UiAction {
     ToggleArchiveCurrent,
     // Reader chrome
     ToggleRail,
+    ToggleTouchDraw,
+    CycleFrontlight,
+    ExitToSystem,
     ResetZoom,
     ToggleCommentsAll,
     OpenComment(usize),
@@ -803,6 +915,8 @@ enum UiAction {
 }
 
 pub struct App {
+    profile: DeviceProfile,
+    layout: UiLayout,
     client: DaemonClient,
     journal: LocalJournal,
     canvas: Canvas,
@@ -815,6 +929,12 @@ pub struct App {
     buttons: Vec<UiButton>,
     status_msg: Option<String>,
     online: bool,
+    reader_draw_mode: bool,
+    sketch_draw_mode: bool,
+    last_touch_draw_synced: Option<bool>,
+    swipe_pan_accum: (f32, f32),
+    frontlight_pct: Option<u8>,
+    exit_requested: bool,
     pending_refresh: Option<RefreshScope>,
     pending_feed_refresh: Option<Receiver<Result<()>>>,
     last_inbox_poll: Instant,
@@ -829,11 +949,19 @@ pub struct App {
 
 impl App {
     pub fn new(client: DaemonClient) -> Self {
+        let profile = client.profile();
+        Self::new_with_profile(client, profile)
+    }
+
+    pub fn new_with_profile(client: DaemonClient, profile: DeviceProfile) -> Self {
         let now = Instant::now();
+        let layout = UiLayout::for_profile(profile);
         Self {
+            profile,
+            layout,
             client,
             journal: LocalJournal::open(),
-            canvas: Canvas::default(),
+            canvas: Canvas::new(profile.width, profile.height),
             text: TextRenderer::load_system(),
             screen: Screen::Inbox,
             docs: Vec::new(),
@@ -843,6 +971,12 @@ impl App {
             buttons: Vec::new(),
             status_msg: None,
             online: false,
+            reader_draw_mode: false,
+            sketch_draw_mode: true,
+            last_touch_draw_synced: None,
+            swipe_pan_accum: (0.0, 0.0),
+            frontlight_pct: profile.has_frontlight.then_some(40),
+            exit_requested: false,
             pending_refresh: Some(RefreshScope::Full(RefreshMode::FullClear)),
             pending_feed_refresh: None,
             last_inbox_poll: now,
@@ -857,11 +991,49 @@ impl App {
     }
 
     pub fn init(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
+        if self.profile.has_frontlight {
+            self.frontlight_pct = backend.frontlight_percent().or(self.frontlight_pct);
+        }
+        self.sync_touch_mode(backend);
         // Start async sync immediately, and paint the Inbox right away with zero startup stall.
         self.trigger_async_inbox_sync();
         self.render_screen(backend.battery_percent());
         self.flush_canvas(backend, RefreshMode::FullClear)?;
         Ok(())
+    }
+
+    fn desired_touch_draw_mode(&self) -> bool {
+        if self.profile.has_emr_stylus || self.sim_sleeping {
+            return false;
+        }
+        match &self.screen {
+            Screen::Inbox => false,
+            Screen::Reader(r) => {
+                if let Some(nav) = &r.nav {
+                    nav.tab == NavTab::Search
+                } else if r.comment_view != CommentView::Closed {
+                    false
+                } else {
+                    self.reader_draw_mode
+                }
+            }
+            Screen::Sketchpad(s) => {
+                if s.comment_view != CommentView::Closed {
+                    false
+                } else {
+                    self.sketch_draw_mode
+                }
+            }
+            Screen::App(_) => true,
+        }
+    }
+
+    fn sync_touch_mode(&mut self, backend: &mut dyn PlatformBackend) {
+        let desired = self.desired_touch_draw_mode();
+        if self.last_touch_draw_synced != Some(desired) {
+            self.last_touch_draw_synced = Some(desired);
+            backend.set_touch_draw_mode(desired);
+        }
     }
 
     /// The tool of the stroke being drawn right now, if any.
@@ -878,24 +1050,25 @@ impl App {
     /// pencil or highlighter stroke replaces its live preview with its real grays.
     /// Returns the area drawn.
     fn repaint_ink_region(&mut self, region: Rect) -> Rect {
+        let lay = self.layout;
         let canvas = &mut self.canvas;
         let clip = match &self.screen {
             Screen::Reader(r) => {
-                let clip = clamp_rect_to(region, r.viewport());
+                let clip = clamp_rect_to(region, r.viewport(lay));
                 if !clip.is_empty() {
                     paint_reader_region(canvas, r, clip);
                 }
                 clip
             }
             Screen::Sketchpad(s) => {
-                let clip = clamp_rect_to(region, s.viewport());
+                let clip = clamp_rect_to(region, s.viewport(lay));
                 if !clip.is_empty() {
                     paint_sketch_region(canvas, s, clip);
                 }
                 clip
             }
             Screen::App(a) => {
-                let clip = clamp_rect_to(region, a.viewport());
+                let clip = clamp_rect_to(region, a.viewport(lay));
                 if !clip.is_empty() {
                     paint_app_region(canvas, a, clip);
                 }
@@ -931,6 +1104,9 @@ impl App {
                 } else if matches!(ev, InputEvent::PenDown { .. }) {
                     pen_started = true;
                     trace = None;
+                } else if matches!(ev, InputEvent::PenCancel) {
+                    pending_ink_dirty = Rect::new(0, 0, 0, 0);
+                    trace = None;
                 }
                 let d = self.handle_event(ev, backend)?;
                 if trace.is_none() {
@@ -944,8 +1120,12 @@ impl App {
                         t.dirty = t.dirty.union(&d);
                     }
                 }
+                if self.exit_requested {
+                    should_quit = true;
+                    break;
+                }
             }
-            if should_quit || crate::journal::shutdown_requested() {
+            if should_quit || self.exit_requested || crate::journal::shutdown_requested() {
                 break;
             }
 
@@ -1017,15 +1197,16 @@ impl App {
                             );
                         }
                         RefreshScope::LeftRailFast => {
+                            let lay = self.layout;
                             self.render_reader_left_rail_only();
                             self.canvas.take_dirty();
                             backend.present(
                                 &self.canvas,
                                 Rect::new(
                                     0,
-                                    READER_TOP_H,
-                                    RAIL_W + 2,
-                                    DISPLAY_HEIGHT - READER_TOP_H,
+                                    lay.reader_top_h,
+                                    lay.rail_w + 2,
+                                    lay.h - lay.reader_top_h,
                                 ),
                                 RefreshMode::FastUi,
                             )?;
@@ -1064,6 +1245,9 @@ impl App {
                 self.enter_sleep(backend)?;
             }
 
+            if !self.sim_sleeping {
+                self.sync_touch_mode(backend);
+            }
             // Kernel poll() wakeup (<0.2ms latency on pen/touch/button, 0% idle CPU!).
             let wait_ms = if !pending_ink_dirty.is_empty() {
                 INK_FLUSH_INTERVAL_MS
@@ -1231,7 +1415,7 @@ impl App {
                 if let Screen::Sketchpad(s) = &mut self.screen {
                     if !new_ai_strokes.is_empty() {
                         s.surface.push_undo_snapshot();
-                        let vp = s.viewport();
+                        let vp = s.viewport(self.layout);
                         let cam_x = s.cam_x;
                         let cam_y = s.cam_y;
                         let zoom = s.zoom;
@@ -1274,7 +1458,7 @@ impl App {
                 } else if !new_ai_strokes.is_empty() {
                     self.canvas.take_dirty();
                     if !ai_dirty.is_empty() {
-                        let padded = ai_dirty.expand(8, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+                        let padded = ai_dirty.expand(8, self.profile.width, self.profile.height);
                         backend.present(&self.canvas, padded, RefreshMode::FastUi)?;
                     }
                     self.render_sketch_top_bar_only(backend)?;
@@ -1391,7 +1575,7 @@ impl App {
                                     .pending_rect
                                     .map(|pr| pr.y)
                                     .unwrap_or(anchor_y)
-                                    .max(READER_TOP_H + 16);
+                                    .max(self.layout.reader_top_h + 16);
                                 r.queued_notes.push(QueuedMarginNote {
                                     question_id: qid,
                                     page,
@@ -1630,6 +1814,8 @@ impl App {
         explicit_strokes: Option<Vec<Stroke>>,
         _backend: &mut dyn PlatformBackend,
     ) -> Result<()> {
+        let top_h = self.layout.reader_top_h;
+        let profile = self.profile;
         let Screen::Reader(r) = &mut self.screen else {
             return Ok(());
         };
@@ -1650,11 +1836,11 @@ impl App {
 
         let mut s_bounds = Rect::new(0, 0, 0, 0);
         for s in &new_strokes {
-            if let Some(b) = s.bounds() {
+            if let Some(b) = s.bounds_for(profile.width, profile.height) {
                 s_bounds = s_bounds.union(&b);
             }
         }
-        let anchor_y = s_bounds.y.max(READER_TOP_H + 16);
+        let anchor_y = s_bounds.y.max(top_h + 16);
 
         let all_page_strokes: Vec<Stroke> = r
             .strokes
@@ -1679,6 +1865,7 @@ impl App {
             new_strokes,
             all_page_strokes,
             existing_replies,
+            device: (profile.id != DeviceId::Rm1).then_some(profile.id),
         };
 
         let client = self.client.clone();
@@ -1791,7 +1978,8 @@ impl App {
 
     fn clamp_inbox_page(&mut self) {
         let count = self.inbox_item_count();
-        let max_p = count.saturating_sub(1) / INBOX_ROWS_PER_PAGE;
+        let rows = self.layout.inbox_rows_per_page.max(1);
+        let max_p = count.saturating_sub(1) / rows;
         if self.inbox_page > max_p {
             self.inbox_page = max_p;
         }
@@ -1979,13 +2167,10 @@ impl App {
         self.journal.flush();
         self.pending_refresh = None;
 
-        draw_sleep_screen(&mut self.canvas, &self.text);
+        draw_sleep_screen(&mut self.canvas, &self.text, self.profile);
         self.canvas.take_dirty();
-        backend.present(
-            &self.canvas,
-            Rect::new(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT),
-            RefreshMode::FullClear,
-        )?;
+        let full = Rect::new(0, 0, self.profile.width, self.profile.height);
+        backend.present(&self.canvas, full, RefreshMode::FullClear)?;
 
         match backend.suspend() {
             Ok(true) => {
@@ -1995,11 +2180,7 @@ impl App {
                 self.last_wake = Some(now);
                 self.render_screen(backend.battery_percent());
                 self.canvas.take_dirty();
-                backend.present(
-                    &self.canvas,
-                    Rect::new(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT),
-                    RefreshMode::FullClear,
-                )?;
+                backend.present(&self.canvas, full, RefreshMode::FullClear)?;
                 self.flush_journal_queue(true);
                 if matches!(self.screen, Screen::Inbox) && self.sync_inbox(false) {
                     self.render_screen(backend.battery_percent());
@@ -2015,11 +2196,7 @@ impl App {
                 self.status_msg = Some(format!("Sleep failed: {e}"));
                 self.render_screen(backend.battery_percent());
                 self.canvas.take_dirty();
-                backend.present(
-                    &self.canvas,
-                    Rect::new(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT),
-                    RefreshMode::FullClear,
-                )?;
+                backend.present(&self.canvas, full, RefreshMode::FullClear)?;
             }
         }
         Ok(())
@@ -2033,7 +2210,7 @@ impl App {
         self.canvas.take_dirty();
         backend.present(
             &self.canvas,
-            Rect::new(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT),
+            Rect::new(0, 0, self.profile.width, self.profile.height),
             RefreshMode::FullClear,
         )?;
         self.flush_journal_queue(false);
@@ -2296,8 +2473,8 @@ impl App {
             doc_id: s.doc_id.clone(),
             view_x: s.cam_x,
             view_y: s.cam_y,
-            view_w: DISPLAY_WIDTH as f32 / s.zoom,
-            view_h: DISPLAY_HEIGHT as f32 / s.zoom,
+            view_w: self.profile.width as f32 / s.zoom,
+            view_h: self.profile.height as f32 / s.zoom,
             strokes: s.surface.strokes.clone(),
         };
         let doc_id = s.doc_id.clone();
@@ -2481,6 +2658,8 @@ impl App {
                     nav: None,
                     jump_origin: None,
                     last_saved_page: start_page,
+                    disp_w: self.profile.width,
+                    disp_h: self.profile.height,
                 }));
                 self.prefetch_nearby_pages();
                 self.status_msg = None;
@@ -2591,6 +2770,9 @@ impl App {
 
     fn handle_event(&mut self, ev: InputEvent, backend: &mut dyn PlatformBackend) -> Result<Rect> {
         let mut ink_dirty = Rect::new(0, 0, 0, 0);
+        let lay = self.layout;
+        let disp_w = self.profile.width;
+        let disp_h = self.profile.height;
         if ev != InputEvent::Quit {
             self.last_user_input = Instant::now();
         }
@@ -2604,52 +2786,107 @@ impl App {
             return Ok(ink_dirty);
         }
         if self.nav_open() && ev != InputEvent::Quit {
-            return self.handle_nav_event(ev, backend);
+            let d = self.handle_nav_event(ev, backend)?;
+            self.sync_touch_mode(backend);
+            return Ok(d);
         }
         match ev {
             InputEvent::ForceRefresh => {
                 self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FullClear));
             }
-            InputEvent::QuickTool(n) => match &mut self.screen {
-                Screen::Reader(r) => {
-                    r.selection = None;
-                    r.mode = match n {
-                        0 => ActiveMode::Tool(ToolKind::Pen),
-                        1 => ActiveMode::Tool(ToolKind::Pencil),
-                        _ => ActiveMode::Tool(ToolKind::Eraser),
-                    };
-                    self.pending_refresh = Some(if r.rail_open {
-                        RefreshScope::LeftRailFast
-                    } else {
-                        RefreshScope::Full(RefreshMode::Crisp)
-                    });
+            InputEvent::ToggleTouchDraw => {
+                self.trigger_action(UiAction::ToggleTouchDraw, backend)?;
+            }
+            InputEvent::QuickTool(n) => {
+                match &mut self.screen {
+                    Screen::Reader(r) => {
+                        r.selection = None;
+                        r.mode = match n {
+                            0 => ActiveMode::Tool(ToolKind::Pen),
+                            1 => ActiveMode::Tool(ToolKind::Pencil),
+                            _ => ActiveMode::Tool(ToolKind::Eraser),
+                        };
+                        if !self.profile.has_emr_stylus {
+                            self.reader_draw_mode = true;
+                        }
+                        self.pending_refresh = Some(if r.rail_open {
+                            RefreshScope::LeftRailFast
+                        } else {
+                            RefreshScope::Full(RefreshMode::Crisp)
+                        });
+                    }
+                    Screen::Sketchpad(s) => {
+                        s.surface.mode = match n {
+                            0 => ActiveMode::Tool(ToolKind::Pen),
+                            1 => ActiveMode::Tool(ToolKind::Pencil),
+                            _ => ActiveMode::Tool(ToolKind::Eraser),
+                        };
+                        if !self.profile.has_emr_stylus {
+                            self.sketch_draw_mode = true;
+                        }
+                        self.pending_refresh = Some(if s.rail_open {
+                            RefreshScope::LeftRailFast
+                        } else {
+                            RefreshScope::Full(RefreshMode::FastUi)
+                        });
+                    }
+                    Screen::App(a) => {
+                        a.surface.mode = match n {
+                            0 | 1 => ActiveMode::Tool(ToolKind::Pen),
+                            _ => ActiveMode::Tool(ToolKind::Eraser),
+                        };
+                        self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
+                    }
+                    Screen::Inbox => {}
                 }
-                Screen::Sketchpad(s) => {
-                    s.surface.mode = match n {
-                        0 => ActiveMode::Tool(ToolKind::Pen),
-                        1 => ActiveMode::Tool(ToolKind::Pencil),
-                        _ => ActiveMode::Tool(ToolKind::Eraser),
-                    };
-                    self.pending_refresh = Some(if s.rail_open {
-                        RefreshScope::LeftRailFast
-                    } else {
-                        RefreshScope::Full(RefreshMode::FastUi)
-                    });
-                }
-                Screen::App(a) => {
-                    a.surface.mode = match n {
-                        0 | 1 => ActiveMode::Tool(ToolKind::Pen),
-                        _ => ActiveMode::Tool(ToolKind::Eraser),
-                    };
-                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
-                }
-                Screen::Inbox => {}
-            },
+                self.sync_touch_mode(backend);
+            }
             InputEvent::ButtonPress(btn) => self.handle_physical_button(btn, backend)?,
             InputEvent::TouchTap { x, y } => {
-                // Strict touch policy: ONLY explicit button & control clicks trigger actions.
                 if let Some(action) = self.hit_button(x, y) {
                     self.trigger_action(action, backend)?;
+                } else if !self.profile.has_emr_stylus {
+                    // On touch-first devices: tap outside open comments closes them; in unzoomed
+                    // Read mode, left/right edge taps turn pages when no physical page buttons exist.
+                    let mut closed_overlay = false;
+                    match &mut self.screen {
+                        Screen::Reader(r) if r.comment_view != CommentView::Closed => {
+                            let overlay =
+                                r.comments_overlay_rect.unwrap_or(lay.comments_overlay_rect);
+                            if !overlay.contains(x, y) {
+                                r.comment_view = CommentView::Closed;
+                                r.comments_overlay_rect = None;
+                                self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                            }
+                            closed_overlay = true;
+                        }
+                        Screen::Sketchpad(s) if s.comment_view != CommentView::Closed => {
+                            let overlay =
+                                s.comments_overlay_rect.unwrap_or(lay.comments_overlay_rect);
+                            if !overlay.contains(x, y) {
+                                s.comment_view = CommentView::Closed;
+                                s.comments_overlay_rect = None;
+                                self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                            }
+                            closed_overlay = true;
+                        }
+                        _ => {}
+                    }
+                    if !closed_overlay
+                        && !self.profile.has_physical_nav_buttons
+                        && !self.desired_touch_draw_mode()
+                    {
+                        if let Screen::Reader(r) = &self.screen {
+                            if !r.is_zoomed() && r.selection.is_none() && y > lay.reader_top_h {
+                                let left_margin = if r.rail_open { lay.rail_w } else { 0 };
+                                if x >= disp_w * 76 / 100 {
+                                    self.trigger_action(UiAction::PageNext, backend)?;
+                                } else if x >= left_margin && x <= left_margin + disp_w * 22 / 100 {
+                                    self.trigger_action(UiAction::PagePrev, backend)?;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             InputEvent::PinchZoom {
@@ -2703,35 +2940,86 @@ impl App {
                 }
                 Screen::App(_) | Screen::Inbox => {}
             },
-            InputEvent::TouchPan { .. } => {
-                // Disabled per strict hand-touch policy: only button/control clicks and pinch-zoom act.
+            InputEvent::TouchPan { dx, dy } => {
+                if !self.profile.has_emr_stylus {
+                    match &mut self.screen {
+                        Screen::Reader(r) => {
+                            if r.comment_view == CommentView::Closed {
+                                if r.is_zoomed() {
+                                    r.pan_x -= dx / r.zoom;
+                                    r.pan_y -= dy / r.zoom;
+                                    r.clamp_pan();
+                                    r.gesture_active = true;
+                                    r.zoom_dirty = true;
+                                    r.last_gesture_event = Instant::now();
+                                } else {
+                                    self.swipe_pan_accum.0 += dx;
+                                    self.swipe_pan_accum.1 += dy;
+                                }
+                            }
+                        }
+                        Screen::Sketchpad(s) => {
+                            if s.comment_view == CommentView::Closed {
+                                s.cam_x -= dx / s.zoom;
+                                s.cam_y -= dy / s.zoom;
+                                s.gesture_active = true;
+                                s.zoom_dirty = true;
+                                s.last_gesture_event = Instant::now();
+                            }
+                        }
+                        Screen::Inbox => {
+                            self.swipe_pan_accum.0 += dx;
+                            self.swipe_pan_accum.1 += dy;
+                        }
+                        Screen::App(_) => {}
+                    }
+                }
             }
-            InputEvent::TouchGestureEnd => match &mut self.screen {
-                Screen::Reader(r) => {
-                    if r.gesture_active {
-                        r.gesture_active = false;
-                        if r.zoom < 1.03 {
-                            r.reset_zoom();
-                            r.zoom_dirty = true;
-                        }
-                        if r.zoom_dirty {
-                            r.zoom_dirty = false;
-                            r.last_gesture_flush = Instant::now();
-                            self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Regal));
+            InputEvent::TouchGestureEnd => {
+                let (sw_x, sw_y) = std::mem::take(&mut self.swipe_pan_accum);
+                let horiz_swipe = sw_x.abs() >= 70.0 && sw_x.abs() > sw_y.abs() * 1.5;
+                match &mut self.screen {
+                    Screen::Reader(r) => {
+                        if r.gesture_active {
+                            r.gesture_active = false;
+                            if r.zoom < 1.03 {
+                                r.reset_zoom();
+                                r.zoom_dirty = true;
+                            }
+                            if r.zoom_dirty {
+                                r.zoom_dirty = false;
+                                r.last_gesture_flush = Instant::now();
+                                self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Regal));
+                            }
+                        } else if horiz_swipe && !self.profile.has_emr_stylus && !r.is_zoomed() {
+                            if sw_x < 0.0 {
+                                self.trigger_action(UiAction::PageNext, backend)?;
+                            } else {
+                                self.trigger_action(UiAction::PagePrev, backend)?;
+                            }
                         }
                     }
-                }
-                Screen::Sketchpad(s) => {
-                    if s.gesture_active {
-                        s.gesture_active = false;
-                        if s.zoom_dirty {
-                            s.zoom_dirty = false;
-                            self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Regal));
+                    Screen::Sketchpad(s) => {
+                        if s.gesture_active {
+                            s.gesture_active = false;
+                            if s.zoom_dirty {
+                                s.zoom_dirty = false;
+                                self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Regal));
+                            }
                         }
                     }
+                    Screen::Inbox => {
+                        if horiz_swipe && !self.profile.has_emr_stylus {
+                            if sw_x < 0.0 {
+                                self.trigger_action(UiAction::InboxNext, backend)?;
+                            } else {
+                                self.trigger_action(UiAction::InboxPrev, backend)?;
+                            }
+                        }
+                    }
+                    Screen::App(_) => {}
                 }
-                Screen::App(_) | Screen::Inbox => {}
-            },
+            }
             InputEvent::PenDown { x, y, pressure } => {
                 let ux = x as u32;
                 let uy = y as u32;
@@ -2741,7 +3029,7 @@ impl App {
                 }
                 if let Screen::Reader(r) = &mut self.screen {
                     if r.comment_view != CommentView::Closed {
-                        let overlay = r.comments_overlay_rect.unwrap_or(COMMENTS_OVERLAY_RECT);
+                        let overlay = r.comments_overlay_rect.unwrap_or(lay.comments_overlay_rect);
                         if !overlay.contains(ux, uy) {
                             r.comment_view = CommentView::Closed;
                             r.comments_overlay_rect = None;
@@ -2750,14 +3038,10 @@ impl App {
                         return Ok(ink_dirty);
                     }
                     r.last_pen_activity = Some(Instant::now());
-                    let vp = r.viewport();
+                    let vp = r.viewport(lay);
                     if vp.contains(ux, uy) {
                         if let Some(sel) = &mut r.selection {
-                            if sel
-                                .bounds
-                                .expand(16, DISPLAY_WIDTH, DISPLAY_HEIGHT)
-                                .contains(ux, uy)
-                            {
+                            if sel.bounds.expand(16, disp_w, disp_h).contains(ux, uy) {
                                 sel.dragging = true;
                                 sel.drag_start = (x, y);
                                 sel.drag_last = (x, y);
@@ -2791,7 +3075,8 @@ impl App {
                                 r.eraser_active = true;
                                 r.erased_batch.clear();
                                 let (doc_x, doc_y) = r.screen_to_doc(x, y);
-                                if let Some(doc_patch) = erase_near(r, doc_x, doc_y) {
+                                if let Some(doc_patch) = erase_near(r, doc_x, doc_y, disp_w, disp_h)
+                                {
                                     mark_reader_dirty(r, &self.journal);
                                     let screen_patch = r.doc_rect_to_screen(doc_patch);
                                     let clamped = clamp_rect_to(screen_patch, vp);
@@ -2844,7 +3129,7 @@ impl App {
                     }
                 } else if let Screen::Sketchpad(s) = &mut self.screen {
                     if s.comment_view != CommentView::Closed {
-                        let overlay = s.comments_overlay_rect.unwrap_or(COMMENTS_OVERLAY_RECT);
+                        let overlay = s.comments_overlay_rect.unwrap_or(lay.comments_overlay_rect);
                         if !overlay.contains(ux, uy) {
                             s.comment_view = CommentView::Closed;
                             s.comments_overlay_rect = None;
@@ -2852,7 +3137,7 @@ impl App {
                         }
                         return Ok(ink_dirty);
                     }
-                    let vp = s.viewport();
+                    let vp = s.viewport(lay);
                     let (cam_x, cam_y, zoom) = (s.cam_x, s.cam_y, s.zoom);
                     let (dirty, erased) = s.surface.pen_down(
                         &mut self.canvas,
@@ -2863,6 +3148,8 @@ impl App {
                         cam_y,
                         zoom,
                         vp,
+                        disp_w,
+                        disp_h,
                     );
                     if !dirty.is_empty() {
                         ink_dirty = ink_dirty.union(&dirty);
@@ -2878,10 +3165,19 @@ impl App {
                         );
                     }
                 } else if let Screen::App(a) = &mut self.screen {
-                    let vp = a.viewport();
-                    let (dirty, erased) =
-                        a.surface
-                            .pen_down(&mut self.canvas, x, y, pressure, 0.0, 0.0, 1.0, vp);
+                    let vp = a.viewport(lay);
+                    let (dirty, erased) = a.surface.pen_down(
+                        &mut self.canvas,
+                        x,
+                        y,
+                        pressure,
+                        0.0,
+                        0.0,
+                        1.0,
+                        vp,
+                        disp_w,
+                        disp_h,
+                    );
                     if !dirty.is_empty() {
                         ink_dirty = ink_dirty.union(&dirty);
                     }
@@ -2893,7 +3189,7 @@ impl App {
             InputEvent::PenMove { x, y, pressure } => {
                 if let Screen::Reader(r) = &mut self.screen {
                     r.last_pen_activity = Some(Instant::now());
-                    let vp = r.viewport();
+                    let vp = r.viewport(lay);
                     if let Some(sel) = &mut r.selection {
                         if sel.dragging {
                             let dx = x - sel.drag_last.0;
@@ -2903,20 +3199,19 @@ impl App {
                                 for s in &mut r.strokes {
                                     if sel.stroke_ids.contains(&s.id) {
                                         for pt in &mut s.points {
-                                            pt.x = (pt.x + dx).clamp(
-                                                (vp.x + 4) as f32,
-                                                (DISPLAY_WIDTH - 4) as f32,
-                                            );
-                                            pt.y = (pt.y + dy).clamp(
-                                                (vp.y + 4) as f32,
-                                                (DISPLAY_HEIGHT - 4) as f32,
-                                            );
+                                            pt.x = (pt.x + dx)
+                                                .clamp((vp.x + 4) as f32, (disp_w - 4) as f32);
+                                            pt.y = (pt.y + dy)
+                                                .clamp((vp.y + 4) as f32, (disp_h - 4) as f32);
                                         }
                                     }
                                 }
-                                if let Some(nb) =
-                                    compute_strokes_bounds(&r.strokes, &sel.stroke_ids)
-                                {
+                                if let Some(nb) = compute_strokes_bounds(
+                                    &r.strokes,
+                                    &sel.stroke_ids,
+                                    disp_w,
+                                    disp_h,
+                                ) {
                                     sel.bounds = nb;
                                 }
                                 self.pending_refresh =
@@ -2950,7 +3245,7 @@ impl App {
 
                     if r.eraser_active {
                         let (doc_x, doc_y) = r.screen_to_doc(x, y);
-                        if let Some(doc_patch) = erase_near(r, doc_x, doc_y) {
+                        if let Some(doc_patch) = erase_near(r, doc_x, doc_y, disp_w, disp_h) {
                             mark_reader_dirty(r, &self.journal);
                             let screen_patch = r.doc_rect_to_screen(doc_patch);
                             let clamped = clamp_rect_to(screen_patch, vp);
@@ -3001,7 +3296,7 @@ impl App {
                     if s.comment_view != CommentView::Closed {
                         return Ok(ink_dirty);
                     }
-                    let vp = s.viewport();
+                    let vp = s.viewport(lay);
                     let (cam_x, cam_y, zoom) = (s.cam_x, s.cam_y, s.zoom);
                     let (dirty, erased) = s.surface.pen_move(
                         &mut self.canvas,
@@ -3012,6 +3307,8 @@ impl App {
                         cam_y,
                         zoom,
                         vp,
+                        disp_w,
+                        disp_h,
                     );
                     if !dirty.is_empty() {
                         ink_dirty = ink_dirty.union(&dirty);
@@ -3027,15 +3324,84 @@ impl App {
                         );
                     }
                 } else if let Screen::App(a) = &mut self.screen {
-                    let vp = a.viewport();
-                    let (dirty, erased) =
-                        a.surface
-                            .pen_move(&mut self.canvas, x, y, pressure, 0.0, 0.0, 1.0, vp);
+                    let vp = a.viewport(lay);
+                    let (dirty, erased) = a.surface.pen_move(
+                        &mut self.canvas,
+                        x,
+                        y,
+                        pressure,
+                        0.0,
+                        0.0,
+                        1.0,
+                        vp,
+                        disp_w,
+                        disp_h,
+                    );
                     if !dirty.is_empty() {
                         ink_dirty = ink_dirty.union(&dirty);
                     }
                     if let Some(screen_patch) = erased {
                         repaint_app_erase(&mut self.canvas, backend, a, screen_patch, vp);
+                    }
+                }
+            }
+            InputEvent::PenCancel => {
+                // Abort an accidental touch dot (e.g. when 2nd finger lands for pinch/pan) without committing.
+                let mut cancel_region: Option<Rect> = None;
+                match &mut self.screen {
+                    Screen::Reader(r) => {
+                        r.lasso_points.clear();
+                        r.eraser_active = false;
+                        if let Some(stroke) = r.active_stroke.take() {
+                            if let Some(b) = stroke.bounds_for(disp_w, disp_h) {
+                                let sb = r.doc_rect_to_screen(b);
+                                let pad = ((stroke.width * r.zoom).ceil() as u32).max(6) + 4;
+                                cancel_region = Some(sb.expand(pad, disp_w, disp_h));
+                            }
+                        }
+                    }
+                    Screen::Sketchpad(s) => {
+                        s.surface.eraser_active = false;
+                        if let Some(stroke) = s.surface.active_stroke.take() {
+                            if let Some((wx0, wy0, wx1, wy1)) = stroke.world_bounds() {
+                                let pad = ((stroke.width * s.zoom).ceil() as u32).max(6) + 4;
+                                let x0 =
+                                    ((wx0 - s.cam_x) * s.zoom).floor().clamp(0.0, disp_w as f32)
+                                        as u32;
+                                let y0 =
+                                    ((wy0 - s.cam_y) * s.zoom).floor().clamp(0.0, disp_h as f32)
+                                        as u32;
+                                let x1 = ((wx1 - s.cam_x) * s.zoom).ceil().clamp(0.0, disp_w as f32)
+                                    as u32;
+                                let y1 = ((wy1 - s.cam_y) * s.zoom).ceil().clamp(0.0, disp_h as f32)
+                                    as u32;
+                                cancel_region = Some(
+                                    Rect::new(
+                                        x0,
+                                        y0,
+                                        x1.saturating_sub(x0).max(1),
+                                        y1.saturating_sub(y0).max(1),
+                                    )
+                                    .expand(pad, disp_w, disp_h),
+                                );
+                            }
+                        }
+                    }
+                    Screen::App(a) => {
+                        a.surface.eraser_active = false;
+                        if let Some(stroke) = a.surface.active_stroke.take() {
+                            if let Some(b) = stroke.bounds_for(disp_w, disp_h) {
+                                let pad = (stroke.width.ceil() as u32).max(6) + 4;
+                                cancel_region = Some(b.expand(pad, disp_w, disp_h));
+                            }
+                        }
+                    }
+                    Screen::Inbox => {}
+                }
+                if let Some(region) = cancel_region {
+                    let repainted = self.repaint_ink_region(region);
+                    if !repainted.is_empty() {
+                        let _ = backend.present(&self.canvas, repainted, RefreshMode::FastUi);
                     }
                 }
             }
@@ -3084,7 +3450,9 @@ impl App {
                             .map(|s| s.id.clone())
                             .collect();
                         if !selected.is_empty() {
-                            if let Some(bounds) = compute_strokes_bounds(&r.strokes, &selected) {
+                            if let Some(bounds) =
+                                compute_strokes_bounds(&r.strokes, &selected, disp_w, disp_h)
+                            {
                                 r.selection = Some(SelectionState {
                                     page: pidx,
                                     stroke_ids: selected,
@@ -3132,10 +3500,13 @@ impl App {
                     if is_down {
                         s.surface.eraser_pushed_undo = false;
                     }
-                    let vp = s.viewport();
+                    let vp = s.viewport(lay);
                     let (cam_x, cam_y, zoom) = (s.cam_x, s.cam_y, s.zoom);
                     let (wx, wy) = s.screen_to_world(x, y);
-                    if let Some(screen_patch) = s.surface.erase_at(wx, wy, cam_x, cam_y, zoom) {
+                    if let Some(screen_patch) = s
+                        .surface
+                        .erase_at(wx, wy, cam_x, cam_y, zoom, disp_w, disp_h)
+                    {
                         repaint_sketch_erase(
                             &mut self.canvas,
                             backend,
@@ -3149,14 +3520,16 @@ impl App {
                     if is_down {
                         a.surface.eraser_pushed_undo = false;
                     }
-                    let vp = a.viewport();
-                    if let Some(screen_patch) = a.surface.erase_at(x, y, 0.0, 0.0, 1.0) {
+                    let vp = a.viewport(lay);
+                    if let Some(screen_patch) =
+                        a.surface.erase_at(x, y, 0.0, 0.0, 1.0, disp_w, disp_h)
+                    {
                         repaint_app_erase(&mut self.canvas, backend, a, screen_patch, vp);
                     }
                 } else if let Screen::Reader(r) = &mut self.screen {
-                    let vp = r.viewport();
+                    let vp = r.viewport(lay);
                     let (doc_x, doc_y) = r.screen_to_doc(x, y);
-                    if let Some(doc_patch) = erase_near(r, doc_x, doc_y) {
+                    if let Some(doc_patch) = erase_near(r, doc_x, doc_y, disp_w, disp_h) {
                         mark_reader_dirty(r, &self.journal);
                         let screen_patch = r.doc_rect_to_screen(doc_patch);
                         let clamped = clamp_rect_to(screen_patch, vp);
@@ -3186,6 +3559,7 @@ impl App {
             },
             InputEvent::Quit => {}
         }
+        self.sync_touch_mode(backend);
         Ok(ink_dirty)
     }
 
@@ -3239,6 +3613,7 @@ impl App {
     }
 
     fn hit_button(&self, x: u32, y: u32) -> Option<UiAction> {
+        let lay = self.layout;
         if let Some(b) = self.buttons.iter().find(|b| b.rect.contains(x, y)) {
             return Some(b.action.clone());
         }
@@ -3246,17 +3621,17 @@ impl App {
         self.buttons
             .iter()
             .find(|b| {
-                let (pad_x, pad_y) = if b.rect.y < READER_TOP_H {
+                let (pad_x, pad_y) = if b.rect.y < lay.reader_top_h {
                     (3u32, 10u32)
-                } else if b.rect.x < RAIL_W && b.rect.w <= RAIL_W {
+                } else if b.rect.x < lay.rail_w && b.rect.w <= lay.rail_w {
                     (10u32, 6u32)
                 } else {
                     (5u32, 5u32)
                 };
                 let x1 = b.rect.x.saturating_sub(pad_x);
                 let y1 = b.rect.y.saturating_sub(pad_y);
-                let x2 = b.rect.right().saturating_add(pad_x).min(DISPLAY_WIDTH);
-                let y2 = b.rect.bottom().saturating_add(pad_y).min(DISPLAY_HEIGHT);
+                let x2 = b.rect.right().saturating_add(pad_x).min(lay.w);
+                let y2 = b.rect.bottom().saturating_add(pad_y).min(lay.h);
                 Rect::new(x1, y1, x2.saturating_sub(x1), y2.saturating_sub(y1)).contains(x, y)
             })
             .map(|b| b.action.clone())
@@ -3387,8 +3762,8 @@ impl App {
             }
             UiAction::SketchPan(dx_dir, dy_dir) => {
                 if let Screen::Sketchpad(s) = &mut self.screen {
-                    let step_x = (DISPLAY_WIDTH as f32 / s.zoom) * 0.42;
-                    let step_y = (DISPLAY_HEIGHT as f32 / s.zoom) * 0.42;
+                    let step_x = (self.layout.w as f32 / s.zoom) * 0.42;
+                    let step_y = (self.layout.h as f32 / s.zoom) * 0.42;
                     s.cam_x += dx_dir as f32 * step_x;
                     s.cam_y += dy_dir as f32 * step_y;
                     self.status_msg = None;
@@ -3404,27 +3779,71 @@ impl App {
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Regal));
                 }
             }
+            UiAction::ToggleTouchDraw => match &self.screen {
+                Screen::Reader(_) => {
+                    self.reader_draw_mode = !self.reader_draw_mode;
+                    self.swipe_pan_accum = (0.0, 0.0);
+                    self.status_msg = None;
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
+                }
+                Screen::Sketchpad(_) => {
+                    self.sketch_draw_mode = !self.sketch_draw_mode;
+                    self.swipe_pan_accum = (0.0, 0.0);
+                    self.status_msg = None;
+                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
+                }
+                Screen::Inbox | Screen::App(_) => {}
+            },
+            UiAction::CycleFrontlight => {
+                const LEVELS: [u8; 5] = [0, 15, 35, 60, 85];
+                let cur = self.frontlight_pct.unwrap_or(0);
+                let next = LEVELS.iter().copied().find(|&lvl| lvl > cur).unwrap_or(0);
+                match backend.set_frontlight_percent(next) {
+                    Ok(()) => {
+                        let actual = backend.frontlight_percent().unwrap_or(next);
+                        self.frontlight_pct = Some(actual);
+                        self.status_msg = Some(if actual == 0 {
+                            "FRONTLIGHT OFF".into()
+                        } else {
+                            format!("FRONTLIGHT {actual}%")
+                        });
+                    }
+                    Err(e) => {
+                        self.status_msg = Some(format!("FRONTLIGHT ERR: {e}"));
+                    }
+                }
+                self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
+            }
+            UiAction::ExitToSystem => {
+                self.flush_dirty_on_shutdown();
+                self.exit_requested = true;
+            }
             UiAction::SwitchToStockOs => {
                 self.flush_dirty_on_shutdown();
-                self.status_msg = Some("SWITCHING TO RM OS... (HOLD LEFT+RIGHT TO RETURN)".into());
-                self.render_screen(backend.battery_percent());
-                // Best-effort status toast flush right before handing display over to xochitl.
-                let _ = backend.present(
-                    &self.canvas,
-                    Rect::new(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT),
-                    RefreshMode::Crisp,
-                );
-                #[cfg(target_os = "linux")]
-                {
-                    // Best-effort systemctl handoff to stock reMarkable OS.
-                    let _ = std::process::Command::new("systemctl")
-                        .args(["start", "--no-block", "xochitl.service"])
-                        .status();
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    self.status_msg = Some("RM OS SWITCH ONLY ON REMARKABLE HARDWARE".into());
-                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                if self.profile.id == DeviceId::KindlePw3 {
+                    self.exit_requested = true;
+                } else {
+                    self.status_msg =
+                        Some("SWITCHING TO RM OS... (HOLD LEFT+RIGHT TO RETURN)".into());
+                    self.render_screen(backend.battery_percent());
+                    // Best-effort status toast flush right before handing display over to xochitl.
+                    let _ = backend.present(
+                        &self.canvas,
+                        Rect::new(0, 0, self.layout.w, self.layout.h),
+                        RefreshMode::Crisp,
+                    );
+                    #[cfg(target_os = "linux")]
+                    {
+                        // Best-effort systemctl handoff to stock reMarkable OS.
+                        let _ = std::process::Command::new("systemctl")
+                            .args(["start", "--no-block", "xochitl.service"])
+                            .status();
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        self.status_msg = Some("RM OS SWITCH ONLY ON REMARKABLE HARDWARE".into());
+                        self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
+                    }
                 }
             }
             UiAction::SelectTab(tab) => {
@@ -3561,7 +3980,7 @@ impl App {
             }
             UiAction::InboxNext => {
                 let count = self.inbox_item_count();
-                let max_p = count.saturating_sub(1) / INBOX_ROWS_PER_PAGE;
+                let max_p = count.saturating_sub(1) / self.layout.inbox_rows_per_page;
                 if self.inbox_page < max_p {
                     self.inbox_page += 1;
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
@@ -3686,6 +4105,7 @@ impl App {
                         stamps: r.stamps.clone(),
                         replies: r.replies.clone(),
                         submitted_at: Utc::now().to_rfc3339(),
+                        device: (self.profile.id != DeviceId::Rm1).then_some(self.profile.id),
                     };
                     match self.client.submit_review(&doc_id, &sub) {
                         Ok(exp) => {
@@ -3723,38 +4143,54 @@ impl App {
                     self.pending_refresh = Some(RefreshScope::Full(RefreshMode::Crisp));
                 }
             }
-            UiAction::SelectTool(t) => match &mut self.screen {
-                Screen::Reader(r) => {
-                    let had_sel = r.selection.take().is_some();
-                    r.mode = ActiveMode::Tool(t);
-                    self.status_msg = None;
-                    self.pending_refresh = Some(if had_sel || !r.rail_open {
-                        RefreshScope::Full(RefreshMode::Crisp)
-                    } else {
-                        RefreshScope::LeftRailFast
-                    });
+            UiAction::SelectTool(t) => {
+                let has_emr = self.profile.has_emr_stylus;
+                match &mut self.screen {
+                    Screen::Reader(r) => {
+                        let had_sel = r.selection.take().is_some();
+                        r.mode = ActiveMode::Tool(t);
+                        let flipped_draw = !has_emr && !self.reader_draw_mode;
+                        if flipped_draw {
+                            self.reader_draw_mode = true;
+                        }
+                        self.status_msg = None;
+                        self.pending_refresh = Some(if had_sel || !r.rail_open || flipped_draw {
+                            RefreshScope::Full(RefreshMode::FastUi)
+                        } else {
+                            RefreshScope::LeftRailFast
+                        });
+                    }
+                    Screen::Sketchpad(s) => {
+                        s.surface.mode = ActiveMode::Tool(t);
+                        let flipped_draw = !has_emr && !self.sketch_draw_mode;
+                        if flipped_draw {
+                            self.sketch_draw_mode = true;
+                        }
+                        self.status_msg = None;
+                        self.pending_refresh = Some(if s.rail_open && !flipped_draw {
+                            RefreshScope::LeftRailFast
+                        } else {
+                            RefreshScope::Full(RefreshMode::FastUi)
+                        });
+                    }
+                    Screen::App(a) => {
+                        a.surface.mode = ActiveMode::Tool(t);
+                        self.status_msg = None;
+                        self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
+                    }
+                    Screen::Inbox => {}
                 }
-                Screen::Sketchpad(s) => {
-                    s.surface.mode = ActiveMode::Tool(t);
-                    self.status_msg = None;
-                    self.pending_refresh = Some(if s.rail_open {
-                        RefreshScope::LeftRailFast
-                    } else {
-                        RefreshScope::Full(RefreshMode::FastUi)
-                    });
-                }
-                Screen::App(a) => {
-                    a.surface.mode = ActiveMode::Tool(t);
-                    self.status_msg = None;
-                    self.pending_refresh = Some(RefreshScope::Full(RefreshMode::FastUi));
-                }
-                Screen::Inbox => {}
-            },
+            }
             UiAction::SelectLasso => {
+                let has_emr = self.profile.has_emr_stylus;
                 if let Screen::Reader(r) = &mut self.screen {
                     r.mode = ActiveMode::Lasso;
+                    let flipped_draw = !has_emr && !self.reader_draw_mode;
+                    if flipped_draw {
+                        self.reader_draw_mode = true;
+                    }
                     self.status_msg = None;
-                    self.pending_refresh = Some(if r.rail_open {
+                    self.pending_refresh = Some(if r.rail_open && !flipped_draw {
                         RefreshScope::LeftRailFast
                     } else {
                         RefreshScope::Full(RefreshMode::Crisp)
@@ -3768,11 +4204,16 @@ impl App {
                 }
             }
             UiAction::SelectStamp(s) => {
+                let has_emr = self.profile.has_emr_stylus;
                 if let Screen::Reader(r) = &mut self.screen {
                     let had_sel = r.selection.take().is_some();
                     r.mode = ActiveMode::Stamp(s);
+                    let flipped_draw = !has_emr && !self.reader_draw_mode;
+                    if flipped_draw {
+                        self.reader_draw_mode = true;
+                    }
                     self.status_msg = None;
-                    self.pending_refresh = Some(if had_sel || !r.rail_open {
+                    self.pending_refresh = Some(if had_sel || !r.rail_open || flipped_draw {
                         RefreshScope::Full(RefreshMode::Crisp)
                     } else {
                         RefreshScope::LeftRailFast
@@ -3928,6 +4369,7 @@ impl App {
                 }
             }
         }
+        self.sync_touch_mode(backend);
         Ok(())
     }
 
@@ -3945,55 +4387,71 @@ impl App {
     /// Dithered instrument header, 4-column segmented control with counts, oversized monospaced
     /// indices (`01`, `02`, `03`), dot-matrix page bars, and physical-button-aligned footer strip.
     fn render_inbox_swiss(&mut self, battery: Option<u8>) {
+        let lay = self.layout;
+        let pad = if lay.compact { 20u32 } else { 36u32 };
+        let hdr_y = if lay.compact { 19u32 } else { 22u32 };
+        let hdr_h = if lay.compact { 46u32 } else { 50u32 };
         self.canvas.clear(255);
 
-        // 1. Dithered Top Instrument Header (0..96)
+        // 1. Dithered Top Instrument Header
         fill_dither_light(
             &mut self.canvas,
-            Rect::new(0, 0, DISPLAY_WIDTH, INBOX_TOP_H),
+            Rect::new(0, 0, lay.w, lay.inbox_top_h),
             246,
             195,
         );
-        self.canvas
-            .draw_hline(0, INBOX_TOP_H - 3, DISPLAY_WIDTH, 3, 18);
+        self.canvas.draw_hline(0, lay.inbox_top_h - 3, lay.w, 3, 18);
 
         // Brand plate: name with the tagline underneath.
-        let brand = Rect::new(36, 20, 290, 54);
+        let brand = if lay.compact {
+            Rect::new(pad, 18, 184, 48)
+        } else {
+            Rect::new(pad, 20, 290, 54)
+        };
         self.canvas.fill_rect(brand, 255);
         self.canvas.stroke_rect(brand, 3, 18);
         self.text.draw_text(
             &mut self.canvas,
-            56,
-            25,
+            (brand.x + if lay.compact { 12 } else { 20 }) as i32,
+            (brand.y + 5) as i32,
             BRAND_NAME,
-            22.0,
+            if lay.compact { 19.5 } else { 22.0 },
             15,
             FontStyle::Mono,
             Some(brand),
         );
         self.text.draw_text(
             &mut self.canvas,
-            56,
-            49,
+            (brand.x + if lay.compact { 12 } else { 20 }) as i32,
+            (brand.y + if lay.compact { 26 } else { 29 }) as i32,
             BRAND_TAGLINE,
-            15.0,
+            if lay.compact { 12.0 } else { 15.0 },
             60,
             FontStyle::Mono,
             Some(brand),
         );
 
-        // One-tap [+ SKETCH] keycap to open a fresh Unlimited AI Sketchpad.
-        let sketch_btn = Rect::new(344, 22, 190, 50);
+        // One-tap [+ SKETCH] / [+ SKETCHPAD] keycap
+        let sketch_btn = if lay.compact {
+            Rect::new(brand.right() + 10, hdr_y, 134, hdr_h)
+        } else {
+            Rect::new(344, hdr_y, 190, hdr_h)
+        };
         self.canvas.fill_rect(sketch_btn, 18);
         self.canvas.stroke_rect(sketch_btn, 2, 18);
-        let sk_lbl = "+ SKETCHPAD";
-        let sk_tw = self.text.measure_width(sk_lbl, 19.0, FontStyle::Mono);
+        let sk_lbl = if lay.compact {
+            "+ SKETCH"
+        } else {
+            "+ SKETCHPAD"
+        };
+        let sk_sz = if lay.compact { 16.5 } else { 19.0 };
+        let sk_tw = self.text.measure_width(sk_lbl, sk_sz, FontStyle::Mono);
         self.text.draw_text(
             &mut self.canvas,
             (sketch_btn.x as f32 + (sketch_btn.w as f32 - sk_tw) * 0.5).round() as i32,
-            (sketch_btn.y + 14) as i32,
+            (sketch_btn.y + if lay.compact { 13 } else { 14 }) as i32,
             sk_lbl,
-            19.0,
+            sk_sz,
             255,
             FontStyle::Mono,
             Some(sketch_btn),
@@ -4003,56 +4461,112 @@ impl App {
             action: UiAction::NewSketchpad,
         });
 
-        // Quick-switch keycap to jump directly to stock reMarkable OS without rebooting
-        let rm_os_btn = Rect::new(552, 22, 148, 50);
-        self.canvas.fill_rect(rm_os_btn, 255);
-        self.canvas.stroke_rect(rm_os_btn, 2, 18);
-        let rm_lbl = "RM OS >";
-        let rm_tw = self.text.measure_width(rm_lbl, 20.0, FontStyle::Mono);
+        // Quick-switch keycap to jump back to stock OS (or exit cleanly on Kindle)
+        let os_btn = if lay.compact {
+            Rect::new(sketch_btn.right() + 10, hdr_y, 96, hdr_h)
+        } else {
+            Rect::new(552, hdr_y, 148, hdr_h)
+        };
+        self.canvas.fill_rect(os_btn, 255);
+        self.canvas.stroke_rect(os_btn, 2, 18);
+        let (os_lbl, os_action) = if self.profile.id == DeviceId::KindlePw3 {
+            ("EXIT >", UiAction::ExitToSystem)
+        } else {
+            ("RM OS >", UiAction::SwitchToStockOs)
+        };
+        let os_sz = if lay.compact { 17.0 } else { 20.0 };
+        let rm_tw = self.text.measure_width(os_lbl, os_sz, FontStyle::Mono);
         self.text.draw_text(
             &mut self.canvas,
-            (rm_os_btn.x as f32 + (rm_os_btn.w as f32 - rm_tw) * 0.5).round() as i32,
-            (rm_os_btn.y + 14) as i32,
-            rm_lbl,
-            20.0,
+            (os_btn.x as f32 + (os_btn.w as f32 - rm_tw) * 0.5).round() as i32,
+            (os_btn.y + if lay.compact { 13 } else { 14 }) as i32,
+            os_lbl,
+            os_sz,
             18,
             FontStyle::Mono,
-            Some(rm_os_btn),
+            Some(os_btn),
         );
         self.buttons.push(UiButton {
-            rect: rm_os_btn,
-            action: UiAction::SwitchToStockOs,
+            rect: os_btn,
+            action: os_action,
         });
+
+        // Right-aligned hardware action keycaps & telemetry plate
+        let sync_w = if lay.compact { 118 } else { 162 };
+        let refresh_w = if lay.compact { 132 } else { 174 };
+        let status_w = if lay.compact { 196 } else { 276 };
+        let gap_tight = if lay.compact { 10 } else { 14 };
+        let gap_plate = if lay.compact { 10 } else { 22 };
+
+        let sync_rect = Rect::new(lay.w - pad - sync_w, hdr_y, sync_w, hdr_h);
+        let refresh_rect = Rect::new(sync_rect.x - gap_tight - refresh_w, hdr_y, refresh_w, hdr_h);
+        let status_plate = Rect::new(
+            refresh_rect.x - gap_plate - status_w,
+            hdr_y,
+            status_w,
+            hdr_h,
+        );
+
+        if self.profile.has_frontlight {
+            let fl_w = if lay.compact { 112 } else { 128 };
+            let fl_x = status_plate.x - gap_tight - fl_w;
+            if fl_x >= os_btn.right() + 6 {
+                let fl_rect = Rect::new(fl_x, hdr_y, fl_w, hdr_h);
+                let fl_val = self.frontlight_pct.unwrap_or(0);
+                let fl_lbl = if fl_val == 0 {
+                    "OFF".to_string()
+                } else {
+                    format!("{fl_val}%")
+                };
+                self.draw_swiss_icon_label_btn(
+                    fl_rect,
+                    Icon::Sun,
+                    &fl_lbl,
+                    fl_val > 0,
+                    UiAction::CycleFrontlight,
+                );
+            }
+        }
 
         // Hardware telemetry plate: ● LIVE | [battery] 92%
         let bat = battery.unwrap_or(100);
-        let status_plate = Rect::new(720, 22, 276, 50);
         self.canvas.fill_rect(status_plate, 255);
         self.canvas.stroke_rect(status_plate, 2, 18);
+        let cx = status_plate.x + if lay.compact { 18 } else { 24 };
+        let cy = status_plate.y + status_plate.h / 2;
         if self.online {
-            self.canvas.fill_circle(744, 47, 6, 18);
+            self.canvas.fill_circle(cx as i32, cy as i32, 6, 18);
         } else {
-            self.canvas.stroke_circle(744, 47, 6, 2, 90);
+            self.canvas.stroke_circle(cx as i32, cy as i32, 6, 2, 90);
         }
         let net_txt = if self.online { "LIVE" } else { "OFF" };
+        let stat_sz = if lay.compact { 16.5 } else { 20.0 };
+        let stat_ty = (status_plate.y + if lay.compact { 13 } else { 14 }) as i32;
         self.text.draw_text(
             &mut self.canvas,
-            760,
-            36,
+            (cx + 16) as i32,
+            stat_ty,
             net_txt,
-            20.0,
+            stat_sz,
             20,
             FontStyle::Mono,
             Some(status_plate),
         );
-        self.canvas.draw_vline(842, 30, 34, 2, 175);
-        draw_battery_icon(&mut self.canvas, 860, 39, bat);
+        let vline_x = status_plate.x + if lay.compact { 78 } else { 122 };
+        self.canvas
+            .draw_vline(vline_x, status_plate.y + 8, status_plate.h - 16, 2, 175);
+        draw_battery_icon(
+            &mut self.canvas,
+            vline_x + if lay.compact { 10 } else { 18 },
+            status_plate.y + if lay.compact { 15 } else { 17 },
+            bat,
+        );
         self.text.draw_text(
             &mut self.canvas,
-            906,
-            36,
+            (vline_x + if lay.compact { 52 } else { 64 }) as i32,
+            stat_ty,
             &format!("{bat}%"),
-            20.0,
+            stat_sz,
             20,
             FontStyle::Mono,
             Some(status_plate),
@@ -4060,22 +4574,16 @@ impl App {
 
         // Hardware action keycaps: [REFRESH] & [SYNC]
         self.draw_swiss_icon_label_btn(
-            Rect::new(1018, 22, 174, 50),
+            refresh_rect,
             Icon::Feeds,
-            "REFRESH",
+            if lay.compact { "FEEDS" } else { "REFRESH" },
             self.pending_feed_refresh.is_some(),
             UiAction::RefreshFeeds,
         );
-        self.draw_swiss_icon_label_btn(
-            Rect::new(1206, 22, 162, 50),
-            Icon::Sync,
-            "SYNC",
-            true,
-            UiAction::SyncInbox,
-        );
+        self.draw_swiss_icon_label_btn(sync_rect, Icon::Sync, "SYNC", true, UiAction::SyncInbox);
 
-        // 2. Precision 6-Column Segmented Tab Grid (96..170): ALL · READING · PLANS · NOTES · APPS · ARCHIVE
-        let tab_y = INBOX_TOP_H;
+        // 2. Precision 6-Column Segmented Tab Grid: ALL · READING · PLANS · NOTES · APPS · ARCHIVE
+        let tab_y = lay.inbox_top_h;
         let count = |f: InboxFilter| self.docs.iter().filter(|d| f.matches(d)).count();
         let tabs = [
             (
@@ -4103,26 +4611,26 @@ impl App {
                 format!("ARCHIVE [{:02}]", count(InboxFilter::Archive)),
             ),
         ];
-        let col_w = DISPLAY_WIDTH / tabs.len() as u32; // 234px each
+        let col_w = lay.w / tabs.len() as u32;
         for (i, (tab, label)) in tabs.iter().enumerate() {
             let x = i as u32 * col_w;
             let w = if i + 1 == tabs.len() {
-                DISPLAY_WIDTH - x
+                lay.w - x
             } else {
                 col_w
             };
-            let r = Rect::new(x, tab_y, w, INBOX_TAB_H);
+            let r = Rect::new(x, tab_y, w, lay.inbox_tab_h);
             let active = self.filter == *tab;
             self.canvas.fill_rect(r, if active { 18 } else { 255 });
             if i > 0 {
-                self.canvas.draw_vline(x, tab_y, INBOX_TAB_H, 2, 18);
+                self.canvas.draw_vline(x, tab_y, lay.inbox_tab_h, 2, 18);
             }
-            let sz = 18.0;
+            let sz = if lay.compact { 15.0 } else { 18.0 };
             let tw = self.text.measure_width(label, sz, FontStyle::Mono);
             self.text.draw_text(
                 &mut self.canvas,
                 (r.x as f32 + (r.w as f32 - tw) * 0.5).round() as i32,
-                (r.y + 27) as i32,
+                (r.y + (lay.inbox_tab_h - 18) / 2) as i32,
                 label,
                 sz,
                 if active { 255 } else { 25 },
@@ -4135,19 +4643,19 @@ impl App {
             });
         }
         self.canvas
-            .draw_hline(0, tab_y + INBOX_TAB_H, DISPLAY_WIDTH, 3, 18);
+            .draw_hline(0, tab_y + lay.inbox_tab_h, lay.w, 3, 18);
 
         // Optional status strip
-        let mut y = tab_y + INBOX_TAB_H + 14;
+        let mut y = tab_y + lay.inbox_tab_h + 14;
         if let Some(msg) = &self.status_msg {
-            let strip = Rect::new(36, y, DISPLAY_WIDTH - 72, 42);
+            let strip = Rect::new(pad, y, lay.w - pad * 2, 42);
             self.canvas.fill_rect(strip, 24);
             self.text.draw_text(
                 &mut self.canvas,
-                54,
+                (pad + 18) as i32,
                 (y + 11) as i32,
                 msg,
-                19.0,
+                if lay.compact { 17.0 } else { 19.0 },
                 255,
                 FontStyle::Mono,
                 Some(strip),
@@ -4174,20 +4682,20 @@ impl App {
                     },
                 ));
             }
-            let start = self.inbox_page * INBOX_ROWS_PER_PAGE;
-            let end = (start + INBOX_ROWS_PER_PAGE).min(tiles.len());
-            let tile_w = 652u32;
-            let tile_h = 204u32;
-            let gap_x = 28u32;
-            let gap_y = 24u32;
+            let start = self.inbox_page * lay.inbox_rows_per_page;
+            let end = (start + lay.inbox_rows_per_page).min(tiles.len());
+            let gap_x = if lay.compact { 20u32 } else { 28u32 };
+            let gap_y = if lay.compact { 20u32 } else { 24u32 };
+            let tile_w = (lay.w - pad * 2 - gap_x) / 2;
+            let tile_h = if lay.compact { 172u32 } else { 204u32 };
             let grid_y = y + 8;
 
             for (pos, (title, subtitle, action)) in tiles[start..end].iter().enumerate() {
                 let col = (pos % 2) as u32;
                 let row_idx = (pos / 2) as u32;
-                let tx = 36 + col * (tile_w + gap_x);
+                let tx = pad + col * (tile_w + gap_x);
                 let ty = grid_y + row_idx * (tile_h + gap_y);
-                if ty + tile_h > INBOX_BOTTOM_Y {
+                if ty + tile_h > lay.inbox_bottom_y {
                     break;
                 }
                 let tile = Rect::new(tx, ty, tile_w, tile_h);
@@ -4199,44 +4707,51 @@ impl App {
                 let num_str = format!("{:02}", start + pos + 1);
                 self.text.draw_text(
                     &mut self.canvas,
-                    (tx + 24) as i32,
-                    (ty + 22) as i32,
+                    (tx + 22) as i32,
+                    (ty + 20) as i32,
                     &num_str,
-                    34.0,
+                    if lay.compact { 30.0 } else { 34.0 },
                     115,
                     FontStyle::Mono,
                     Some(tile),
                 );
 
+                let sub_sz = if lay.compact { 14.0 } else { 16.0 };
                 let sub_w = self
                     .text
-                    .measure_width(subtitle, 16.0, FontStyle::Mono)
+                    .measure_width(subtitle, sub_sz, FontStyle::Mono)
                     .ceil() as u32;
-                let badge = Rect::new(tx + 92, ty + 25, sub_w + 22, 28);
+                let badge = Rect::new(
+                    tx + if lay.compact { 78 } else { 92 },
+                    ty + 23,
+                    (sub_w + 20).min(tile_w.saturating_sub(96)),
+                    28,
+                );
                 self.canvas.fill_rect(badge, 22);
                 self.text.draw_text(
                     &mut self.canvas,
-                    (badge.x + 11) as i32,
+                    (badge.x + 10) as i32,
                     (badge.y + 6) as i32,
                     subtitle,
-                    16.0,
+                    sub_sz,
                     255,
                     FontStyle::Mono,
                     Some(badge),
                 );
 
                 self.canvas
-                    .draw_hline(tx + 24, ty + 72, tile_w - 48, 1, 195);
+                    .draw_hline(tx + 22, ty + 68, tile_w - 44, 1, 195);
 
+                let title_sz = if lay.compact { 26.0 } else { 30.0 };
                 let title_fit =
                     self.text
-                        .fit_text(title, 30.0, FontStyle::SansBold, (tile_w - 48) as f32);
+                        .fit_text(title, title_sz, FontStyle::SansBold, (tile_w - 44) as f32);
                 self.text.draw_text(
                     &mut self.canvas,
-                    (tx + 24) as i32,
-                    (ty + 100) as i32,
+                    (tx + 22) as i32,
+                    (ty + if lay.compact { 86 } else { 100 }) as i32,
                     &title_fit,
-                    30.0,
+                    title_sz,
                     14,
                     FontStyle::SansBold,
                     Some(tile),
@@ -4264,58 +4779,66 @@ impl App {
                 let (empty_hdr, empty_sub) = match self.filter {
                     InboxFilter::Archive => (
                         "00 // ARCHIVE EMPTY",
-                        "Tap ARCHIVE on any Inbox row or open document to file it here non-destructively.",
+                        "Tap ARCHIVE on any Inbox row or open document to file it here.",
                     ),
                     InboxFilter::Notes => (
                         "00 // NO NOTES YET",
-                        "Annotate a document and tap EXPORT; its AI summary appears here in about a minute.",
+                        "Annotate a document and tap EXPORT to generate an AI summary.",
                     ),
                     _ => (
                         "00 // QUEUE EMPTY",
-                        "Tap REFRESH to run the reader, or push docs via kainote-daemon push",
+                        "Tap REFRESH/FEEDS to run the reader, or push docs via daemon.",
                     ),
                 };
                 self.text.draw_text(
                     &mut self.canvas,
-                    44,
+                    (pad + 8) as i32,
                     (y + 64) as i32,
                     empty_hdr,
-                    30.0,
+                    if lay.compact { 26.0 } else { 30.0 },
                     60,
                     FontStyle::Mono,
                     None,
                 );
+                let sub_fit = self.text.fit_text(
+                    empty_sub,
+                    if lay.compact { 19.0 } else { 23.0 },
+                    FontStyle::Sans,
+                    (lay.w - pad * 2 - 16) as f32,
+                );
                 self.text.draw_text(
                     &mut self.canvas,
-                    44,
-                    (y + 120) as i32,
-                    empty_sub,
-                    23.0,
+                    (pad + 8) as i32,
+                    (y + 118) as i32,
+                    &sub_fit,
+                    if lay.compact { 19.0 } else { 23.0 },
                     95,
                     FontStyle::Sans,
                     None,
                 );
             } else {
-                let start = self.inbox_page * INBOX_ROWS_PER_PAGE;
-                let end = (start + INBOX_ROWS_PER_PAGE).min(indices.len());
-                let row_h = 128u32;
+                let start = self.inbox_page * lay.inbox_rows_per_page;
+                let end = (start + lay.inbox_rows_per_page).min(indices.len());
+                let row_h = lay.inbox_row_h;
                 let in_archive_tab = self.filter == InboxFilter::Archive;
+                let text_x = if lay.compact { pad + 84 } else { 140 };
+                let right_edge = lay.w - pad;
 
                 for (pos, &doc_idx) in indices[start..end].iter().enumerate() {
-                    if y + row_h > INBOX_BOTTOM_Y {
+                    if y + row_h > lay.inbox_bottom_y {
                         break;
                     }
                     let doc = self.docs[doc_idx].clone();
-                    let row = Rect::new(36, y, DISPLAY_WIDTH - 72, row_h);
+                    let row = Rect::new(pad, y, lay.w - pad * 2, row_h);
 
                     // Oversized monospaced index numeral (01, 02, 03...)
                     let num_str = format!("{:02}", start + pos + 1);
                     self.text.draw_text(
                         &mut self.canvas,
-                        44,
-                        (y + 34) as i32,
+                        (pad + 8) as i32,
+                        (y + (row_h - 46) / 2 - 4) as i32,
                         &num_str,
-                        46.0,
+                        if lay.compact { 40.0 } else { 46.0 },
                         115,
                         FontStyle::Mono,
                         Some(row),
@@ -4323,22 +4846,78 @@ impl App {
 
                     // Compact solid source/category pill + monospaced telemetry line
                     let badge_label = doc_row_badge(&doc);
+                    let badge_sz = if lay.compact { 14.5 } else { 16.5 };
                     let bw_text = self
                         .text
-                        .measure_width(badge_label, 16.5, FontStyle::Mono)
+                        .measure_width(badge_label, badge_sz, FontStyle::Mono)
                         .ceil() as u32;
-                    let badge = Rect::new(140, y + 20, bw_text + 22, 28);
+                    let badge = Rect::new(text_x, y + 18, bw_text + 22, 28);
                     self.canvas.fill_rect(badge, 22);
                     self.text.draw_text(
                         &mut self.canvas,
                         (badge.x + 11) as i32,
                         (badge.y + 6) as i32,
                         badge_label,
-                        16.5,
+                        badge_sz,
                         255,
                         FontStyle::Mono,
                         Some(badge),
                     );
+
+                    // Right-side 1-tap non-destructive triage buttons (with non-overlapping OpenDoc rect)
+                    let (open_rect, right_content_limit) = if !in_archive_tab {
+                        let arch_w = if lay.compact { 116 } else { 136 };
+                        let arch_btn =
+                            Rect::new(right_edge - arch_w - 8, y + (row_h - 46) / 2, arch_w, 46);
+                        let dot_x = arch_btn.x - 134;
+                        let filled_dots = if doc.reply_count > 0 {
+                            (doc.reply_count + 1).min(doc.page_count).max(1)
+                        } else if doc.status == DocStatus::Unread {
+                            0
+                        } else {
+                            1
+                        };
+                        draw_dot_bar(
+                            &mut self.canvas,
+                            dot_x,
+                            y + row_h / 2,
+                            filled_dots,
+                            doc.page_count,
+                        );
+                        self.draw_swiss_pill_opt(
+                            arch_btn,
+                            "ARCHIVE",
+                            false,
+                            UiAction::InboxArchive(doc.id.clone()),
+                            true,
+                        );
+                        (Rect::new(pad, y, arch_btn.x - pad - 18, row_h), dot_x - 14)
+                    } else {
+                        let del_w = if lay.compact { 104 } else { 120 };
+                        let res_w = if lay.compact { 114 } else { 132 };
+                        let delete_btn =
+                            Rect::new(right_edge - del_w - 8, y + (row_h - 46) / 2, del_w, 46);
+                        let restore_btn =
+                            Rect::new(delete_btn.x - 12 - res_w, y + (row_h - 46) / 2, res_w, 46);
+                        self.draw_swiss_pill_opt(
+                            restore_btn,
+                            "RESTORE",
+                            false,
+                            UiAction::InboxRestore(doc.id.clone()),
+                            true,
+                        );
+                        self.draw_swiss_pill_opt(
+                            delete_btn,
+                            "DELETE",
+                            true,
+                            UiAction::InboxDelete(doc.id.clone()),
+                            true,
+                        );
+                        (
+                            Rect::new(pad, y, restore_btn.x - pad - 18, row_h),
+                            restore_btn.x - 18,
+                        )
+                    };
 
                     let author_part = doc
                         .author
@@ -4363,76 +4942,44 @@ impl App {
                         "{}{}P  ·  {}{}",
                         author_part, doc.page_count, status_lbl, reply_part
                     );
-                    let meta_x = badge.right() + 14;
-                    let meta_clip = Rect::new(meta_x, y + 16, 1076u32.saturating_sub(meta_x), 34);
+                    let meta_x = badge.right() + 12;
+                    let meta_clip = Rect::new(
+                        meta_x,
+                        y + 14,
+                        right_content_limit.saturating_sub(meta_x),
+                        34,
+                    );
                     self.text.draw_text(
                         &mut self.canvas,
                         meta_x as i32,
-                        (y + 24) as i32,
+                        (y + 22) as i32,
                         &meta,
-                        18.0,
+                        if lay.compact { 15.5 } else { 18.0 },
                         95,
                         FontStyle::Mono,
                         Some(meta_clip),
                     );
 
-                    // bold document title (clamped cleanly left of dot bar & row triage buttons)
+                    // Bold document title (clamped cleanly left of dot bar & row triage buttons)
+                    let title_sz = if lay.compact { 24.5 } else { 28.0 };
+                    let title_max_w = right_content_limit.saturating_sub(text_x + 12) as f32;
                     let title_fit =
                         self.text
-                            .fit_text(&doc.title, 28.0, FontStyle::SansBold, 920.0);
+                            .fit_text(&doc.title, title_sz, FontStyle::SansBold, title_max_w);
                     self.text.draw_text(
                         &mut self.canvas,
-                        140,
-                        (y + 60) as i32,
+                        text_x as i32,
+                        (y + if lay.compact { 56 } else { 60 }) as i32,
                         &title_fit,
-                        28.0,
+                        title_sz,
                         14,
                         FontStyle::SansBold,
                         Some(row),
                     );
 
-                    // Right-side 1-tap non-destructive triage buttons (with non-overlapping OpenDoc rect.)
-                    let open_rect = if !in_archive_tab {
-                        let filled_dots = if doc.reply_count > 0 {
-                            (doc.reply_count + 1).min(doc.page_count).max(1)
-                        } else if doc.status == DocStatus::Unread {
-                            0
-                        } else {
-                            1
-                        };
-                        draw_dot_bar(&mut self.canvas, 1090, y + 64, filled_dots, doc.page_count);
-                        let arch_btn = Rect::new(1224, y + 41, 136, 46);
-                        self.draw_swiss_pill_opt(
-                            arch_btn,
-                            "ARCHIVE",
-                            false,
-                            UiAction::InboxArchive(doc.id.clone()),
-                            true,
-                        );
-                        Rect::new(36, y, 1206 - 36, row_h)
-                    } else {
-                        let restore_btn = Rect::new(1096, y + 41, 132, 46);
-                        let delete_btn = Rect::new(1240, y + 41, 120, 46);
-                        self.draw_swiss_pill_opt(
-                            restore_btn,
-                            "RESTORE",
-                            false,
-                            UiAction::InboxRestore(doc.id.clone()),
-                            true,
-                        );
-                        self.draw_swiss_pill_opt(
-                            delete_btn,
-                            "DELETE",
-                            true,
-                            UiAction::InboxDelete(doc.id.clone()),
-                            true,
-                        );
-                        Rect::new(36, y, 1078 - 36, row_h)
-                    };
-
                     // Clean architectural hairline rule
                     self.canvas
-                        .draw_hline(36, y + row_h - 2, DISPLAY_WIDTH - 72, 2, 185);
+                        .draw_hline(pad, y + row_h - 2, lay.w - pad * 2, 2, 185);
 
                     self.buttons.push(UiButton {
                         rect: open_rect,
@@ -4443,35 +4990,51 @@ impl App {
             }
         }
 
-        // 4. Hardware-Aligned Bottom Strip (directly above the rM1's 3 physical buttons.)
-        self.canvas
-            .fill_rect(Rect::new(0, INBOX_BOTTOM_Y, DISPLAY_WIDTH, 74), 255);
-        self.canvas
-            .draw_hline(0, INBOX_BOTTOM_Y, DISPLAY_WIDTH, 3, 18);
+        // 4. Bottom Pagination & Sync Strip
+        self.canvas.fill_rect(
+            Rect::new(0, lay.inbox_bottom_y, lay.w, lay.inbox_bottom_h),
+            255,
+        );
+        self.canvas.draw_hline(0, lay.inbox_bottom_y, lay.w, 3, 18);
 
-        let third = DISPLAY_WIDTH / 3;
-        let max_p = (self.inbox_item_count().saturating_sub(1) / INBOX_ROWS_PER_PAGE) + 1;
-        let labels = [
-            "[ ◄ ]  PREV",
-            &format!(
+        let third = lay.w / 3;
+        let max_p = (self.inbox_item_count().saturating_sub(1) / lay.inbox_rows_per_page) + 1;
+        let sync_lbl = if self.profile.has_physical_nav_buttons {
+            format!(
                 "[ ■ ]  PAGE {:02}/{:02}  ·  SYNC",
                 self.inbox_page + 1,
                 max_p
-            ),
-            "NEXT  [ ► ]",
+            )
+        } else {
+            format!("PAGE {:02}/{:02}  ·  SYNC", self.inbox_page + 1, max_p)
+        };
+        let labels = [
+            if self.profile.has_physical_nav_buttons {
+                "[ ◄ ]  PREV"
+            } else {
+                "◄  PREV"
+            },
+            &sync_lbl,
+            if self.profile.has_physical_nav_buttons {
+                "NEXT  [ ► ]"
+            } else {
+                "NEXT  ►"
+            },
         ];
+        let bot_sz = if lay.compact { 17.0 } else { 19.0 };
         for (i, txt) in labels.iter().enumerate() {
             let x = i as u32 * third;
             if i > 0 {
-                self.canvas.draw_vline(x, INBOX_BOTTOM_Y + 14, 46, 2, 185);
+                self.canvas
+                    .draw_vline(x, lay.inbox_bottom_y + 12, lay.inbox_bottom_h - 24, 2, 185);
             }
-            let tw = self.text.measure_width(txt, 19.0, FontStyle::Mono);
+            let tw = self.text.measure_width(txt, bot_sz, FontStyle::Mono);
             self.text.draw_text(
                 &mut self.canvas,
                 (x as f32 + (third as f32 - tw) * 0.5).round() as i32,
-                (INBOX_BOTTOM_Y + 26) as i32,
+                (lay.inbox_bottom_y + (lay.inbox_bottom_h - 20) / 2) as i32,
                 txt,
-                19.0,
+                bot_sz,
                 28,
                 FontStyle::Mono,
                 None,
@@ -4479,25 +5042,99 @@ impl App {
         }
         // Make the bottom 3 zones tappable too.
         self.buttons.push(UiButton {
-            rect: Rect::new(0, INBOX_BOTTOM_Y, third, 74),
+            rect: Rect::new(0, lay.inbox_bottom_y, third, lay.inbox_bottom_h),
             action: UiAction::InboxPrev,
         });
         self.buttons.push(UiButton {
-            rect: Rect::new(third, INBOX_BOTTOM_Y, third, 74),
+            rect: Rect::new(third, lay.inbox_bottom_y, third, lay.inbox_bottom_h),
             action: UiAction::SyncInbox,
         });
         self.buttons.push(UiButton {
-            rect: Rect::new(third * 2, INBOX_BOTTOM_Y, DISPLAY_WIDTH - third * 2, 74),
+            rect: Rect::new(
+                third * 2,
+                lay.inbox_bottom_y,
+                lay.w - third * 2,
+                lay.inbox_bottom_h,
+            ),
             action: UiAction::InboxNext,
         });
     }
 
-    /// Reader with 60px collapsible left vector icon rail & zero bottom bar.
+    /// Returns `(exp_r, page_pill, arc_r, c_rect, ask_r, undo_r, touch_toggle_r, zoom_r)`.
+    fn reader_top_bar_rects(&self) -> (Rect, Rect, Rect, Rect, Rect, Rect, Option<Rect>, Rect) {
+        let lay = self.layout;
+        let top_h = lay.reader_top_h;
+        let btn_h = if lay.compact { 38 } else { 40 };
+        let btn_y = (top_h - btn_h) / 2;
+        let gap = if lay.compact { 6 } else { 8 };
+        let rm = if lay.compact { 8 } else { 12 };
+
+        let exp_w = if lay.compact { 82 } else { 102 };
+        let pg_w = if lay.compact { 84 } else { 98 };
+        let pg_h = 36u32;
+        let arc_w = if lay.compact { 92 } else { 110 };
+        let c_w = if lay.compact { 68 } else { 86 };
+        let ask_w = if lay.compact { 114 } else { 146 };
+        let undo_w = if lay.compact { 92 } else { 106 };
+
+        let exp_r = Rect::new(lay.w - rm - exp_w, btn_y, exp_w, btn_h);
+        let page_pill = Rect::new(exp_r.x - gap - pg_w, (top_h - pg_h) / 2, pg_w, pg_h);
+        let arc_r = Rect::new(page_pill.x - gap - arc_w, btn_y, arc_w, btn_h);
+        let c_rect = Rect::new(arc_r.x - gap - c_w, btn_y, c_w, btn_h);
+        let ask_r = Rect::new(c_rect.x - gap - ask_w, btn_y, ask_w, btn_h);
+        let undo_r = Rect::new(ask_r.x - gap - undo_w, btn_y, undo_w, btn_h);
+
+        let (touch_toggle_r, before_zoom_x) = if !self.profile.has_emr_stylus {
+            let td_w = 78u32;
+            let td_r = Rect::new(undo_r.x - gap - td_w, btn_y, td_w, btn_h);
+            (Some(td_r), td_r.x)
+        } else {
+            (None, undo_r.x)
+        };
+        let zoom_w = if lay.compact { 88 } else { 102 };
+        let zoom_r = Rect::new(before_zoom_x - gap - zoom_w, btn_y, zoom_w, btn_h);
+        (
+            exp_r,
+            page_pill,
+            arc_r,
+            c_rect,
+            ask_r,
+            undo_r,
+            touch_toggle_r,
+            zoom_r,
+        )
+    }
+
+    /// Returns `(page_text_x, c_pill, undo_pill, touch_toggle_r, zoom_pill)`.
+    fn reader_collapsed_rects(&self) -> (u32, Rect, Rect, Option<Rect>, Rect) {
+        let lay = self.layout;
+        let btn_h = if lay.compact { 38 } else { 40 };
+        let y = 10u32;
+        let gap = if lay.compact { 8 } else { 10 };
+        let p_x = lay.w - if lay.compact { 98 } else { 108 };
+        let c_w = if lay.compact { 80 } else { 96 };
+        let c_pill = Rect::new(p_x - gap - c_w - 2, y, c_w, btn_h);
+        let undo_w = if lay.compact { 84 } else { 96 };
+        let undo_pill = Rect::new(c_pill.x - gap - undo_w, y, undo_w, btn_h);
+        let (touch_toggle_r, before_zoom_x) = if !self.profile.has_emr_stylus {
+            let td_w = 78u32;
+            let td_r = Rect::new(undo_pill.x - gap - td_w, y, td_w, btn_h);
+            (Some(td_r), td_r.x)
+        } else {
+            (None, undo_pill.x)
+        };
+        let zoom_w = if lay.compact { 88 } else { 102 };
+        let zoom_pill = Rect::new(before_zoom_x - gap - zoom_w, y, zoom_w, btn_h);
+        (p_x, c_pill, undo_pill, touch_toggle_r, zoom_pill)
+    }
+
+    /// Reader with collapsible left vector icon rail & zero bottom bar.
     fn render_reader_swiss(&mut self, _battery: Option<u8>) {
         if self.nav_open() {
             self.render_nav();
             return;
         }
+        let lay = self.layout;
         // 1. Background page blit: single-memcpy at 1.0x, and ALWAYS razor-sharp precomputed
         //    bilinear 16-level grayscale interpolation (~10ms) when zoomed.
         if let Screen::Reader(r) = &self.screen {
@@ -4513,8 +5150,7 @@ impl App {
                         true,
                     );
                 } else {
-                    self.canvas
-                        .blit_gray(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, bg);
+                    self.canvas.blit_gray(0, 0, lay.w, lay.h, bg);
                 }
             } else {
                 self.canvas.clear(255);
@@ -4596,7 +5232,7 @@ impl App {
                     .as_ref()
                     .filter(|s| s.page == p)
                     .map(|s| r.doc_rect_to_screen(s.bounds)),
-                r.viewport(),
+                r.viewport(lay),
             )
         };
 
@@ -4616,19 +5252,19 @@ impl App {
 
         // 2b. Floating Lasso Selection box + Action Bar
         if let Some(sb) = sel_bounds {
-            let box_r = sb.expand(12, DISPLAY_WIDTH - 4, DISPLAY_HEIGHT - 8);
+            let box_r = sb.expand(12, lay.w - 4, lay.h - 8);
             draw_dashed_rect(&mut self.canvas, box_r, 25);
 
             let bar_w = 356u32;
             let bar_h = 48u32;
             let bar_x = box_r
                 .x
-                .min(DISPLAY_WIDTH.saturating_sub(bar_w + 16))
-                .max(if rail_open { RAIL_W + 10 } else { 16 });
-            let bar_y = if box_r.y > READER_TOP_H + bar_h + 16 {
+                .min(lay.w.saturating_sub(bar_w + 16))
+                .max(if rail_open { lay.rail_w + 10 } else { 16 });
+            let bar_y = if box_r.y > lay.reader_top_h + bar_h + 16 {
                 box_r.y - bar_h - 10
             } else {
-                (box_r.bottom() + 10).min(DISPLAY_HEIGHT - bar_h - 12)
+                (box_r.bottom() + 10).min(lay.h - bar_h - 12)
             };
             let bar_rect = Rect::new(bar_x, bar_y, bar_w, bar_h);
             self.canvas.fill_rect(bar_rect, 255);
@@ -4659,7 +5295,7 @@ impl App {
 
         let comments_open = comment_view != CommentView::Closed;
 
-        // 3. Chrome: either full Header + 60px Left Vector Icon Rail, OR Pure-Paper Collapsed Dot.
+        // 3. Chrome: either full Header + Left Vector Icon Rail, OR Pure-Paper Collapsed Dot.
         if rail_open {
             self.draw_reader_top_bar(
                 &doc_idx_lbl,
@@ -4677,9 +5313,9 @@ impl App {
 
             if let Some(msg) = &self.status_msg {
                 let toast = Rect::new(
-                    RAIL_W + 16,
-                    READER_TOP_H + 8,
-                    DISPLAY_WIDTH - RAIL_W - 84,
+                    lay.rail_w + 16,
+                    lay.reader_top_h + 8,
+                    lay.w - lay.rail_w - 84,
                     38,
                 );
                 self.canvas.fill_rect(toast, 18);
@@ -4695,7 +5331,7 @@ impl App {
                 );
             }
         } else {
-            // Pure-Paper Collapsed Mode: circular toggle dot top-left + floating zoom/undo/C pills + page counter.
+            // Pure-Paper Collapsed Mode: circular toggle dot top-left + floating pills + page counter.
             let dot = Rect::new(8, 8, 46, 46);
             self.canvas.fill_circle(31, 31, 21, 255);
             draw_icon(&mut self.canvas, Icon::CollapseClosed, dot, 20);
@@ -4704,27 +5340,27 @@ impl App {
                 action: UiAction::ToggleRail,
             });
 
+            let (p_x, c_pill, undo_pill, touch_toggle_r, zoom_pill) = self.reader_collapsed_rects();
+
             if zoom > 1.02 {
                 let z_lbl = format!("{zoom:.1}x x");
+                self.draw_swiss_pill_opt(zoom_pill, &z_lbl, false, UiAction::ResetZoom, true);
+            }
+
+            if let Some(td_r) = touch_toggle_r {
+                let draw_on = self.reader_draw_mode;
                 self.draw_swiss_pill_opt(
-                    Rect::new(DISPLAY_WIDTH - 434, 10, 102, 40),
-                    &z_lbl,
-                    false,
-                    UiAction::ResetZoom,
+                    td_r,
+                    if draw_on { "DRAW" } else { "READ" },
+                    draw_on,
+                    UiAction::ToggleTouchDraw,
                     true,
                 );
             }
 
-            self.draw_swiss_pill_opt(
-                Rect::new(DISPLAY_WIDTH - 322, 10, 96, 40),
-                "UNDO",
-                false,
-                UiAction::Undo,
-                true,
-            );
+            self.draw_swiss_pill_opt(undo_pill, "UNDO", false, UiAction::Undo, true);
 
             if is_loading || !replies.is_empty() || comments_open {
-                let c_pill = Rect::new(DISPLAY_WIDTH - 216, 10, 96, 40);
                 let label = if is_loading {
                     "C ...".to_string()
                 } else if comments_open {
@@ -4748,10 +5384,10 @@ impl App {
             let p_str = format!("{:02} / {:02}", page_idx + 1, page_count);
             self.text.draw_text(
                 &mut self.canvas,
-                (DISPLAY_WIDTH - 108) as i32,
+                p_x as i32,
                 18,
                 &p_str,
-                18.0,
+                if lay.compact { 16.5 } else { 18.0 },
                 110,
                 FontStyle::Mono,
                 None,
@@ -4768,7 +5404,7 @@ impl App {
             pending_y,
             zoom,
             pan_y,
-            if rail_open { READER_TOP_H + 14 } else { 66 },
+            if rail_open { lay.reader_top_h + 14 } else { 66 },
         );
         if !comments_open {
             for (pin, action) in pin_buttons {
@@ -4781,6 +5417,7 @@ impl App {
             let (overlay_rect, close_btn, all_btn) = draw_comments_overlay(
                 &mut self.canvas,
                 &self.text,
+                lay,
                 page_idx,
                 &comment_view,
                 &strokes,
@@ -4805,15 +5442,11 @@ impl App {
     }
 
     /// Zero-collision edge-only update for Ask AI & background reply arrival while writing:
-    /// ONLY touches the 64px top bar (`ASKING` / `C ...`) and the 64px right gutter (`C..` / `C1` pins),
+    /// ONLY touches the top bar (`ASKING` / `C ...`) and the 66px right gutter (`C..` / `C1` pins),
     /// leaving all of the reading/writing canvas undisturbed so pen ink never stalls on EPDC collisions.
     fn render_ask_chrome_only(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
-        let gutter = Rect::new(
-            DISPLAY_WIDTH - 66,
-            READER_TOP_H,
-            66,
-            DISPLAY_HEIGHT - READER_TOP_H,
-        );
+        let lay = self.layout;
+        let gutter = Rect::new(lay.w - 66, lay.reader_top_h, 66, lay.h - lay.reader_top_h);
         let (
             doc_idx_lbl,
             title,
@@ -4878,7 +5511,7 @@ impl App {
             )
         };
 
-        // 1. Update ONLY the 64px top bar (never overlaps writing area.)
+        // 1. Update ONLY the top bar (never overlaps writing area).
         if rail_open {
             self.draw_reader_top_bar(
                 &doc_idx_lbl,
@@ -4895,7 +5528,7 @@ impl App {
             self.canvas.take_dirty();
             backend.present(
                 &self.canvas,
-                Rect::new(0, 0, DISPLAY_WIDTH, READER_TOP_H),
+                Rect::new(0, 0, lay.w, lay.reader_top_h),
                 RefreshMode::FastUi,
             )?;
         }
@@ -4912,7 +5545,7 @@ impl App {
             pending_y,
             zoom,
             pan_y,
-            if rail_open { READER_TOP_H + 14 } else { 66 },
+            if rail_open { lay.reader_top_h + 14 } else { 66 },
         );
         for (pin, action) in pin_buttons {
             self.buttons.push(UiButton { rect: pin, action });
@@ -4959,6 +5592,7 @@ impl App {
         };
 
         if rail_open {
+            let (_, _, _, _, _, _, _, zoom_r) = self.reader_top_bar_rects();
             self.draw_reader_top_bar(
                 &doc_idx_lbl,
                 &title,
@@ -4974,11 +5608,11 @@ impl App {
             self.canvas.take_dirty();
             backend.present(
                 &self.canvas,
-                Rect::new(592, 10, 106, 44),
+                zoom_r.expand(2, self.layout.w, self.layout.h),
                 RefreshMode::FastInk,
             )?;
         } else if zoom > 1.02 {
-            let pill = Rect::new(DISPLAY_WIDTH - 434, 10, 102, 40);
+            let (_, _, _, _, pill) = self.reader_collapsed_rects();
             let z_lbl = format!("{zoom:.1}x x");
             self.draw_swiss_pill_opt(pill, &z_lbl, false, UiAction::ResetZoom, false);
             self.canvas.take_dirty();
@@ -5003,84 +5637,112 @@ impl App {
         }
     }
 
-    /// Fixed `1404 x 1872` extension app screen (`Screen::App`) with no dot grid or pan/zoom,
+    /// Fixed extension app screen (`Screen::App`) with no dot grid or pan/zoom,
     /// reusing `InkSurface` stroke rasterization + top bar (`BACK`, `name`, `status`, `PEN`, `ERASER`, `UNDO`, `NEW`).
     fn render_app_swiss(&mut self) {
+        let lay = self.layout;
         self.canvas.clear(255);
         let (name, status, mode) = {
             let Screen::App(a) = &self.screen else {
                 return;
             };
+            let vp = a.viewport(lay);
             a.surface
-                .render_strokes(&mut self.canvas, 0.0, 0.0, 1.0, Some(a.viewport()));
+                .render_strokes(&mut self.canvas, 0.0, 0.0, 1.0, Some(vp));
             (a.name.clone(), a.status.clone(), a.surface.mode)
         };
 
-        // Top header bar (0..READER_TOP_H)
+        // Top header bar
+        let btn_h = if lay.compact { 38 } else { 40 };
+        let btn_y = (lay.reader_top_h - btn_h) / 2;
+        let gap = if lay.compact { 6 } else { 8 };
         self.canvas
-            .fill_rect(Rect::new(0, 0, DISPLAY_WIDTH, READER_TOP_H), 255);
+            .fill_rect(Rect::new(0, 0, lay.w, lay.reader_top_h), 255);
         self.canvas
-            .draw_hline(0, READER_TOP_H - 2, DISPLAY_WIDTH, 2, 18);
+            .draw_hline(0, lay.reader_top_h - 2, lay.w, 2, 18);
 
+        let back_w = if lay.compact { 98 } else { 112 };
         self.draw_swiss_icon_label_btn_opt(
-            Rect::new(12, 12, 112, 40),
+            Rect::new(12, btn_y, back_w, btn_h),
             Icon::Back,
             "BACK",
             false,
             UiAction::CloseApp,
             true,
         );
-        self.canvas.draw_vline(136, 12, 40, 2, 185);
+        let div0_x = 12 + back_w + 12;
+        self.canvas.draw_vline(div0_x, btn_y, btn_h, 2, 185);
+        let name_x = div0_x + 14;
+
+        let new_w = if lay.compact { 80 } else { 92 };
+        let undo_w = if lay.compact { 94 } else { 108 };
+        let eraser_w = if lay.compact { 116 } else { 134 };
+        let pen_w = if lay.compact { 88 } else { 100 };
+
+        let new_r = Rect::new(lay.w - 12 - new_w, btn_y, new_w, btn_h);
+        let undo_r = Rect::new(new_r.x - gap - undo_w, btn_y, undo_w, btn_h);
+        let eraser_r = Rect::new(undo_r.x - gap - eraser_w, btn_y, eraser_w, btn_h);
+        let pen_r = Rect::new(eraser_r.x - gap - pen_w, btn_y, pen_w, btn_h);
+        let status_limit = pen_r.x.saturating_sub(12);
 
         let status_trimmed = status.trim();
+        let avail = status_limit.saturating_sub(name_x) as f32;
         let max_name_w = if status_trimmed.is_empty() {
-            750.0
+            avail
         } else {
-            280.0
+            avail.min(if lay.compact { 180.0 } else { 280.0 })
         };
+        let name_sz = if lay.compact { 18.0 } else { 20.0 };
         let name_fit = self.text.fit_text(
             &name.to_ascii_uppercase(),
-            20.0,
+            name_sz,
             FontStyle::Mono,
             max_name_w,
         );
         self.text.draw_text(
             &mut self.canvas,
-            150,
-            21,
+            name_x as i32,
+            (lay.reader_top_h - 20) as i32 / 2,
             &name_fit,
-            20.0,
+            name_sz,
             18,
             FontStyle::Mono,
             None,
         );
 
-        if !status_trimmed.is_empty() {
+        if !status_trimmed.is_empty() && status_limit > name_x + 80 {
             let name_w = self
                 .text
-                .measure_width(&name_fit, 20.0, FontStyle::Mono)
+                .measure_width(&name_fit, name_sz, FontStyle::Mono)
                 .ceil() as u32;
-            let div_x = (150 + name_w + 16).min(450);
-            self.canvas.draw_vline(div_x, 16, 32, 1, 185);
-            let status_x = div_x + 14;
-            let status_max_w = 922u32.saturating_sub(status_x) as f32;
+            let div_x = (name_x + name_w + 14).min(status_limit.saturating_sub(80));
+            self.canvas
+                .draw_vline(div_x, 14, lay.reader_top_h - 28, 1, 185);
+            let status_x = div_x + 12;
+            let status_max_w = status_limit.saturating_sub(status_x) as f32;
+            let status_sz = if lay.compact { 16.5 } else { 19.0 };
             let status_fit =
                 self.text
-                    .fit_text(status_trimmed, 19.0, FontStyle::Sans, status_max_w);
+                    .fit_text(status_trimmed, status_sz, FontStyle::Sans, status_max_w);
             self.text.draw_text(
                 &mut self.canvas,
                 status_x as i32,
-                21,
+                (lay.reader_top_h - 20) as i32 / 2,
                 &status_fit,
-                19.0,
+                status_sz,
                 35,
                 FontStyle::Sans,
-                Some(Rect::new(status_x, 8, 922u32.saturating_sub(status_x), 48)),
+                Some(Rect::new(
+                    status_x,
+                    6,
+                    status_limit.saturating_sub(status_x),
+                    lay.reader_top_h - 12,
+                )),
             );
         }
 
         self.draw_swiss_icon_label_btn_opt(
-            Rect::new(934, 12, 100, 40),
+            pen_r,
             Icon::Pen,
             "PEN",
             mode == ActiveMode::Tool(ToolKind::Pen),
@@ -5088,32 +5750,20 @@ impl App {
             true,
         );
         self.draw_swiss_icon_label_btn_opt(
-            Rect::new(1042, 12, 134, 40),
+            eraser_r,
             Icon::Eraser,
             "ERASER",
             mode == ActiveMode::Tool(ToolKind::Eraser),
             UiAction::SelectTool(ToolKind::Eraser),
             true,
         );
-        self.draw_swiss_icon_label_btn_opt(
-            Rect::new(1184, 12, 108, 40),
-            Icon::Undo,
-            "UNDO",
-            false,
-            UiAction::Undo,
-            true,
-        );
-        self.draw_swiss_pill_opt(
-            Rect::new(1300, 12, 92, 40),
-            "NEW",
-            false,
-            UiAction::ResetExtensionApp,
-            true,
-        );
+        self.draw_swiss_icon_label_btn_opt(undo_r, Icon::Undo, "UNDO", false, UiAction::Undo, true);
+        self.draw_swiss_pill_opt(new_r, "NEW", false, UiAction::ResetExtensionApp, true);
     }
 
-    /// Unlimited 2D Dot-Grid AI Sketchpad renderer (supports both direct AI canvas drawing AND collapsible overlay replies!).
+    /// Unlimited 2D Dot-Grid AI Sketchpad renderer (supports both direct AI canvas drawing AND collapsible overlay replies).
     fn render_sketchpad_swiss(&mut self, _battery: Option<u8>) {
+        let lay = self.layout;
         let (
             title,
             is_archived,
@@ -5143,14 +5793,14 @@ impl App {
                 s.comment_view.clone(),
                 s.surface.strokes.clone(),
                 s.replies.clone(),
-                s.viewport(),
+                s.viewport(lay),
             )
         };
         let comments_open = comment_view != CommentView::Closed;
 
         draw_infinite_dot_grid(
             &mut self.canvas,
-            Rect::new(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT),
+            Rect::new(0, 0, lay.w, lay.h),
             cam_x,
             cam_y,
             zoom,
@@ -5177,9 +5827,9 @@ impl App {
 
             if let Some(msg) = &self.status_msg {
                 let toast = Rect::new(
-                    RAIL_W + 16,
-                    READER_TOP_H + 8,
-                    DISPLAY_WIDTH - RAIL_W - 36,
+                    lay.rail_w + 16,
+                    lay.reader_top_h + 8,
+                    lay.w - lay.rail_w - 36,
                     38,
                 );
                 self.canvas.fill_rect(toast, 18);
@@ -5202,14 +5852,64 @@ impl App {
                 rect: Rect::new(0, 0, 62, 62),
                 action: UiAction::ToggleRail,
             });
+            let gap = if lay.compact { 8 } else { 12 };
+            let btn_h = if lay.compact { 40 } else { 42 };
+            let close_w = if lay.compact { 114 } else { 136 };
+            let ask_w = if lay.compact { 122 } else { 156 };
+            let undo_w = if lay.compact { 92 } else { 108 };
+
+            let close_r = Rect::new(lay.w - 14 - close_w, 10, close_w, btn_h);
+            let ask_r = Rect::new(close_r.x - gap - ask_w, 10, ask_w, btn_h);
+            let undo_r = Rect::new(ask_r.x - gap - undo_w, 10, undo_w, btn_h);
+
+            self.draw_swiss_icon_label_btn_opt(
+                close_r,
+                Icon::CloseX,
+                "CLOSE",
+                false,
+                UiAction::CloseSketchpad,
+                true,
+            );
+            self.draw_swiss_icon_label_btn_opt(
+                ask_r,
+                Icon::SparkAi,
+                if is_loading { "ASKING" } else { "ASK AI" },
+                is_loading,
+                UiAction::AskNow,
+                true,
+            );
+            self.draw_swiss_icon_label_btn_opt(
+                undo_r,
+                Icon::Undo,
+                "UNDO",
+                false,
+                UiAction::Undo,
+                true,
+            );
+
+            let mut left_x = undo_r.x;
+            if !self.profile.has_emr_stylus {
+                let td_w = 78u32;
+                let td_r = Rect::new(left_x - gap - td_w, 10, td_w, btn_h);
+                let draw_on = self.sketch_draw_mode;
+                self.draw_swiss_pill_opt(
+                    td_r,
+                    if draw_on { "DRAW" } else { "READ" },
+                    draw_on,
+                    UiAction::ToggleTouchDraw,
+                    true,
+                );
+                left_x = td_r.x;
+            }
             if !replies.is_empty() || comments_open {
+                let c_w = if lay.compact { 78 } else { 96 };
                 let c_lbl = if comments_open {
                     "C x".to_string()
                 } else {
                     format!("C {}", replies.len())
                 };
                 self.draw_swiss_pill_opt(
-                    Rect::new(DISPLAY_WIDTH - 544, 10, 96, 42),
+                    Rect::new(left_x - gap - c_w, 10, c_w, btn_h),
                     &c_lbl,
                     comments_open,
                     if comments_open {
@@ -5220,30 +5920,6 @@ impl App {
                     true,
                 );
             }
-            self.draw_swiss_icon_label_btn_opt(
-                Rect::new(DISPLAY_WIDTH - 436, 10, 108, 42),
-                Icon::Undo,
-                "UNDO",
-                false,
-                UiAction::Undo,
-                true,
-            );
-            self.draw_swiss_icon_label_btn_opt(
-                Rect::new(DISPLAY_WIDTH - 318, 10, 156, 42),
-                Icon::SparkAi,
-                if is_loading { "ASKING" } else { "ASK AI" },
-                is_loading,
-                UiAction::AskNow,
-                true,
-            );
-            self.draw_swiss_icon_label_btn_opt(
-                Rect::new(DISPLAY_WIDTH - 150, 10, 136, 42),
-                Icon::CloseX,
-                "CLOSE",
-                false,
-                UiAction::CloseSketchpad,
-                true,
-            );
         }
 
         // Render right-gutter `C1`/`C2` pins + collapsible Comments overlay when AI sent an overlay reply.
@@ -5257,7 +5933,7 @@ impl App {
                 None,
                 zoom,
                 cam_y,
-                if rail_open { READER_TOP_H + 14 } else { 66 },
+                if rail_open { lay.reader_top_h + 14 } else { 66 },
             );
             if !comments_open {
                 for (pin, action) in pin_buttons {
@@ -5270,6 +5946,7 @@ impl App {
                 let (overlay_rect, close_btn, all_btn) = draw_comments_overlay(
                     &mut self.canvas,
                     &self.text,
+                    lay,
                     0,
                     &comment_view,
                     &strokes,
@@ -5295,6 +5972,7 @@ impl App {
     }
 
     fn render_sketch_top_bar_only(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
+        let lay = self.layout;
         let (
             title,
             is_archived,
@@ -5336,7 +6014,7 @@ impl App {
             self.canvas.take_dirty();
             backend.present(
                 &self.canvas,
-                Rect::new(0, 0, DISPLAY_WIDTH, READER_TOP_H),
+                Rect::new(0, 0, lay.w, lay.reader_top_h),
                 RefreshMode::FastUi,
             )?;
         }
@@ -5356,41 +6034,83 @@ impl App {
         is_loading: bool,
         register: bool,
     ) {
-        self.canvas
-            .fill_rect(Rect::new(0, 0, DISPLAY_WIDTH, READER_TOP_H), 255);
-        self.canvas
-            .draw_hline(0, READER_TOP_H - 2, DISPLAY_WIDTH, 2, 18);
+        let lay = self.layout;
+        let top_h = lay.reader_top_h;
+        let btn_h = if lay.compact { 38 } else { 40 };
+        let btn_y = (top_h - btn_h) / 2;
+        let gap = if lay.compact { 6 } else { 8 };
+        let rm = if lay.compact { 8 } else { 12 };
 
-        let toggle_r = Rect::new(6, 8, 48, 48);
+        self.canvas.fill_rect(Rect::new(0, 0, lay.w, top_h), 255);
+        self.canvas.draw_hline(0, top_h - 2, lay.w, 2, 18);
+
+        let toggle_r = Rect::new((lay.rail_w - 48) / 2, (top_h - 48) / 2, 48, 48);
         draw_icon(&mut self.canvas, Icon::CollapseOpen, toggle_r, 18);
-        self.canvas.draw_vline(RAIL_W, 0, READER_TOP_H, 2, 18);
+        self.canvas.draw_vline(lay.rail_w, 0, top_h, 2, 18);
         if register {
             self.buttons.push(UiButton {
-                rect: Rect::new(0, 0, RAIL_W, READER_TOP_H),
+                rect: Rect::new(0, 0, lay.rail_w, top_h),
                 action: UiAction::ToggleRail,
             });
         }
 
+        let close_w = if lay.compact { 104 } else { 130 };
+        let arc_w = if lay.compact { 90 } else { 110 };
+        let save_w = if lay.compact { 72 } else { 88 };
+        let clr_w = if lay.compact { 76 } else { 96 };
+        let ask_w = if lay.compact { 114 } else { 146 };
+        let undo_w = if lay.compact { 92 } else { 106 };
+        let cam_w = if lay.compact { 112 } else { 138 };
+        let c_w = if lay.compact { 68 } else { 86 };
+
+        let close_r = Rect::new(lay.w - rm - close_w, btn_y, close_w, btn_h);
+        let arc_r = Rect::new(close_r.x - gap - arc_w, btn_y, arc_w, btn_h);
+        let save_r = Rect::new(arc_r.x - gap - save_w, btn_y, save_w, btn_h);
+        let clr_r = Rect::new(save_r.x - gap - clr_w, btn_y, clr_w, btn_h);
+        let ask_r = Rect::new(clr_r.x - gap - ask_w, btn_y, ask_w, btn_h);
+        let undo_r = Rect::new(ask_r.x - gap - undo_w, btn_y, undo_w, btn_h);
+
+        let before_cam_x = if !self.profile.has_emr_stylus {
+            let td_w = 76u32;
+            let td_r = Rect::new(undo_r.x - gap - td_w, btn_y, td_w, btn_h);
+            let draw_on = self.sketch_draw_mode;
+            self.draw_swiss_pill_opt(
+                td_r,
+                if draw_on { "DRAW" } else { "READ" },
+                draw_on,
+                UiAction::ToggleTouchDraw,
+                register,
+            );
+            td_r.x
+        } else {
+            undo_r.x
+        };
+        let cam_r = Rect::new(before_cam_x - gap - cam_w, btn_y, cam_w, btn_h);
+        let c_r = Rect::new(cam_r.x - gap - c_w, btn_y, c_w, btn_h);
+
         let show_c = reply_count > 0 || comments_open;
-        let max_title_w = if show_c { 348.0 } else { 440.0 };
+        let title_x = lay.rail_w + if lay.compact { 12 } else { 16 };
+        let title_limit = if show_c { c_r.x } else { cam_r.x };
+        let max_title_w = title_limit.saturating_sub(title_x + 12) as f32;
+        let title_sz = if lay.compact { 17.5 } else { 20.0 };
         let fit = self.text.fit_text(
             &title.to_ascii_uppercase(),
-            20.0,
+            title_sz,
             FontStyle::Mono,
             max_title_w,
         );
         self.text.draw_text(
             &mut self.canvas,
-            (RAIL_W + 16) as i32,
-            21,
+            title_x as i32,
+            (top_h - 20) as i32 / 2,
             &fit,
-            20.0,
+            title_sz,
             20,
             FontStyle::Mono,
             None,
         );
 
-        // Optional [C N] overlay replies toggle (shown whenever AI sent an overlay reply.)
+        // Optional [C N] overlay replies toggle (shown whenever AI sent an overlay reply)
         if show_c {
             let c_lbl = if comments_open {
                 "C x".to_string()
@@ -5398,7 +6118,7 @@ impl App {
                 format!("C {reply_count}")
             };
             self.draw_swiss_pill_opt(
-                Rect::new(436, 12, 86, 40),
+                c_r,
                 &c_lbl,
                 comments_open,
                 if comments_open {
@@ -5410,7 +6130,7 @@ impl App {
             );
         }
 
-        // Camera coordinate & zoom pill (tap to reset back to `(0, 0) · 1.0x`.)
+        // Camera coordinate & zoom pill (tap to reset back to `(0, 0) · 1.0x`)
         let cam_lbl = format!(
             "{},{}:{:.1}x",
             (cam_x / 100.0).round() as i32,
@@ -5418,63 +6138,40 @@ impl App {
             zoom
         );
         self.draw_swiss_pill_opt(
-            Rect::new(530, 12, 138, 40),
+            cam_r,
             &cam_lbl,
             false,
             UiAction::SketchResetCamera,
             register,
         );
 
-        // Compact [↶ UNDO] button
         self.draw_swiss_icon_label_btn_opt(
-            Rect::new(676, 12, 106, 40),
+            undo_r,
             Icon::Undo,
             "UNDO",
             false,
             UiAction::Undo,
             register,
         );
-
-        // Pull-based [✦ ASK AI] — AI draws strokes directly onto the canvas.
         self.draw_swiss_icon_label_btn_opt(
-            Rect::new(790, 12, 146, 40),
+            ask_r,
             Icon::SparkAi,
             if is_loading { "ASKING" } else { "ASK AI" },
             is_loading,
             UiAction::AskNow,
             register,
         );
-
-        // [CLEAR] board button (1-tap reversible via UNDO.)
+        self.draw_swiss_pill_opt(clr_r, "CLEAR", false, UiAction::ClearSketchpad, register);
+        self.draw_swiss_pill_opt(save_r, "SAVE", false, UiAction::SaveSketchpad, register);
         self.draw_swiss_pill_opt(
-            Rect::new(944, 12, 96, 40),
-            "CLEAR",
-            false,
-            UiAction::ClearSketchpad,
-            register,
-        );
-
-        // [SAVE] button
-        self.draw_swiss_pill_opt(
-            Rect::new(1048, 12, 88, 40),
-            "SAVE",
-            false,
-            UiAction::SaveSketchpad,
-            register,
-        );
-
-        // [ARCHIVE] / [RESTORE] non-destructive triage button
-        self.draw_swiss_pill_opt(
-            Rect::new(1144, 12, 110, 40),
+            arc_r,
             if is_archived { "RESTORE" } else { "ARCHIVE" },
             false,
             UiAction::ToggleArchiveCurrent,
             register,
         );
-
-        // Closeable [X CLOSE] button
         self.draw_swiss_icon_label_btn_opt(
-            Rect::new(1262, 12, 130, 40),
+            close_r,
             Icon::CloseX,
             "CLOSE",
             false,
@@ -5484,16 +6181,18 @@ impl App {
     }
 
     fn draw_sketchpad_left_rail(&mut self, mode: ActiveMode, register: bool) {
-        let rail = Rect::new(0, READER_TOP_H, RAIL_W, DISPLAY_HEIGHT - READER_TOP_H);
+        let lay = self.layout;
+        let top_h = lay.reader_top_h;
+        let rail_w = lay.rail_w;
+        let rail = Rect::new(0, top_h, rail_w, lay.h - top_h);
         self.canvas.fill_rect(rail, 244);
-        self.canvas
-            .draw_vline(RAIL_W, READER_TOP_H, DISPLAY_HEIGHT - READER_TOP_H, 2, 18);
+        self.canvas.draw_vline(rail_w, top_h, lay.h - top_h, 2, 18);
 
-        let mut y = READER_TOP_H + 18;
-        let tile_x = 6u32;
-        let tile_w = 48u32;
-        let tile_h = 56u32;
-        let step = 70u32;
+        let tile_w = if lay.compact { 44u32 } else { 48u32 };
+        let tile_h = if lay.compact { 48u32 } else { 56u32 };
+        let step = if lay.compact { 58u32 } else { 70u32 };
+        let tile_x = (rail_w - tile_w) / 2;
+        let mut y = top_h + if lay.compact { 14 } else { 18 };
 
         // 1. Back / Close Sketchpad
         self.draw_rail_icon(
@@ -5504,14 +6203,27 @@ impl App {
             register,
         );
         y += step + 4;
-        self.canvas.draw_hline(10, y - 8, RAIL_W - 20, 2, 175);
+        self.canvas.draw_hline(10, y - 8, rail_w - 20, 2, 175);
         y += 8;
 
-        // 2. Only the 4 essential pen controls: Pencil, Pen, Highlighter, Eraser
+        // 2. Touch Read/Hand toggle when no EMR stylus is present
+        let draw_active = self.profile.has_emr_stylus || self.sketch_draw_mode;
+        if !self.profile.has_emr_stylus {
+            self.draw_rail_icon(
+                Rect::new(tile_x, y, tile_w, tile_h),
+                Icon::Hand,
+                !self.sketch_draw_mode,
+                UiAction::ToggleTouchDraw,
+                register,
+            );
+            y += step;
+        }
+
+        // 3. The 4 essential pen controls: Pencil, Pen, Highlighter, Eraser
         self.draw_rail_icon(
             Rect::new(tile_x, y, tile_w, tile_h),
             Icon::Pencil,
-            mode == ActiveMode::Tool(ToolKind::Pencil),
+            draw_active && mode == ActiveMode::Tool(ToolKind::Pencil),
             UiAction::SelectTool(ToolKind::Pencil),
             register,
         );
@@ -5520,7 +6232,7 @@ impl App {
         self.draw_rail_icon(
             Rect::new(tile_x, y, tile_w, tile_h),
             Icon::Pen,
-            mode == ActiveMode::Tool(ToolKind::Pen),
+            draw_active && mode == ActiveMode::Tool(ToolKind::Pen),
             UiAction::SelectTool(ToolKind::Pen),
             register,
         );
@@ -5529,7 +6241,7 @@ impl App {
         self.draw_rail_icon(
             Rect::new(tile_x, y, tile_w, tile_h),
             Icon::Highlighter,
-            mode == ActiveMode::Tool(ToolKind::Highlighter),
+            draw_active && mode == ActiveMode::Tool(ToolKind::Highlighter),
             UiAction::SelectTool(ToolKind::Highlighter),
             register,
         );
@@ -5538,35 +6250,46 @@ impl App {
         self.draw_rail_icon(
             Rect::new(tile_x, y, tile_w, tile_h),
             Icon::Eraser,
-            mode == ActiveMode::Tool(ToolKind::Eraser),
+            draw_active && mode == ActiveMode::Tool(ToolKind::Eraser),
             UiAction::SelectTool(ToolKind::Eraser),
             register,
         );
 
-        // 3. Bottom-anchored Unlimited-Canvas Compass Pan buttons (^, v, <, >)
+        // 4. Optional frontlight toggle & bottom-anchored Compass Pan buttons (^, v, <, >)
+        let pan_step = if lay.compact { 60u32 } else { 68u32 };
+        let bottom_base = lay.h - if lay.compact { 72 } else { 80 };
+        if self.profile.has_frontlight {
+            self.draw_rail_icon(
+                Rect::new(tile_x, bottom_base - pan_step * 4, tile_w, tile_h),
+                Icon::Sun,
+                self.frontlight_pct.unwrap_or(0) > 0,
+                UiAction::CycleFrontlight,
+                register,
+            );
+        }
         self.draw_rail_icon(
-            Rect::new(tile_x, DISPLAY_HEIGHT - 284, tile_w, 56),
+            Rect::new(tile_x, bottom_base - pan_step * 3, tile_w, tile_h),
             Icon::ChevronUp,
             false,
             UiAction::SketchPan(0, -1),
             register,
         );
         self.draw_rail_icon(
-            Rect::new(tile_x, DISPLAY_HEIGHT - 216, tile_w, 56),
+            Rect::new(tile_x, bottom_base - pan_step * 2, tile_w, tile_h),
             Icon::ChevronDown,
             false,
             UiAction::SketchPan(0, 1),
             register,
         );
         self.draw_rail_icon(
-            Rect::new(tile_x, DISPLAY_HEIGHT - 148, tile_w, 56),
+            Rect::new(tile_x, bottom_base - pan_step, tile_w, tile_h),
             Icon::ChevronLeft,
             false,
             UiAction::SketchPan(-1, 0),
             register,
         );
         self.draw_rail_icon(
-            Rect::new(tile_x, DISPLAY_HEIGHT - 80, tile_w, 56),
+            Rect::new(tile_x, bottom_base, tile_w, tile_h),
             Icon::ChevronRight,
             false,
             UiAction::SketchPan(1, 0),
@@ -5588,35 +6311,45 @@ impl App {
         comments_open: bool,
         register: bool,
     ) {
-        self.canvas
-            .fill_rect(Rect::new(0, 0, DISPLAY_WIDTH, READER_TOP_H), 255);
-        self.canvas
-            .draw_hline(0, READER_TOP_H - 2, DISPLAY_WIDTH, 2, 18);
+        let lay = self.layout;
+        let top_h = lay.reader_top_h;
+        self.canvas.fill_rect(Rect::new(0, 0, lay.w, top_h), 255);
+        self.canvas.draw_hline(0, top_h - 2, lay.w, 2, 18);
 
-        // Top-left collapse toggle circle (aligned directly over the 60px left rail.)
-        let toggle_r = Rect::new(6, 8, 48, 48);
+        // Top-left collapse toggle circle (aligned directly over the left rail)
+        let toggle_r = Rect::new((lay.rail_w - 48) / 2, (top_h - 48) / 2, 48, 48);
         draw_icon(&mut self.canvas, Icon::CollapseOpen, toggle_r, 18);
-        self.canvas.draw_vline(RAIL_W, 0, READER_TOP_H, 2, 18);
+        self.canvas.draw_vline(lay.rail_w, 0, top_h, 2, 18);
         if register {
             self.buttons.push(UiButton {
-                rect: Rect::new(0, 0, RAIL_W, READER_TOP_H),
+                rect: Rect::new(0, 0, lay.rail_w, top_h),
                 action: UiAction::ToggleRail,
             });
         }
 
+        let (exp_r, page_pill, arc_r, c_rect, ask_r, undo_r, touch_toggle_r, zoom_r) =
+            self.reader_top_bar_rects();
+
         // Document index & title in mono
         let zoomed = zoom > 1.02;
-        let max_title_w = if zoomed { 500.0 } else { 610.0 };
+        let title_x = lay.rail_w + if lay.compact { 12 } else { 16 };
+        let title_limit = if zoomed {
+            zoom_r.x
+        } else {
+            touch_toggle_r.map_or(undo_r.x, |r| r.x)
+        };
+        let max_title_w = title_limit.saturating_sub(title_x + 12) as f32;
+        let title_sz = if lay.compact { 17.5 } else { 20.0 };
         let header_title = format!("{doc_idx_lbl} / {}", title.to_ascii_uppercase());
         let fit = self
             .text
-            .fit_text(&header_title, 20.0, FontStyle::Mono, max_title_w);
+            .fit_text(&header_title, title_sz, FontStyle::Mono, max_title_w);
         self.text.draw_text(
             &mut self.canvas,
-            (RAIL_W + 16) as i32,
-            21,
+            title_x as i32,
+            (top_h - 20) as i32 / 2,
             &fit,
-            20.0,
+            title_sz,
             20,
             FontStyle::Mono,
             None,
@@ -5625,18 +6358,24 @@ impl App {
         // One-tap zoom indicator & reset pill (`[ 1.5x x ]`) when pinched in
         if zoomed {
             let z_lbl = format!("{zoom:.1}x x");
+            self.draw_swiss_pill_opt(zoom_r, &z_lbl, false, UiAction::ResetZoom, register);
+        }
+
+        // Non-EMR touch interaction mode toggle (`[READ]` / `[DRAW]`)
+        if let Some(td_r) = touch_toggle_r {
+            let draw_on = self.reader_draw_mode;
             self.draw_swiss_pill_opt(
-                Rect::new(594, 12, 102, 40),
-                &z_lbl,
-                false,
-                UiAction::ResetZoom,
+                td_r,
+                if draw_on { "DRAW" } else { "READ" },
+                draw_on,
+                UiAction::ToggleTouchDraw,
                 register,
             );
         }
 
         // Compact [↶ UNDO] button
         self.draw_swiss_icon_label_btn_opt(
-            Rect::new(704, 12, 106, 40),
+            undo_r,
             Icon::Undo,
             "UNDO",
             false,
@@ -5644,9 +6383,9 @@ impl App {
             register,
         );
 
-        // Pull-based [ASK AI] hardware button with vector spark icon right in the top bar.
+        // Pull-based [ASK AI] button
         self.draw_swiss_icon_label_btn_opt(
-            Rect::new(818, 12, 146, 40),
+            ask_r,
             Icon::SparkAi,
             if is_loading { "ASKING" } else { "ASK AI" },
             is_loading,
@@ -5654,8 +6393,7 @@ impl App {
             register,
         );
 
-        // Collapsible `C` Comment Badge right next to ASK AI (`C ...` loading, `C 1` ready, `C x` open)
-        let c_rect = Rect::new(972, 12, 86, 40);
+        // Collapsible `C` Comment Badge
         let c_label = if is_loading {
             "C ...".to_string()
         } else if comments_open {
@@ -5680,7 +6418,7 @@ impl App {
 
         // [ARCHIVE] / [RESTORE] non-destructive triage button
         self.draw_swiss_pill_opt(
-            Rect::new(1066, 12, 110, 40),
+            arc_r,
             if is_archived { "RESTORE" } else { "ARCHIVE" },
             false,
             UiAction::ToggleArchiveCurrent,
@@ -5688,16 +6426,16 @@ impl App {
         );
 
         // Right cluster: Page pill [01 / 23] + EXPORT icon
-        let page_pill = Rect::new(1184, 14, 98, 36);
         self.canvas.fill_rect(page_pill, 18);
         let p_txt = format!("{:02} / {:02}", page_idx + 1, page_count);
-        let pw = self.text.measure_width(&p_txt, 17.5, FontStyle::Mono);
+        let p_sz = if lay.compact { 15.5 } else { 17.5 };
+        let pw = self.text.measure_width(&p_txt, p_sz, FontStyle::Mono);
         self.text.draw_text(
             &mut self.canvas,
             (page_pill.x as f32 + (page_pill.w as f32 - pw) * 0.5).round() as i32,
-            22,
+            (page_pill.y + (page_pill.h - 18) / 2) as i32,
             &p_txt,
-            17.5,
+            p_sz,
             255,
             FontStyle::Mono,
             Some(page_pill),
@@ -5710,7 +6448,6 @@ impl App {
             });
         }
 
-        let exp_r = Rect::new(1290, 12, 102, 40);
         self.draw_swiss_icon_label_btn_opt(
             exp_r,
             Icon::Export,
@@ -5721,19 +6458,22 @@ impl App {
         );
     }
 
-    /// Slim 60px Left Vector Icon Rail:
-    /// Focused strictly on Back, the 4 core pen tools (Pencil, Pen, Highlighter, Eraser), and Prev/Next page.
+    /// Slim Left Vector Icon Rail:
+    /// Focused on Back, (Read toggle on touch devices), the 4 core pen tools, Contents, Search,
+    /// optional frontlight button, and Prev/Next page.
     fn draw_reader_left_rail(&mut self, mode: ActiveMode, _size: StrokeSize, register: bool) {
-        let rail = Rect::new(0, READER_TOP_H, RAIL_W, DISPLAY_HEIGHT - READER_TOP_H);
+        let lay = self.layout;
+        let top_h = lay.reader_top_h;
+        let rail_w = lay.rail_w;
+        let rail = Rect::new(0, top_h, rail_w, lay.h - top_h);
         self.canvas.fill_rect(rail, 244);
-        self.canvas
-            .draw_vline(RAIL_W, READER_TOP_H, DISPLAY_HEIGHT - READER_TOP_H, 2, 18);
+        self.canvas.draw_vline(rail_w, top_h, lay.h - top_h, 2, 18);
 
-        let mut y = READER_TOP_H + 18;
-        let tile_x = 6u32;
-        let tile_w = 48u32;
-        let tile_h = 56u32;
-        let step = 70u32;
+        let tile_w = if lay.compact { 44u32 } else { 48u32 };
+        let tile_h = if lay.compact { 48u32 } else { 56u32 };
+        let step = if lay.compact { 58u32 } else { 70u32 };
+        let tile_x = (rail_w - tile_w) / 2;
+        let mut y = top_h + if lay.compact { 14 } else { 18 };
 
         // 1. Back to Inbox
         self.draw_rail_icon(
@@ -5744,14 +6484,27 @@ impl App {
             register,
         );
         y += step + 4;
-        self.canvas.draw_hline(10, y - 8, RAIL_W - 20, 2, 175);
+        self.canvas.draw_hline(10, y - 8, rail_w - 20, 2, 175);
         y += 8;
 
-        // 2. Only the 4 essential pen controls: Pencil, Pen, Highlighter, Eraser
+        // 2. Touch Read/Hand toggle when no EMR stylus is present
+        let draw_active = self.profile.has_emr_stylus || self.reader_draw_mode;
+        if !self.profile.has_emr_stylus {
+            self.draw_rail_icon(
+                Rect::new(tile_x, y, tile_w, tile_h),
+                Icon::Hand,
+                !self.reader_draw_mode,
+                UiAction::ToggleTouchDraw,
+                register,
+            );
+            y += step;
+        }
+
+        // 3. The 4 essential pen controls: Pencil, Pen, Highlighter, Eraser
         self.draw_rail_icon(
             Rect::new(tile_x, y, tile_w, tile_h),
             Icon::Pencil,
-            mode == ActiveMode::Tool(ToolKind::Pencil),
+            draw_active && mode == ActiveMode::Tool(ToolKind::Pencil),
             UiAction::SelectTool(ToolKind::Pencil),
             register,
         );
@@ -5760,7 +6513,7 @@ impl App {
         self.draw_rail_icon(
             Rect::new(tile_x, y, tile_w, tile_h),
             Icon::Pen,
-            mode == ActiveMode::Tool(ToolKind::Pen),
+            draw_active && mode == ActiveMode::Tool(ToolKind::Pen),
             UiAction::SelectTool(ToolKind::Pen),
             register,
         );
@@ -5769,7 +6522,7 @@ impl App {
         self.draw_rail_icon(
             Rect::new(tile_x, y, tile_w, tile_h),
             Icon::Highlighter,
-            mode == ActiveMode::Tool(ToolKind::Highlighter),
+            draw_active && mode == ActiveMode::Tool(ToolKind::Highlighter),
             UiAction::SelectTool(ToolKind::Highlighter),
             register,
         );
@@ -5778,15 +6531,15 @@ impl App {
         self.draw_rail_icon(
             Rect::new(tile_x, y, tile_w, tile_h),
             Icon::Eraser,
-            mode == ActiveMode::Tool(ToolKind::Eraser),
+            draw_active && mode == ActiveMode::Tool(ToolKind::Eraser),
             UiAction::SelectTool(ToolKind::Eraser),
             register,
         );
         y += step + 4;
-        self.canvas.draw_hline(10, y - 8, RAIL_W - 20, 2, 175);
+        self.canvas.draw_hline(10, y - 8, rail_w - 20, 2, 175);
         y += 8;
 
-        // 3. Finding your way: contents and search (go to page sits on the page counter).
+        // 4. Contents & search (go to page sits on the page counter)
         self.draw_rail_icon(
             Rect::new(tile_x, y, tile_w, tile_h),
             Icon::Contents,
@@ -5803,16 +6556,27 @@ impl App {
             register,
         );
 
-        // 4. Bottom-anchored page navigation chevrons
+        // 5. Optional frontlight toggle & bottom-anchored page navigation chevrons
+        let bot_step = if lay.compact { 60u32 } else { 68u32 };
+        let bot_y = lay.h - if lay.compact { 72 } else { 80 };
+        if self.profile.has_frontlight {
+            self.draw_rail_icon(
+                Rect::new(tile_x, bot_y - bot_step * 2, tile_w, tile_h),
+                Icon::Sun,
+                self.frontlight_pct.unwrap_or(0) > 0,
+                UiAction::CycleFrontlight,
+                register,
+            );
+        }
         self.draw_rail_icon(
-            Rect::new(tile_x, DISPLAY_HEIGHT - 148, tile_w, 56),
+            Rect::new(tile_x, bot_y - bot_step, tile_w, tile_h),
             Icon::ChevronLeft,
             false,
             UiAction::PagePrev,
             register,
         );
         self.draw_rail_icon(
-            Rect::new(tile_x, DISPLAY_HEIGHT - 80, tile_w, 56),
+            Rect::new(tile_x, bot_y, tile_w, tile_h),
             Icon::ChevronRight,
             false,
             UiAction::PageNext,
@@ -5849,7 +6613,14 @@ impl App {
         let (bg, fg) = if active { (18, 255) } else { (255, 18) };
         self.canvas.fill_rect(rect, bg);
         self.canvas.stroke_rect(rect, 2, 18);
-        let sz = 18.0;
+        let mut sz = 18.0;
+        let max_tw = rect.w.saturating_sub(10) as f32;
+        if self.text.measure_width(label, sz, FontStyle::Mono) > max_tw {
+            sz = 15.5;
+            if self.text.measure_width(label, sz, FontStyle::Mono) > max_tw {
+                sz = 14.0;
+            }
+        }
         let tw = self.text.measure_width(label, sz, FontStyle::Mono);
         self.text.draw_text(
             &mut self.canvas,
@@ -5889,16 +6660,31 @@ impl App {
         let (bg, fg) = if active { (18, 255) } else { (255, 18) };
         self.canvas.fill_rect(rect, bg);
         self.canvas.stroke_rect(rect, 2, 18);
+        let icon_pad = if rect.w < 120 { 5 } else { 8 };
+        let icon_dim = rect.h.saturating_sub(if rect.w < 120 { 10 } else { 8 });
         draw_icon(
             &mut self.canvas,
             icon,
-            Rect::new(rect.x + 8, rect.y + 4, rect.h - 8, rect.h - 8),
+            Rect::new(
+                rect.x + icon_pad,
+                rect.y + (rect.h - icon_dim) / 2,
+                icon_dim,
+                icon_dim,
+            ),
             fg,
         );
-        let sz = 18.0;
+        let text_x = rect.x + icon_pad + icon_dim + 4;
+        let max_tw = rect.right().saturating_sub(text_x + 4) as f32;
+        let mut sz = 18.0;
+        if self.text.measure_width(label, sz, FontStyle::Mono) > max_tw {
+            sz = 15.5;
+            if self.text.measure_width(label, sz, FontStyle::Mono) > max_tw {
+                sz = 14.0;
+            }
+        }
         self.text.draw_text(
             &mut self.canvas,
-            (rect.x + rect.h + 4) as i32,
+            text_x as i32,
             (rect.y as f32 + (rect.h as f32 - sz) * 0.5 - 1.0).round() as i32,
             label,
             sz,
@@ -5942,6 +6728,7 @@ impl App {
 fn draw_comments_overlay(
     canvas: &mut Canvas,
     text: &TextRenderer,
+    lay: UiLayout,
     page_idx: usize,
     view: &CommentView,
     page_strokes: &[Stroke],
@@ -5949,7 +6736,7 @@ fn draw_comments_overlay(
     queued: &[QueuedMarginNote],
     is_loading: bool,
 ) -> (Rect, Rect, Option<Rect>) {
-    let max_r = COMMENTS_OVERLAY_RECT;
+    let max_r = lay.comments_overlay_rect;
     let header_h = 64u32;
     let card_x = max_r.x + 18;
     let card_w = max_r.w.saturating_sub(36);
@@ -6044,10 +6831,11 @@ fn draw_comments_overlay(
     // Anchor Single comment card vertically right next to its `C` pin (clamped cleanly on screen).
     let overlay_y = if is_single_mode {
         let rep = layouts[0].rep;
-        let anchor_y = compute_strokes_bounds(page_strokes, &rep.stroke_ids)
-            .map(|b| b.y)
-            .unwrap_or(rep.placement.y);
-        let max_y = DISPLAY_HEIGHT.saturating_sub(actual_h + 24);
+        let anchor_y =
+            compute_strokes_bounds(page_strokes, &rep.stroke_ids, canvas.width, canvas.height)
+                .map(|b| b.y)
+                .unwrap_or(rep.placement.y);
+        let max_y = lay.h.saturating_sub(actual_h + 24);
         anchor_y
             .saturating_sub(32)
             .clamp(max_r.y, max_y.max(max_r.y))
@@ -6274,9 +7062,10 @@ fn draw_gutter_comment_pins(
     };
     let mut pins: Vec<(u32, String, bool, UiAction)> = Vec::new();
     for (idx, rep) in replies.iter().enumerate() {
-        let doc_y = compute_strokes_bounds(page_strokes, &rep.stroke_ids)
-            .map(|b| b.y)
-            .unwrap_or(rep.placement.y);
+        let doc_y =
+            compute_strokes_bounds(page_strokes, &rep.stroke_ids, canvas.width, canvas.height)
+                .map(|b| b.y)
+                .unwrap_or(rep.placement.y);
         let y = map_y(doc_y).max(top_limit);
         pins.push((
             y,
@@ -6306,10 +7095,10 @@ fn draw_gutter_comment_pins(
     }
     pins.sort_by_key(|(y, _, _, _)| *y);
 
-    let pin_x = DISPLAY_WIDTH - 58;
+    let pin_x = canvas.width.saturating_sub(58);
     let pin_w = 52u32;
     let pin_h = 44u32;
-    let bot_limit = DISPLAY_HEIGHT.saturating_sub(pin_h + 16);
+    let bot_limit = canvas.height.saturating_sub(pin_h + 16);
 
     let mut placed = Vec::with_capacity(pins.len());
     let mut min_next_y = top_limit;
@@ -6413,11 +7202,16 @@ fn apply_redo(r: &mut ReaderState, op: &UndoOp) {
     }
 }
 
-fn compute_strokes_bounds(strokes: &[Stroke], ids: &[String]) -> Option<Rect> {
+fn compute_strokes_bounds(
+    strokes: &[Stroke],
+    ids: &[String],
+    max_w: u32,
+    max_h: u32,
+) -> Option<Rect> {
     let mut acc = Rect::new(0, 0, 0, 0);
     for s in strokes {
         if ids.contains(&s.id) {
-            if let Some(b) = s.bounds() {
+            if let Some(b) = s.bounds_for(max_w, max_h) {
                 acc = acc.union(&b);
             }
         }
@@ -6711,7 +7505,7 @@ fn clamp_rect_to(a: Rect, bounds: Rect) -> Rect {
     Rect::new(x1, y1, x2.saturating_sub(x1), y2.saturating_sub(y1))
 }
 
-fn erase_near(r: &mut ReaderState, x: f32, y: f32) -> Option<Rect> {
+fn erase_near(r: &mut ReaderState, x: f32, y: f32, max_w: u32, max_h: u32) -> Option<Rect> {
     let radius_sq = 28.0f32 * 28.0f32;
     let pidx = r.page_idx;
     let mut dirty = Rect::new(0, 0, 0, 0);
@@ -6724,9 +7518,9 @@ fn erase_near(r: &mut ReaderState, x: f32, y: f32) -> Option<Rect> {
                 dx * dx + dy * dy <= radius_sq
             });
         if hit {
-            if let Some(b) = s.bounds() {
+            if let Some(b) = s.bounds_for(max_w, max_h) {
                 let pad = (s.width.ceil() as u32).max(10) + 6;
-                dirty = dirty.union(&b.expand(pad, DISPLAY_WIDTH, DISPLAY_HEIGHT));
+                dirty = dirty.union(&b.expand(pad, max_w, max_h));
             }
             r.erased_batch.push(s);
         } else {
@@ -6823,7 +7617,7 @@ fn replay_sketch_stroke(
         let sy0 = (min_y - cam_y) * zoom;
         let sx1 = (max_x - cam_x) * zoom;
         let sy1 = (max_y - cam_y) * zoom;
-        if sx1 < 0.0 || sy1 < 0.0 || sx0 >= DISPLAY_WIDTH as f32 || sy0 >= DISPLAY_HEIGHT as f32 {
+        if sx1 < 0.0 || sy1 < 0.0 || sx0 >= canvas.width as f32 || sy0 >= canvas.height as f32 {
             return Rect::new(0, 0, 0, 0);
         }
         if let Some(c) = clip {
@@ -7044,25 +7838,38 @@ fn filtered_doc_indices_for(docs: &[DocSummary], filter: InboxFilter) -> Vec<usi
 }
 
 /// Renders a minimalist privacy sleep screen onto `canvas` with zero document content visible.
-fn draw_sleep_screen(canvas: &mut Canvas, text: &TextRenderer) {
+fn draw_sleep_screen(canvas: &mut Canvas, text: &TextRenderer, profile: DeviceProfile) {
+    let w = profile.width;
+    let h = profile.height;
     canvas.clear(248);
 
-    // Subtle geometric double hairline frame inset at (96, 120, 1212, 1632)
-    let outer = Rect::new(96, 120, 1212, 1632);
-    let inner = Rect::new(108, 132, 1188, 1608);
+    // Subtle geometric double hairline frame
+    let (ox, oy) = if profile.is_compact() {
+        (60u32, 76u32)
+    } else {
+        (96u32, 120u32)
+    };
+    let outer = Rect::new(ox, oy, w.saturating_sub(ox * 2), h.saturating_sub(oy * 2));
+    let inner = Rect::new(
+        ox + 12,
+        oy + 12,
+        w.saturating_sub((ox + 12) * 2),
+        h.saturating_sub((oy + 12) * 2),
+    );
     canvas.stroke_rect(outer, 2, 135);
     canvas.stroke_rect(inner, 1, 185);
 
     // Small top-center mono label with the tagline.
     let brand = format!("{BRAND_NAME} · {BRAND_TAGLINE}");
     let brand = brand.as_str();
-    let bw = text.measure_width(brand, 22.0, FontStyle::Mono);
+    let b_sz = if profile.is_compact() { 19.0 } else { 22.0 };
+    let bw = text.measure_width(brand, b_sz, FontStyle::Mono);
     text.draw_text(
         canvas,
-        ((DISPLAY_WIDTH as f32 - bw) * 0.5).round() as i32,
-        214,
+        ((w as f32 - bw) * 0.5).round() as i32,
+        (inner.y + if profile.is_compact() { 64 } else { 82 }) as i32,
         brand,
-        22.0,
+        b_sz,
         68,
         FontStyle::Mono,
         Some(inner),
@@ -7070,31 +7877,34 @@ fn draw_sleep_screen(canvas: &mut Canvas, text: &TextRenderer) {
 
     // Bold centered title: SLEEPING
     let title = "SLEEPING";
-    let tw = text.measure_width(title, 56.0, FontStyle::SansBold);
+    let t_sz = if profile.is_compact() { 46.0 } else { 56.0 };
+    let tw = text.measure_width(title, t_sz, FontStyle::SansBold);
+    let title_y = if profile.is_compact() { 650 } else { 856 };
     text.draw_text(
         canvas,
-        ((DISPLAY_WIDTH as f32 - tw) * 0.5).round() as i32,
-        856,
+        ((w as f32 - tw) * 0.5).round() as i32,
+        title_y,
         title,
-        56.0,
+        t_sz,
         18,
         FontStyle::SansBold,
         Some(inner),
     );
 
     // Horizontal hairline divider
-    let div_w = 340u32;
-    canvas.draw_hline((DISPLAY_WIDTH - div_w) / 2, 944, div_w, 2, 120);
+    let div_w = if profile.is_compact() { 260u32 } else { 340u32 };
+    canvas.draw_hline((w - div_w) / 2, (title_y + 88) as u32, div_w, 2, 120);
 
     // Mono subtitle: PRESS POWER TO WAKE
     let sub = "PRESS POWER TO WAKE";
-    let sw = text.measure_width(sub, 21.0, FontStyle::Mono);
+    let s_sz = if profile.is_compact() { 18.0 } else { 21.0 };
+    let sw = text.measure_width(sub, s_sz, FontStyle::Mono);
     text.draw_text(
         canvas,
-        ((DISPLAY_WIDTH as f32 - sw) * 0.5).round() as i32,
-        974,
+        ((w as f32 - sw) * 0.5).round() as i32,
+        title_y + 118,
         sub,
-        21.0,
+        s_sz,
         72,
         FontStyle::Mono,
         Some(inner),
@@ -7287,10 +8097,12 @@ mod tests {
         assert_eq!(s.surface.undo_stack.len(), 3);
 
         // 2. Swiping eraser over empty space pushes ZERO undo snapshots
+        let w = DeviceProfile::RM1.width;
+        let h = DeviceProfile::RM1.height;
         s.surface.eraser_pushed_undo = false;
         assert!(s
             .surface
-            .erase_at(900.0, 900.0, s.cam_x, s.cam_y, s.zoom)
+            .erase_at(900.0, 900.0, s.cam_x, s.cam_y, s.zoom, w, h)
             .is_none());
         assert_eq!(s.surface.undo_stack.len(), 3);
         assert!(!s.surface.eraser_pushed_undo);
@@ -7298,12 +8110,12 @@ mod tests {
         // 3. Dragging eraser across 2 strokes in a single gesture pushes ONLY 1 snapshot
         assert!(s
             .surface
-            .erase_at(105.0, 202.0, s.cam_x, s.cam_y, s.zoom)
+            .erase_at(105.0, 202.0, s.cam_x, s.cam_y, s.zoom, w, h)
             .is_some());
         assert!(s.surface.eraser_pushed_undo);
         assert!(s
             .surface
-            .erase_at(205.0, 202.0, s.cam_x, s.cam_y, s.zoom)
+            .erase_at(205.0, 202.0, s.cam_x, s.cam_y, s.zoom, w, h)
             .is_some());
         assert_eq!(s.surface.strokes.len(), 1);
         assert_eq!(s.surface.undo_stack.len(), 4);
@@ -7407,7 +8219,7 @@ mod tests {
         let top_btns: Vec<Rect> = app
             .buttons
             .iter()
-            .filter(|b| b.rect.y < READER_TOP_H)
+            .filter(|b| b.rect.y < app.layout.reader_top_h)
             .map(|b| b.rect)
             .collect();
         for i in 0..top_btns.len() {
@@ -7455,7 +8267,7 @@ mod tests {
         assert_eq!(
             backend.presented.last(),
             Some(&(
-                Rect::new(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT),
+                Rect::new(0, 0, app.layout.w, app.layout.h),
                 RefreshMode::FullClear
             ))
         );
@@ -7525,7 +8337,10 @@ mod tests {
         let grid_tiles: Vec<&UiButton> = app
             .buttons
             .iter()
-            .filter(|b| b.rect.y > INBOX_TOP_H + INBOX_TAB_H && b.rect.bottom() <= INBOX_BOTTOM_Y)
+            .filter(|b| {
+                b.rect.y > app.layout.inbox_top_h + app.layout.inbox_tab_h
+                    && b.rect.bottom() <= app.layout.inbox_bottom_y
+            })
             .collect();
         assert_eq!(grid_tiles.len(), 3);
         assert!(grid_tiles[0].action == UiAction::NewSketchpad);
@@ -7601,7 +8416,7 @@ mod tests {
         }
         // Verify fixed white background (no Sketchpad dot grid at world origin (0, 96).)
         assert_eq!(
-            app.canvas.pixels[(96 * DISPLAY_WIDTH) as usize],
+            app.canvas.pixels[(96 * app.layout.w) as usize],
             255,
             "Screen::App must be a plain white fixed page with no Sketchpad dot grid"
         );
@@ -7850,7 +8665,7 @@ mod tests {
         }
         // Verify initial board stroke (200, 300) was rasterized onto the canvas.
         assert!(
-            app.canvas.pixels[(300 * DISPLAY_WIDTH + 200) as usize] < 60,
+            app.canvas.pixels[(300 * app.layout.w + 200) as usize] < 60,
             "initial board stroke from POST /apps/<id>/open must be drawn onto canvas"
         );
 
@@ -7917,7 +8732,7 @@ mod tests {
         }
         // Verify returned AI stroke `ai_reply_o` at (600, 600) was drawn onto the canvas.
         assert!(
-            app.canvas.pixels[(600 * DISPLAY_WIDTH + 600) as usize] < 60,
+            app.canvas.pixels[(600 * app.layout.w + 600) as usize] < 60,
             "AI strokes_to_add from POST /apps/<id>/ink must be drawn onto canvas"
         );
 
@@ -8167,5 +8982,283 @@ mod tests {
             presented.iter().all(|(_, m)| *m == RefreshMode::FastInk),
             "{presented:?}"
         );
+    }
+
+    fn assert_no_button_overlaps(label: &str, buttons: &[UiButton], w: u32, h: u32) {
+        for (i, b) in buttons.iter().enumerate() {
+            assert!(
+                b.rect.right() <= w && b.rect.bottom() <= h,
+                "{label} button {i} ({:?}) exceeds {w}x{h} viewport",
+                b.rect
+            );
+            for (j, other) in buttons.iter().enumerate().skip(i + 1) {
+                assert!(
+                    !b.rect.intersects(&other.rect),
+                    "{label} buttons {i} ({:?}) and {j} ({:?}) overlap!",
+                    b.rect,
+                    other.rect
+                );
+            }
+        }
+    }
+
+    fn make_pw3_manifest(page_count: usize) -> DocManifest {
+        use kainote_protocol::PageMeta;
+        let p = DeviceProfile::KINDLE_PW3;
+        let mut summary = make_doc("doc-pw3", DocCategory::Reading, DocStatus::Unread, false);
+        summary.title = "Kindle Paperwhite 3 Viewport Layout & Capacitive Ink Test Document".into();
+        summary.source = Some("essays".into());
+        summary.author = Some("Kainote".into());
+        summary.page_count = page_count;
+        summary.reply_count = 1;
+        DocManifest {
+            summary,
+            pages: (0..page_count)
+                .map(|idx| PageMeta {
+                    index: idx,
+                    width: p.width,
+                    height: p.height,
+                    margin_divider_x: p.margin_divider_x,
+                    blocks: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn pw3_compact_ui_layouts_have_zero_button_overlap_and_touch_controls() {
+        let tmp_dir = std::env::temp_dir().join(format!("kainote_pw3_layout_{}", Uuid::new_v4()));
+        let client =
+            DaemonClient::new_with_profile("http://127.0.0.1:9", None, DeviceProfile::KINDLE_PW3);
+        let mut app = App::new_with_profile(client, DeviceProfile::KINDLE_PW3);
+        app.journal = LocalJournal::open_at(tmp_dir.clone());
+        assert_eq!(app.canvas.width, 1072);
+        assert_eq!(app.canvas.height, 1448);
+
+        let manifest = make_pw3_manifest(5);
+        app.docs = vec![
+            manifest.summary.clone(),
+            make_doc(
+                "doc-pw3-arch",
+                DocCategory::Reading,
+                DocStatus::Archived,
+                true,
+            ),
+        ];
+        app.apps = vec![AppSummary {
+            id: "tictactoe".into(),
+            name: "Tic-Tac-Toe".into(),
+        }];
+
+        // Inbox (All, Archive, Apps)
+        for tab in [InboxFilter::All, InboxFilter::Archive, InboxFilter::Apps] {
+            app.filter = tab;
+            app.screen = Screen::Inbox;
+            app.render_screen(Some(88));
+            assert_no_button_overlaps(&format!("PW3 Inbox {tab:?}"), &app.buttons, 1072, 1448);
+            assert!(app
+                .buttons
+                .iter()
+                .any(|b| b.action == UiAction::CycleFrontlight));
+            assert!(app
+                .buttons
+                .iter()
+                .any(|b| b.action == UiAction::ExitToSystem));
+        }
+
+        // Reader (rail open, zoomed + replies, and collapsed)
+        let mut reader = ReaderState::new_for_test(manifest, DeviceProfile::KINDLE_PW3);
+        reader.zoom = 1.6;
+        reader.replies.push(InlineReply {
+            id: "rep1".into(),
+            page: 0,
+            anchor_id: None,
+            stroke_ids: Vec::new(),
+            placement: Rect::new(600, 200, 200, 100),
+            handwriting_summary: None,
+            reply_text: "Reply".into(),
+            provider: "LOCAL".into(),
+            created_at: "now".into(),
+        });
+        app.screen = Screen::Reader(Box::new(reader));
+        app.render_screen(Some(88));
+        assert_no_button_overlaps("PW3 Reader expanded", &app.buttons, 1072, 1448);
+        assert!(app
+            .buttons
+            .iter()
+            .any(|b| b.action == UiAction::ToggleTouchDraw));
+        assert!(app
+            .buttons
+            .iter()
+            .any(|b| b.action == UiAction::CycleFrontlight));
+
+        if let Screen::Reader(r) = &mut app.screen {
+            r.rail_open = false;
+        }
+        app.render_screen(Some(88));
+        assert_no_button_overlaps("PW3 Reader collapsed", &app.buttons, 1072, 1448);
+        assert!(app
+            .buttons
+            .iter()
+            .any(|b| b.action == UiAction::ToggleTouchDraw));
+
+        // Sketchpad (rail open with replies, and collapsed)
+        let mut sk = make_sketchpad();
+        sk.replies.push(InlineReply {
+            id: "r1".into(),
+            page: 0,
+            anchor_id: None,
+            stroke_ids: Vec::new(),
+            placement: Rect::new(500, 200, 180, 90),
+            handwriting_summary: None,
+            reply_text: "Hi".into(),
+            provider: "LOCAL".into(),
+            created_at: "now".into(),
+        });
+        app.screen = Screen::Sketchpad(Box::new(sk));
+        app.render_screen(Some(88));
+        assert_no_button_overlaps("PW3 Sketchpad expanded", &app.buttons, 1072, 1448);
+        assert!(app
+            .buttons
+            .iter()
+            .any(|b| b.action == UiAction::ToggleTouchDraw));
+
+        if let Screen::Sketchpad(s) = &mut app.screen {
+            s.rail_open = false;
+        }
+        app.render_screen(Some(88));
+        assert_no_button_overlaps("PW3 Sketchpad collapsed", &app.buttons, 1072, 1448);
+
+        // Extension App
+        app.screen = Screen::App(Box::new(AppState {
+            id: "tictactoe".into(),
+            name: "Tic-Tac-Toe".into(),
+            status: "Your move".into(),
+            surface: InkSurface::new(Vec::new()),
+            unsent_strokes: Vec::new(),
+            ink_rx: None,
+        }));
+        app.render_screen(Some(88));
+        assert_no_button_overlaps("PW3 App", &app.buttons, 1072, 1448);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn pw3_touch_read_vs_draw_mode_frontlight_and_pen_cancel_behavior() {
+        use kainote_hal::headless::HeadlessBackend;
+
+        let tmp_dir = std::env::temp_dir().join(format!("kainote_pw3_draw_{}", Uuid::new_v4()));
+        let client =
+            DaemonClient::new_with_profile("http://127.0.0.1:9", None, DeviceProfile::KINDLE_PW3);
+        let mut app = App::new_with_profile(client, DeviceProfile::KINDLE_PW3);
+        app.journal = LocalJournal::open_at(tmp_dir.clone());
+        let mut backend = HeadlessBackend::with_profile(DeviceProfile::KINDLE_PW3);
+
+        // Frontlight starts at 40% and cycles [0, 15, 35, 60, 85].
+        assert_eq!(backend.frontlight_percent(), Some(40));
+        app.trigger_action(UiAction::CycleFrontlight, &mut backend)
+            .unwrap();
+        assert_eq!(backend.frontlight_percent(), Some(60));
+        app.trigger_action(UiAction::CycleFrontlight, &mut backend)
+            .unwrap();
+        assert_eq!(backend.frontlight_percent(), Some(85));
+        app.trigger_action(UiAction::CycleFrontlight, &mut backend)
+            .unwrap();
+        assert_eq!(backend.frontlight_percent(), Some(0));
+        app.trigger_action(UiAction::CycleFrontlight, &mut backend)
+            .unwrap();
+        assert_eq!(backend.frontlight_percent(), Some(15));
+
+        // Open Reader in default Read mode.
+        let mut reader = ReaderState::new_for_test(make_pw3_manifest(4), DeviceProfile::KINDLE_PW3);
+        reader.rail_open = false;
+        app.screen = Screen::Reader(Box::new(reader));
+        app.sync_touch_mode(&mut backend);
+        assert!(!app.reader_draw_mode);
+        assert!(!backend.touch_draw_mode);
+
+        // Left swipe in Read mode turns to next page; right-edge tap advances again.
+        app.handle_event(
+            InputEvent::TouchPan {
+                dx: -110.0,
+                dy: 4.0,
+            },
+            &mut backend,
+        )
+        .unwrap();
+        app.handle_event(InputEvent::TouchGestureEnd, &mut backend)
+            .unwrap();
+        if let Screen::Reader(r) = &app.screen {
+            assert_eq!(r.page_idx, 1);
+        } else {
+            panic!("expected Reader");
+        }
+        app.handle_event(InputEvent::TouchTap { x: 960, y: 700 }, &mut backend)
+            .unwrap();
+        if let Screen::Reader(r) = &app.screen {
+            assert_eq!(r.page_idx, 2);
+        }
+
+        // Toggle Draw mode -> backend enters touch_draw_mode = true, PenDown/Move/Up creates stroke.
+        app.handle_event(InputEvent::ToggleTouchDraw, &mut backend)
+            .unwrap();
+        assert!(app.reader_draw_mode);
+        assert!(backend.touch_draw_mode);
+
+        app.handle_event(
+            InputEvent::PenDown {
+                x: 240.0,
+                y: 420.0,
+                pressure: 0.7,
+            },
+            &mut backend,
+        )
+        .unwrap();
+        app.handle_event(
+            InputEvent::PenMove {
+                x: 340.0,
+                y: 460.0,
+                pressure: 0.75,
+            },
+            &mut backend,
+        )
+        .unwrap();
+        app.handle_event(InputEvent::PenUp, &mut backend).unwrap();
+        if let Screen::Reader(r) = &app.screen {
+            assert_eq!(r.strokes.len(), 1);
+        }
+
+        // PenCancel mid-stroke (e.g. second finger arrived for pinch-zoom) drops active stroke cleanly.
+        app.handle_event(
+            InputEvent::PenDown {
+                x: 300.0,
+                y: 520.0,
+                pressure: 0.7,
+            },
+            &mut backend,
+        )
+        .unwrap();
+        app.handle_event(
+            InputEvent::PenMove {
+                x: 320.0,
+                y: 540.0,
+                pressure: 0.7,
+            },
+            &mut backend,
+        )
+        .unwrap();
+        app.handle_event(InputEvent::PenCancel, &mut backend)
+            .unwrap();
+        if let Screen::Reader(r) = &app.screen {
+            assert!(r.active_stroke.is_none());
+            assert_eq!(
+                r.strokes.len(),
+                1,
+                "PenCancel must discard aborted stroke without committing it"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

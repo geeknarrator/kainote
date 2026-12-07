@@ -71,6 +71,10 @@ pub enum Icon {
     Contents,
     /// Search: a magnifying glass.
     Search,
+    /// Hand/page icon for Read mode on non-EMR devices.
+    Hand,
+    /// Sun/light icon for frontlight brightness control.
+    Sun,
 }
 
 /// Draws a vector icon centered inside `rect` in `fg` grayscale color.
@@ -389,6 +393,40 @@ pub fn draw_icon(canvas: &mut Canvas, icon: Icon, rect: Rect, fg: u8) {
             canvas.stroke_circle(gx, gy, r, 3, fg);
             let d = (r as f32 * 0.72) as i32;
             draw_line(canvas, gx + d, gy + d, cx + s - 5, cy + s - 5, 3.4, fg);
+        }
+        Icon::Hand => {
+            // Simple open book / reading pointer glyph
+            let w = (s - 6).max(6);
+            draw_line(canvas, cx, cy - 7, cx, cy + 8, 2.4, fg);
+            draw_line(canvas, cx - w, cy - 8, cx, cy - 6, 2.4, fg);
+            draw_line(canvas, cx + w, cy - 8, cx, cy - 6, 2.4, fg);
+            draw_line(canvas, cx - w, cy - 8, cx - w, cy + 6, 2.4, fg);
+            draw_line(canvas, cx + w, cy - 8, cx + w, cy + 6, 2.4, fg);
+            draw_line(canvas, cx - w, cy + 6, cx, cy + 8, 2.4, fg);
+            draw_line(canvas, cx + w, cy + 6, cx, cy + 8, 2.4, fg);
+        }
+        Icon::Sun => {
+            let r = (s - 10).max(4);
+            canvas.stroke_circle(cx, cy, r, 2, fg);
+            let inner = r + 3;
+            let outer = r + 6;
+            for (dx, dy) in [
+                (0, -1),
+                (0, 1),
+                (-1, 0),
+                (1, 0),
+                (-1, -1),
+                (1, -1),
+                (-1, 1),
+                (1, 1),
+            ] {
+                let scale = if dx != 0 && dy != 0 { 0.72 } else { 1.0 };
+                let x0 = cx + (dx as f32 * inner as f32 * scale).round() as i32;
+                let y0 = cy + (dy as f32 * inner as f32 * scale).round() as i32;
+                let x1 = cx + (dx as f32 * outer as f32 * scale).round() as i32;
+                let y1 = cy + (dy as f32 * outer as f32 * scale).round() as i32;
+                draw_line(canvas, x0, y0, x1, y1, 2.0, fg);
+            }
         }
     }
 }

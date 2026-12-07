@@ -37,27 +37,74 @@ pub(super) struct NavState {
     pub page_input: String,
 }
 
-// Layout (1404 x 1872).
-const HEADER_H: u32 = 108;
-const BODY_TOP: u32 = 124;
-const BODY_BOTTOM: u32 = 1748;
-const ROW_H: u32 = 66;
-pub(super) const CONTENTS_ROWS: usize = ((BODY_BOTTOM - BODY_TOP) / ROW_H) as usize;
-pub(super) const SEARCH_BOX: Rect = Rect {
-    x: 40,
-    y: 132,
-    w: 1324,
-    h: 300,
-};
-const RESULTS_TOP: u32 = 552;
-const HIT_H: u32 = 119;
-pub(super) const RESULT_ROWS: usize = ((BODY_BOTTOM - RESULTS_TOP) / HIT_H) as usize;
+// Responsive Navigator layout derived from `DeviceProfile`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct NavLayout {
+    pub w: u32,
+    pub h: u32,
+    pub compact: bool,
+    pub margin: u32,
+    pub header_h: u32,
+    pub body_top: u32,
+    pub body_bottom: u32,
+    pub row_h: u32,
+    pub contents_rows: usize,
+    pub search_box: Rect,
+    pub results_top: u32,
+    pub hit_h: u32,
+    pub result_rows: usize,
+    pub key_w: u32,
+    pub key_h: u32,
+    pub key_gap: u32,
+    pub pad_x: u32,
+    pub pad_y: u32,
+}
+
+impl NavLayout {
+    pub(super) fn for_profile(profile: DeviceProfile) -> Self {
+        let w = profile.width;
+        let h = profile.height;
+        let compact = profile.is_compact();
+        let margin = if compact { 24 } else { 40 };
+        let header_h = if compact { 88 } else { 108 };
+        let body_top = header_h + 16;
+        let body_bottom = h - if compact { 96 } else { 124 };
+        let row_h = if compact { 58 } else { 66 };
+        let contents_rows = ((body_bottom.saturating_sub(body_top)) / row_h).max(1) as usize;
+        let search_h = if compact { 216 } else { 300 };
+        let search_box = Rect::new(margin, header_h + 24, w - 2 * margin, search_h);
+        let results_top = search_box.bottom() + 20 + 64 + 36;
+        let hit_h = if compact { 106 } else { 119 };
+        let result_rows = ((body_bottom.saturating_sub(results_top)) / hit_h).max(1) as usize;
+        let key_w = if compact { 196 } else { 240 };
+        let key_h = if compact { 104 } else { 140 };
+        let key_gap = if compact { 18 } else { 24 };
+        let pad_x = (w - (3 * key_w + 2 * key_gap)) / 2;
+        let pad_y = if compact { 248 } else { 330 };
+        Self {
+            w,
+            h,
+            compact,
+            margin,
+            header_h,
+            body_top,
+            body_bottom,
+            row_h,
+            contents_rows,
+            search_box,
+            results_top,
+            hit_h,
+            result_rows,
+            key_w,
+            key_h,
+            key_gap,
+            pad_x,
+            pad_y,
+        }
+    }
+}
+
 const SEARCH_INK_W: f32 = 3.2;
-const KEY_W: u32 = 240;
-const KEY_H: u32 = 140;
-const KEY_GAP: u32 = 24;
-const PAD_X: u32 = (DISPLAY_WIDTH - (3 * KEY_W + 2 * KEY_GAP)) / 2;
-const PAD_Y: u32 = 330;
 
 /// Headings that make up the contents. Chapters and sections always; sub-sections only when
 /// the document is small enough that they do not drown the rest.
@@ -104,9 +151,15 @@ fn list_pages(len: usize, per_page: usize) -> usize {
 }
 
 impl NavState {
-    pub(super) fn new(manifest: &DocManifest, page: usize, tab: NavTab) -> Self {
+    pub(super) fn new(
+        manifest: &DocManifest,
+        page: usize,
+        tab: NavTab,
+        profile: DeviceProfile,
+    ) -> Self {
+        let lay = NavLayout::for_profile(profile);
         let outline = build_outline(manifest);
-        let contents_page = current_entry(&outline, page).unwrap_or(0) / CONTENTS_ROWS;
+        let contents_page = current_entry(&outline, page).unwrap_or(0) / lay.contents_rows;
         Self {
             tab,
             outline,
@@ -122,20 +175,21 @@ impl NavState {
         }
     }
 
-    fn list_len_and_rows(&self) -> (usize, usize) {
+    fn list_len_and_rows(&self, lay: &NavLayout) -> (usize, usize) {
         match self.tab {
-            NavTab::Contents => (self.outline.len(), CONTENTS_ROWS),
+            NavTab::Contents => (self.outline.len(), lay.contents_rows),
             NavTab::Search => (
                 self.search_result.as_ref().map_or(0, |r| r.hits.len()),
-                RESULT_ROWS,
+                lay.result_rows,
             ),
             NavTab::GoTo => (0, 1),
         }
     }
 
     /// Moves the current tab's list by `delta` pages; false when already at an end.
-    pub(super) fn turn_list(&mut self, delta: i32) -> bool {
-        let (len, rows) = self.list_len_and_rows();
+    pub(super) fn turn_list(&mut self, delta: i32, profile: DeviceProfile) -> bool {
+        let lay = NavLayout::for_profile(profile);
+        let (len, rows) = self.list_len_and_rows(&lay);
         let pages = list_pages(len, rows);
         let cur = match self.tab {
             NavTab::Contents => &mut self.contents_page,
@@ -185,6 +239,8 @@ impl App {
         ev: InputEvent,
         backend: &mut dyn PlatformBackend,
     ) -> Result<Rect> {
+        let lay = NavLayout::for_profile(self.profile);
+        let search_box = lay.search_box;
         let mut dirty = Rect::new(0, 0, 0, 0);
         match ev {
             InputEvent::ForceRefresh => {
@@ -204,7 +260,7 @@ impl App {
                     if let Some(nav) = r.nav.as_mut() {
                         if nav.tab == NavTab::Search
                             && !nav.search_busy
-                            && SEARCH_BOX.contains(x as u32, y as u32)
+                            && search_box.contains(x as u32, y as u32)
                         {
                             nav.search_active = Some(Stroke {
                                 id: Uuid::new_v4().to_string()[..8].to_string(),
@@ -222,7 +278,7 @@ impl App {
                                 y,
                                 SEARCH_INK_W,
                                 0,
-                                Some(SEARCH_BOX),
+                                Some(search_box),
                             );
                         }
                     }
@@ -231,8 +287,8 @@ impl App {
             InputEvent::PenMove { x, y, pressure } => {
                 if let Screen::Reader(r) = &mut self.screen {
                     if let Some(stroke) = r.nav.as_mut().and_then(|n| n.search_active.as_mut()) {
-                        let x = x.clamp(SEARCH_BOX.x as f32, (SEARCH_BOX.right() - 1) as f32);
-                        let y = y.clamp(SEARCH_BOX.y as f32, (SEARCH_BOX.bottom() - 1) as f32);
+                        let x = x.clamp(search_box.x as f32, (search_box.right() - 1) as f32);
+                        let y = y.clamp(search_box.y as f32, (search_box.bottom() - 1) as f32);
                         let prev = *stroke.points.last().unwrap();
                         let (dx, dy) = (x - prev.x, y - prev.y);
                         if dx * dx + dy * dy >= 4.0 {
@@ -243,7 +299,7 @@ impl App {
                                 y,
                                 SEARCH_INK_W,
                                 0,
-                                Some(SEARCH_BOX),
+                                Some(search_box),
                             );
                             stroke.points.push(StrokePoint { x, y, pressure });
                         }
@@ -256,6 +312,13 @@ impl App {
                         if let Some(s) = nav.search_active.take() {
                             nav.search_strokes.push(s);
                         }
+                    }
+                }
+            }
+            InputEvent::PenCancel => {
+                if let Screen::Reader(r) = &mut self.screen {
+                    if let Some(nav) = r.nav.as_mut() {
+                        nav.search_active = None;
                     }
                 }
             }
@@ -275,6 +338,7 @@ impl App {
     }
 
     pub(super) fn nav_action(&mut self, action: UiAction) {
+        let profile = self.profile;
         let Screen::Reader(r) = &mut self.screen else {
             return;
         };
@@ -287,7 +351,12 @@ impl App {
                 match r.nav.as_mut() {
                     Some(nav) => nav.tab = tab,
                     None => {
-                        r.nav = Some(Box::new(NavState::new(&r.manifest, r.page_idx, tab)));
+                        r.nav = Some(Box::new(NavState::new(
+                            &r.manifest,
+                            r.page_idx,
+                            tab,
+                            profile,
+                        )));
                         refresh = RefreshMode::Crisp;
                     }
                 }
@@ -302,7 +371,7 @@ impl App {
                 } else {
                     1
                 };
-                let moved = r.nav.as_mut().is_some_and(|n| n.turn_list(delta));
+                let moved = r.nav.as_mut().is_some_and(|n| n.turn_list(delta, profile));
                 if !moved {
                     return;
                 }
@@ -333,6 +402,7 @@ impl App {
                     let req = DocSearchRequest {
                         query: None,
                         strokes: nav.search_strokes.clone(),
+                        device: (profile.id != DeviceId::Rm1).then_some(profile.id),
                     };
                     let (tx, rx) = mpsc::channel();
                     nav.search_rx = Some(rx);
@@ -429,6 +499,7 @@ impl App {
     }
 
     pub(super) fn render_nav(&mut self) {
+        let lay = NavLayout::for_profile(self.profile);
         let view = {
             let Screen::Reader(r) = &self.screen else {
                 return;
@@ -452,62 +523,76 @@ impl App {
             }
         };
         self.canvas.clear(255);
-        self.draw_nav_header(&view);
+        self.draw_nav_header(&lay, &view);
         match view.tab {
-            NavTab::Contents => self.draw_nav_contents(&view),
-            NavTab::Search => self.draw_nav_search(&view),
-            NavTab::GoTo => self.draw_nav_goto(&view),
+            NavTab::Contents => self.draw_nav_contents(&lay, &view),
+            NavTab::Search => self.draw_nav_search(&lay, &view),
+            NavTab::GoTo => self.draw_nav_goto(&lay, &view),
         }
     }
 
-    fn draw_nav_header(&mut self, v: &NavView) {
-        let mut x = 40;
-        for (tab, label, w) in [
-            (NavTab::Contents, "CONTENTS", 220),
-            (NavTab::Search, "SEARCH", 180),
-            (NavTab::GoTo, "GO TO PAGE", 240),
-        ] {
+    fn draw_nav_header(&mut self, lay: &NavLayout, v: &NavView) {
+        let mut x = lay.margin;
+        let btn_y = if lay.compact { 20 } else { 28 };
+        let btn_h = if lay.compact { 48 } else { 56 };
+        let tab_specs = if lay.compact {
+            [
+                (NavTab::Contents, "CONTENTS", 170),
+                (NavTab::Search, "SEARCH", 142),
+                (NavTab::GoTo, "GO TO", 146),
+            ]
+        } else {
+            [
+                (NavTab::Contents, "CONTENTS", 220),
+                (NavTab::Search, "SEARCH", 180),
+                (NavTab::GoTo, "GO TO PAGE", 240),
+            ]
+        };
+        for (tab, label, w) in tab_specs {
             self.draw_swiss_pill_opt(
-                Rect::new(x, 28, w, 56),
+                Rect::new(x, btn_y, w, btn_h),
                 label,
                 v.tab == tab,
                 UiAction::OpenNav(tab),
                 true,
             );
-            x += w + 14;
+            x += w + if lay.compact { 10 } else { 14 };
         }
-        let close = Rect::new(DISPLAY_WIDTH - 40 - 140, 28, 140, 56);
+        let close_w = if lay.compact { 116 } else { 140 };
+        let close = Rect::new(lay.w - lay.margin - close_w, btn_y, close_w, btn_h);
         self.draw_swiss_pill_opt(close, "CLOSE", false, UiAction::CloseNav, true);
         let here = format!("PAGE {} / {}", v.page_idx + 1, v.page_count);
-        let w = self.text.measure_width(&here, 20.0, FontStyle::Mono);
+        let here_sz = if lay.compact { 17.5 } else { 20.0 };
+        let w = self.text.measure_width(&here, here_sz, FontStyle::Mono);
         self.text.draw_text(
             &mut self.canvas,
-            (close.x as f32 - 28.0 - w).round() as i32,
-            45,
+            (close.x as f32 - if lay.compact { 18.0 } else { 28.0 } - w).round() as i32,
+            (btn_y + (btn_h - 20) / 2) as i32,
             &here,
-            20.0,
+            here_sz,
             60,
             FontStyle::Mono,
             None,
         );
-        self.canvas
-            .draw_hline(0, HEADER_H - 2, DISPLAY_WIDTH, 2, 18);
+        self.canvas.draw_hline(0, lay.header_h - 2, lay.w, 2, 18);
     }
 
-    fn draw_nav_footer(&mut self, page: usize, pages: usize, hint: &str) {
+    fn draw_nav_footer(&mut self, lay: &NavLayout, page: usize, pages: usize, hint: &str) {
         self.canvas
-            .draw_hline(0, BODY_BOTTOM + 8, DISPLAY_WIDTH, 2, 200);
-        let y = BODY_BOTTOM + 26;
+            .draw_hline(0, lay.body_bottom + 8, lay.w, 2, 200);
+        let y = lay.body_bottom + if lay.compact { 18 } else { 26 };
+        let btn_w = if lay.compact { 164 } else { 200 };
+        let btn_h = if lay.compact { 52 } else { 60 };
         if pages > 1 {
             self.draw_swiss_pill_opt(
-                Rect::new(40, y, 200, 60),
+                Rect::new(lay.margin, y, btn_w, btn_h),
                 "< PREV",
                 false,
                 UiAction::NavListPrev,
                 true,
             );
             self.draw_swiss_pill_opt(
-                Rect::new(DISPLAY_WIDTH - 240, y, 200, 60),
+                Rect::new(lay.w - lay.margin - btn_w, y, btn_w, btn_h),
                 "NEXT >",
                 false,
                 UiAction::NavListNext,
@@ -519,66 +604,78 @@ impl App {
         } else {
             hint.to_string()
         };
-        let w = self.text.measure_width(&label, 19.0, FontStyle::Mono);
+        let sz = if lay.compact { 16.5 } else { 19.0 };
+        let w = self.text.measure_width(&label, sz, FontStyle::Mono);
         self.text.draw_text(
             &mut self.canvas,
-            ((DISPLAY_WIDTH as f32 - w) * 0.5).round() as i32,
-            (y + 20) as i32,
+            ((lay.w as f32 - w) * 0.5).round() as i32,
+            (y + (btn_h - 19) / 2) as i32,
             &label,
-            19.0,
+            sz,
             90,
             FontStyle::Mono,
             None,
         );
     }
 
-    fn draw_nav_contents(&mut self, v: &NavView) {
+    fn draw_nav_contents(&mut self, lay: &NavLayout, v: &NavView) {
         if v.outline.is_empty() {
             self.draw_centered_note(
+                lay,
                 "This document has no headings. Use GO TO PAGE or SEARCH.",
-                BODY_TOP + 200,
+                lay.body_top + 180,
             );
             return;
         }
         let current = current_entry(&v.outline, v.page_idx);
         let top_level = v.outline.iter().map(|e| e.level).min().unwrap_or(1);
-        let start = v.contents_page * CONTENTS_ROWS;
-        for (i, e) in v.outline.iter().enumerate().skip(start).take(CONTENTS_ROWS) {
-            let y = BODY_TOP + (i - start) as u32 * ROW_H;
-            let (size, style, color) = match e.level {
-                1 => (27.0, FontStyle::SansBold, 10),
-                2 => (23.0, FontStyle::SansBold, 30),
-                _ => (23.0, FontStyle::Serif, 60),
+        let start = v.contents_page * lay.contents_rows;
+        for (i, e) in v
+            .outline
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(lay.contents_rows)
+        {
+            let y = lay.body_top + (i - start) as u32 * lay.row_h;
+            let (size, style, color) = match (e.level, lay.compact) {
+                (1, false) => (27.0, FontStyle::SansBold, 10),
+                (1, true) => (23.0, FontStyle::SansBold, 10),
+                (2, false) => (23.0, FontStyle::SansBold, 30),
+                (2, true) => (20.0, FontStyle::SansBold, 30),
+                (_, false) => (23.0, FontStyle::Serif, 60),
+                (_, true) => (20.0, FontStyle::Serif, 60),
             };
-            let indent = u32::from(e.level - top_level) * 48;
+            let indent = u32::from(e.level - top_level) * if lay.compact { 34 } else { 48 };
             if Some(i) == current {
                 self.canvas
-                    .fill_rect(Rect::new(24, y + 12, 8, ROW_H - 24), 18);
+                    .fill_rect(Rect::new(lay.margin / 2 + 4, y + 10, 8, lay.row_h - 20), 18);
             }
             let num = format!("{}", e.page + 1);
-            let nw = self.text.measure_width(&num, 22.0, FontStyle::Mono);
-            let row_x = 52 + indent;
+            let num_sz = if lay.compact { 19.0 } else { 22.0 };
+            let nw = self.text.measure_width(&num, num_sz, FontStyle::Mono);
+            let row_x = lay.margin + 12 + indent;
             let mut tx = row_x;
             if let Some(n) = e.section {
                 let k = format!("§ {n:02}");
                 self.text.draw_text(
                     &mut self.canvas,
                     tx as i32,
-                    (y as f32 + (ROW_H as f32 - 17.0) * 0.5).round() as i32,
+                    (y as f32 + (lay.row_h as f32 - 17.0) * 0.5).round() as i32,
                     &k,
-                    17.0,
+                    if lay.compact { 15.0 } else { 17.0 },
                     120,
                     FontStyle::Mono,
                     None,
                 );
-                tx += 78;
+                tx += if lay.compact { 64 } else { 78 };
             }
-            let max_w = (DISPLAY_WIDTH - 40) as f32 - nw - 36.0 - tx as f32;
+            let max_w = (lay.w - lay.margin) as f32 - nw - 30.0 - tx as f32;
             let title = self.text.fit_text(&e.title, size, style, max_w);
             self.text.draw_text(
                 &mut self.canvas,
                 tx as i32,
-                (y as f32 + (ROW_H as f32 - size) * 0.5 - 2.0).round() as i32,
+                (y as f32 + (lay.row_h as f32 - size) * 0.5 - 2.0).round() as i32,
                 &title,
                 size,
                 color,
@@ -587,55 +684,65 @@ impl App {
             );
             self.text.draw_text(
                 &mut self.canvas,
-                (DISPLAY_WIDTH as f32 - 40.0 - nw).round() as i32,
-                (y as f32 + (ROW_H as f32 - 22.0) * 0.5).round() as i32,
+                (lay.w as f32 - lay.margin as f32 - nw).round() as i32,
+                (y as f32 + (lay.row_h as f32 - num_sz) * 0.5).round() as i32,
                 &num,
-                22.0,
+                num_sz,
                 40,
                 FontStyle::Mono,
                 None,
             );
-            self.canvas
-                .draw_hline(row_x, y + ROW_H - 1, DISPLAY_WIDTH - 40 - row_x, 1, 225);
+            self.canvas.draw_hline(
+                row_x,
+                y + lay.row_h - 1,
+                (lay.w - lay.margin).saturating_sub(row_x),
+                1,
+                225,
+            );
             self.buttons.push(UiButton {
-                rect: Rect::new(24, y, DISPLAY_WIDTH - 48, ROW_H),
+                rect: Rect::new(lay.margin / 2, y, lay.w - lay.margin, lay.row_h),
                 action: UiAction::NavJump(e.page),
             });
         }
-        let pages = list_pages(v.outline.len(), CONTENTS_ROWS);
-        self.draw_nav_footer(v.contents_page, pages, "TAP A LINE TO GO THERE");
+        let pages = list_pages(v.outline.len(), lay.contents_rows);
+        self.draw_nav_footer(lay, v.contents_page, pages, "TAP A LINE TO GO THERE");
     }
 
-    fn draw_nav_search(&mut self, v: &NavView) {
-        self.canvas.stroke_rect(SEARCH_BOX, 3, 18);
+    fn draw_nav_search(&mut self, lay: &NavLayout, v: &NavView) {
+        let search_box = lay.search_box;
+        self.canvas.stroke_rect(search_box, 3, 18);
         if v.strokes.is_empty() {
             let hint = "Write a word or phrase here";
-            let w = self.text.measure_width(hint, 30.0, FontStyle::SerifItalic);
+            let h_sz = if lay.compact { 25.0 } else { 30.0 };
+            let w = self.text.measure_width(hint, h_sz, FontStyle::SerifItalic);
             self.text.draw_text(
                 &mut self.canvas,
-                (SEARCH_BOX.x as f32 + (SEARCH_BOX.w as f32 - w) * 0.5).round() as i32,
-                (SEARCH_BOX.y + SEARCH_BOX.h / 2 - 18) as i32,
+                (search_box.x as f32 + (search_box.w as f32 - w) * 0.5).round() as i32,
+                (search_box.y + search_box.h / 2 - 16) as i32,
                 hint,
-                30.0,
+                h_sz,
                 165,
                 FontStyle::SerifItalic,
                 None,
             );
         }
         for s in &v.strokes {
-            replay_stroke(&mut self.canvas, s, Some(SEARCH_BOX));
+            replay_stroke(&mut self.canvas, s, Some(search_box));
         }
 
-        let row_y = SEARCH_BOX.bottom() + 20;
+        let row_y = search_box.bottom() + 20;
+        let run_w = if lay.compact { 184 } else { 220 };
+        let clr_w = if lay.compact { 144 } else { 170 };
+        let btn_h = if lay.compact { 56 } else { 64 };
         self.draw_swiss_pill_opt(
-            Rect::new(40, row_y, 220, 64),
+            Rect::new(lay.margin, row_y, run_w, btn_h),
             if v.busy { "SEARCHING" } else { "SEARCH" },
             true,
             UiAction::NavSearchRun,
             true,
         );
         self.draw_swiss_pill_opt(
-            Rect::new(276, row_y, 170, 64),
+            Rect::new(lay.margin + run_w + 16, row_y, clr_w, btn_h),
             "CLEAR",
             false,
             UiAction::NavSearchClear,
@@ -662,18 +769,20 @@ impl App {
         } else {
             "Tap SEARCH when you have written your query.".into()
         };
+        let status_x = lay.margin + run_w + 16 + clr_w + 20;
+        let st_sz = if lay.compact { 21.0 } else { 25.0 };
         let status = self.text.fit_text(
             &status,
-            25.0,
+            st_sz,
             FontStyle::Serif,
-            (DISPLAY_WIDTH - 40 - 476) as f32,
+            lay.w.saturating_sub(lay.margin + status_x) as f32,
         );
         self.text.draw_text(
             &mut self.canvas,
-            476,
-            (row_y + 18) as i32,
+            status_x as i32,
+            (row_y + 16) as i32,
             &status,
-            25.0,
+            st_sz,
             30,
             FontStyle::Serif,
             None,
@@ -683,108 +792,126 @@ impl App {
             return;
         };
         self.canvas
-            .draw_hline(0, RESULTS_TOP - 12, DISPLAY_WIDTH, 2, 18);
-        let start = v.results_page * RESULT_ROWS;
-        let text_x = 176u32;
-        let text_w = (DISPLAY_WIDTH - 40 - text_x) as f32;
-        for (i, hit) in res.hits.iter().enumerate().skip(start).take(RESULT_ROWS) {
-            let y = RESULTS_TOP + (i - start) as u32 * HIT_H;
+            .draw_hline(0, lay.results_top - 12, lay.w, 2, 18);
+        let start = v.results_page * lay.result_rows;
+        let text_x = lay.margin + if lay.compact { 100 } else { 136 };
+        let text_w = lay.w.saturating_sub(lay.margin + text_x) as f32;
+        for (i, hit) in res
+            .hits
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(lay.result_rows)
+        {
+            let y = lay.results_top + (i - start) as u32 * lay.hit_h;
             let pg = format!("p.{}", hit.page + 1);
             self.text.draw_text(
                 &mut self.canvas,
-                40,
+                lay.margin as i32,
                 (y + 14) as i32,
                 &pg,
-                26.0,
+                if lay.compact { 22.0 } else { 26.0 },
                 10,
                 FontStyle::Mono,
                 None,
             );
             if !hit.section.is_empty() {
-                let sec = self
-                    .text
-                    .fit_text(&hit.section, 19.0, FontStyle::SansBold, text_w);
+                let sec = self.text.fit_text(
+                    &hit.section,
+                    if lay.compact { 17.0 } else { 19.0 },
+                    FontStyle::SansBold,
+                    text_w,
+                );
                 self.text.draw_text(
                     &mut self.canvas,
                     text_x as i32,
                     (y + 10) as i32,
                     &sec,
-                    19.0,
+                    if lay.compact { 17.0 } else { 19.0 },
                     95,
                     FontStyle::SansBold,
                     None,
                 );
             }
+            let snip_sz = if lay.compact { 20.0 } else { 23.0 };
             let mut lines = self
                 .text
-                .wrap_text(&hit.snippet, 23.0, FontStyle::Serif, text_w);
+                .wrap_text(&hit.snippet, snip_sz, FontStyle::Serif, text_w);
             if lines.len() > 2 {
                 lines.truncate(2);
                 let last = format!("{} …", lines[1].trim_end_matches(" …"));
-                lines[1] = self.text.fit_text(&last, 23.0, FontStyle::Serif, text_w);
+                lines[1] = self.text.fit_text(&last, snip_sz, FontStyle::Serif, text_w);
             }
             for (k, line) in lines.iter().enumerate() {
                 self.text.draw_text(
                     &mut self.canvas,
                     text_x as i32,
-                    (y + 38 + k as u32 * 33) as i32,
+                    (y + 36 + k as u32 * if lay.compact { 29 } else { 33 }) as i32,
                     line,
-                    23.0,
+                    snip_sz,
                     20,
                     FontStyle::Serif,
                     None,
                 );
             }
-            self.canvas
-                .draw_hline(40, y + HIT_H - 2, DISPLAY_WIDTH - 80, 1, 215);
+            self.canvas.draw_hline(
+                lay.margin,
+                y + lay.hit_h - 2,
+                lay.w - 2 * lay.margin,
+                1,
+                215,
+            );
             self.buttons.push(UiButton {
-                rect: Rect::new(24, y, DISPLAY_WIDTH - 48, HIT_H),
+                rect: Rect::new(lay.margin / 2, y, lay.w - lay.margin, lay.hit_h),
                 action: UiAction::NavJump(hit.page),
             });
         }
-        let pages = list_pages(res.hits.len(), RESULT_ROWS);
-        self.draw_nav_footer(v.results_page, pages, "TAP A RESULT TO GO THERE");
+        let pages = list_pages(res.hits.len(), lay.result_rows);
+        self.draw_nav_footer(lay, v.results_page, pages, "TAP A RESULT TO GO THERE");
     }
 
-    fn draw_nav_goto(&mut self, v: &NavView) {
-        let display = Rect::new(PAD_X, 150, 3 * KEY_W + 2 * KEY_GAP, 130);
+    fn draw_nav_goto(&mut self, lay: &NavLayout, v: &NavView) {
+        let wide = 3 * lay.key_w + 2 * lay.key_gap;
+        let disp_y = if lay.compact { 120 } else { 150 };
+        let disp_h = if lay.compact { 98 } else { 130 };
+        let display = Rect::new(lay.pad_x, disp_y, wide, disp_h);
         self.canvas.stroke_rect(display, 3, 18);
         if v.page_input.is_empty() {
             let hint = "Page number";
-            let w = self.text.measure_width(hint, 34.0, FontStyle::SerifItalic);
+            let h_sz = if lay.compact { 28.0 } else { 34.0 };
+            let w = self.text.measure_width(hint, h_sz, FontStyle::SerifItalic);
             self.text.draw_text(
                 &mut self.canvas,
                 (display.x as f32 + (display.w as f32 - w) * 0.5).round() as i32,
-                (display.y + 46) as i32,
+                (display.y + (disp_h - 34) / 2) as i32,
                 hint,
-                34.0,
+                h_sz,
                 165,
                 FontStyle::SerifItalic,
                 None,
             );
         } else {
-            let w = self
-                .text
-                .measure_width(&v.page_input, 64.0, FontStyle::Mono);
+            let sz = if lay.compact { 50.0 } else { 64.0 };
+            let w = self.text.measure_width(&v.page_input, sz, FontStyle::Mono);
             self.text.draw_text(
                 &mut self.canvas,
                 (display.x as f32 + (display.w as f32 - w) * 0.5).round() as i32,
-                (display.y + 30) as i32,
+                (display.y + (disp_h - sz as u32) / 2) as i32,
                 &v.page_input,
-                64.0,
+                sz,
                 10,
                 FontStyle::Mono,
                 None,
             );
         }
         let of = format!("of {}", v.page_count);
-        let w = self.text.measure_width(&of, 22.0, FontStyle::Mono);
+        let w = self.text.measure_width(&of, 20.0, FontStyle::Mono);
         self.text.draw_text(
             &mut self.canvas,
-            ((DISPLAY_WIDTH as f32 - w) * 0.5).round() as i32,
-            (display.bottom() + 12) as i32,
+            ((lay.w as f32 - w) * 0.5).round() as i32,
+            (display.bottom() + 10) as i32,
             &of,
-            22.0,
+            20.0,
             90,
             FontStyle::Mono,
             None,
@@ -807,15 +934,20 @@ impl App {
         for (i, (label, action)) in keys.into_iter().enumerate() {
             let (col, row) = ((i % 3) as u32, (i / 3) as u32);
             let r = Rect::new(
-                PAD_X + col * (KEY_W + KEY_GAP),
-                PAD_Y + row * (KEY_H + KEY_GAP),
-                KEY_W,
-                KEY_H,
+                lay.pad_x + col * (lay.key_w + lay.key_gap),
+                lay.pad_y + row * (lay.key_h + lay.key_gap),
+                lay.key_w,
+                lay.key_h,
             );
             let dark = label == "GO";
             self.canvas.fill_rect(r, if dark { 18 } else { 255 });
             self.canvas.stroke_rect(r, 3, 18);
-            let size = if label.len() > 1 { 34.0 } else { 52.0 };
+            let size = match (label.len() > 1, lay.compact) {
+                (true, true) => 28.0,
+                (true, false) => 34.0,
+                (false, true) => 42.0,
+                (false, false) => 52.0,
+            };
             let w = self.text.measure_width(label, size, FontStyle::Mono);
             self.text.draw_text(
                 &mut self.canvas,
@@ -830,18 +962,18 @@ impl App {
             self.buttons.push(UiButton { rect: r, action });
         }
 
-        let wide = 3 * KEY_W + 2 * KEY_GAP;
-        let half = (wide - KEY_GAP) / 2;
-        let y = PAD_Y + 4 * (KEY_H + KEY_GAP) + 16;
+        let half = (wide - lay.key_gap) / 2;
+        let y = lay.pad_y + 4 * (lay.key_h + lay.key_gap) + 12;
+        let pill_h = if lay.compact { 60 } else { 72 };
         self.draw_swiss_pill_opt(
-            Rect::new(PAD_X, y, half, 72),
+            Rect::new(lay.pad_x, y, half, pill_h),
             "FIRST PAGE",
             false,
             UiAction::NavJump(0),
             true,
         );
         self.draw_swiss_pill_opt(
-            Rect::new(PAD_X + half + KEY_GAP, y, half, 72),
+            Rect::new(lay.pad_x + half + lay.key_gap, y, half, pill_h),
             "LAST PAGE",
             false,
             UiAction::NavJump(v.page_count - 1),
@@ -849,7 +981,7 @@ impl App {
         );
         if let Some(origin) = v.jump_origin.filter(|o| *o != v.page_idx) {
             self.draw_swiss_pill_opt(
-                Rect::new(PAD_X, y + 96, wide, 72),
+                Rect::new(lay.pad_x, y + pill_h + 18, wide, pill_h),
                 &format!("BACK TO PAGE {}", origin + 1),
                 true,
                 UiAction::NavReturn,
@@ -857,19 +989,21 @@ impl App {
             );
         }
         self.draw_centered_note(
+            lay,
             "Tip: tap the page counter at the top of any page to come here.",
-            y + 210,
+            (y + pill_h * 2 + 42).min(lay.h.saturating_sub(48)),
         );
     }
 
-    fn draw_centered_note(&mut self, note: &str, y: u32) {
-        let w = self.text.measure_width(note, 24.0, FontStyle::SerifItalic);
+    fn draw_centered_note(&mut self, lay: &NavLayout, note: &str, y: u32) {
+        let sz = if lay.compact { 20.0 } else { 24.0 };
+        let w = self.text.measure_width(note, sz, FontStyle::SerifItalic);
         self.text.draw_text(
             &mut self.canvas,
-            ((DISPLAY_WIDTH as f32 - w) * 0.5).round() as i32,
+            ((lay.w as f32 - w) * 0.5).round() as i32,
             y as i32,
             note,
-            24.0,
+            sz,
             110,
             FontStyle::SerifItalic,
             None,
@@ -920,8 +1054,8 @@ mod tests {
                 .enumerate()
                 .map(|(i, blocks)| PageMeta {
                     index: i,
-                    width: DISPLAY_WIDTH,
-                    height: DISPLAY_HEIGHT,
+                    width: DeviceProfile::RM1.width,
+                    height: DeviceProfile::RM1.height,
                     margin_divider_x: 956,
                     blocks,
                 })
@@ -966,20 +1100,60 @@ mod tests {
 
     #[test]
     fn lists_open_at_the_current_section_and_turn_within_bounds() {
+        let profile = DeviceProfile::RM1;
+        let lay = NavLayout::for_profile(profile);
         let pages: Vec<Vec<BlockAnchor>> = (0..60)
             .map(|p| vec![heading(p, 2, &format!("S{p}"))])
             .collect();
         let m = manifest(pages);
-        let mut nav = NavState::new(&m, 50, NavTab::Contents);
-        assert_eq!(nav.contents_page, 50 / CONTENTS_ROWS);
-        let last = list_pages(60, CONTENTS_ROWS) - 1;
-        while nav.turn_list(1) {}
+        let mut nav = NavState::new(&m, 50, NavTab::Contents, profile);
+        assert_eq!(nav.contents_page, 50 / lay.contents_rows);
+        let last = list_pages(60, lay.contents_rows) - 1;
+        while nav.turn_list(1, profile) {}
         assert_eq!(nav.contents_page, last);
-        assert!(!nav.turn_list(1));
-        while nav.turn_list(-1) {}
+        assert!(!nav.turn_list(1, profile));
+        while nav.turn_list(-1, profile) {}
         assert_eq!(nav.contents_page, 0);
         nav.tab = NavTab::GoTo;
-        assert!(!nav.turn_list(1));
+        assert!(!nav.turn_list(1, profile));
+    }
+
+    #[test]
+    fn nav_layouts_fit_both_rm1_and_pw3_without_button_overlap() {
+        for profile in [DeviceProfile::RM1, DeviceProfile::KINDLE_PW3] {
+            let client = DaemonClient::new("http://127.0.0.1:9", None);
+            let mut app = App::new_with_profile(client, profile);
+            let pages: Vec<Vec<BlockAnchor>> = (0..12)
+                .map(|p| vec![heading(p, 2, &format!("Section {p}"))])
+                .collect();
+            let mut r = ReaderState::new_for_test(manifest(pages), profile);
+            for tab in [NavTab::Contents, NavTab::Search, NavTab::GoTo] {
+                r.nav = Some(Box::new(NavState::new(&r.manifest, 0, tab, profile)));
+                app.screen = Screen::Reader(Box::new(r));
+                app.render_screen(Some(90));
+                for (i, btn_i) in app.buttons.iter().enumerate() {
+                    let b_i = btn_i.rect;
+                    assert!(
+                        b_i.right() <= profile.width && b_i.bottom() <= profile.height,
+                        "tab {tab:?} button {i} out of bounds on {:?}: {b_i:?}",
+                        profile.id
+                    );
+                    for (j, btn_j) in app.buttons.iter().enumerate().skip(i + 1) {
+                        assert!(
+                            !b_i.intersects(&btn_j.rect),
+                            "tab {tab:?} buttons {i} and {j} overlap on {:?}: {b_i:?} vs {:?}",
+                            profile.id,
+                            btn_j.rect
+                        );
+                    }
+                }
+                let Screen::Reader(extracted) = std::mem::replace(&mut app.screen, Screen::Inbox)
+                else {
+                    unreachable!();
+                };
+                r = *extracted;
+            }
+        }
     }
 
     // ------------------------------------------------------------------ end to end
@@ -991,7 +1165,11 @@ mod tests {
 
     fn shot(app: &App, dir: &std::path::Path, name: &str) {
         let f = std::fs::File::create(dir.join(format!("{name}.png"))).unwrap();
-        let mut enc = png::Encoder::new(std::io::BufWriter::new(f), DISPLAY_WIDTH, DISPLAY_HEIGHT);
+        let mut enc = png::Encoder::new(
+            std::io::BufWriter::new(f),
+            app.profile.width,
+            app.profile.height,
+        );
         enc.set_color(png::ColorType::Grayscale);
         enc.set_depth(png::BitDepth::Eight);
         enc.write_header()
@@ -1027,7 +1205,8 @@ mod tests {
 
     /// Block capitals drawn with the pen: T, T, L.
     fn write_ttl(app: &mut App, backend: &mut kainote_hal::headless::HeadlessBackend) {
-        let (bx, by) = (SEARCH_BOX.x as f32 + 420.0, SEARCH_BOX.y as f32 + 70.0);
+        let search_box = NavLayout::for_profile(app.profile).search_box;
+        let (bx, by) = (search_box.x as f32 + 420.0, search_box.y as f32 + 70.0);
         let h = 150.0;
         let strokes: Vec<Vec<(f32, f32)>> = vec![
             vec![(bx, by), (bx + 110.0, by)],
