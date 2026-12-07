@@ -209,6 +209,7 @@ struct HttpRequestHead {
     raw_target_path_and_query: String,
     path: String,
     wait_cli: bool,
+    device: Option<kainote_protocol::DeviceId>,
     headers: HashMap<String, String>,
 }
 
@@ -216,6 +217,7 @@ struct HttpRequest {
     method: String,
     path: String,
     wait_cli: bool,
+    device: Option<kainote_protocol::DeviceId>,
     body: Vec<u8>,
 }
 
@@ -269,6 +271,10 @@ fn read_request_head<R: BufRead>(reader: &mut R) -> Result<ReadHeadOutcome> {
         .unwrap_or((raw_target_path_and_query.as_str(), ""));
     let path = if raw_path.is_empty() { "/" } else { raw_path }.to_string();
     let wait_cli = query.split('&').any(|kv| kv == "wait=1");
+    let device = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("device="))
+        .and_then(kainote_protocol::DeviceId::from_str_id);
 
     let mut headers = HashMap::new();
     let mut line_count = 0usize;
@@ -305,6 +311,7 @@ fn read_request_head<R: BufRead>(reader: &mut R) -> Result<ReadHeadOutcome> {
         raw_target_path_and_query,
         path,
         wait_cli,
+        device,
         headers,
     }))
 }
@@ -559,6 +566,7 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
         method: head.method,
         path: head.path,
         wait_cli: head.wait_cli,
+        device: head.device,
         body,
     };
 
@@ -576,7 +584,7 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
 
     match (req.method.as_str(), segments.as_slice()) {
         ("GET", ["docs"]) => {
-            let docs = store.list_docs()?;
+            let docs = store.list_docs_for(req.device)?;
             write_json(&mut stream, 200, &docs)
         }
         ("POST", ["docs"]) => {
@@ -610,7 +618,7 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                 }),
             )
         }
-        ("GET", ["docs", id, "manifest"]) => match store.load_manifest(id) {
+        ("GET", ["docs", id, "manifest"]) => match store.load_manifest_for(id, req.device) {
             Ok(m) => write_json(&mut stream, 200, &m),
             Err(e) => write_json(
                 &mut stream,
@@ -626,7 +634,7 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                     &serde_json::json!({ "error": "invalid page number" }),
                 );
             };
-            match store.load_page_rle(id, page) {
+            match store.load_page_rle_for(id, page, req.device) {
                 Ok(bytes) => {
                     write_response(&mut stream, 200, "OK", "application/octet-stream", &bytes)
                 }
@@ -645,7 +653,7 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                     &serde_json::json!({ "error": "invalid page number" }),
                 );
             };
-            match store.load_page_png(id, page) {
+            match store.load_page_png_for(id, page, req.device) {
                 Ok(bytes) => write_response(&mut stream, 200, "OK", "image/png", &bytes),
                 Err(e) => write_json(
                     &mut stream,
@@ -808,7 +816,8 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                     }
                 }
             };
-            match store.search_doc(id, &query) {
+            let search_device = body.device.or(req.device);
+            match store.search_doc_for(id, &query, search_device) {
                 Ok(resp) => {
                     println!(
                         "[search] id={id} \"{}\" -> {} match(es)",
@@ -1030,7 +1039,11 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
             let disabled = AppConfig::load_or_create(store.root())
                 .map(|c| c.extensions.disabled)
                 .unwrap_or_else(|_| cfg.extensions.disabled.clone());
-            match state.extensions.open(id, &disabled) {
+            let profile = req
+                .device
+                .unwrap_or(kainote_protocol::DeviceId::Rm1)
+                .profile();
+            match state.extensions.open_for(id, &disabled, profile) {
                 Ok(resp) => write_json(&mut stream, 200, &resp),
                 Err(e) => write_json(
                     &mut stream,
@@ -1061,7 +1074,15 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
             let disabled = AppConfig::load_or_create(store.root())
                 .map(|c| c.extensions.disabled)
                 .unwrap_or_else(|_| cfg.extensions.disabled.clone());
-            match state.extensions.ink(id, payload.strokes, &disabled) {
+            let profile = payload
+                .device
+                .or(req.device)
+                .unwrap_or(kainote_protocol::DeviceId::Rm1)
+                .profile();
+            match state
+                .extensions
+                .ink_for(id, payload.strokes, &disabled, profile)
+            {
                 Ok(resp) => write_json(&mut stream, 200, &resp),
                 Err(e) => write_json(
                     &mut stream,
@@ -1074,7 +1095,11 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
             let disabled = AppConfig::load_or_create(store.root())
                 .map(|c| c.extensions.disabled)
                 .unwrap_or_else(|_| cfg.extensions.disabled.clone());
-            match state.extensions.reset(id, &disabled) {
+            let profile = req
+                .device
+                .unwrap_or(kainote_protocol::DeviceId::Rm1)
+                .profile();
+            match state.extensions.reset_for(id, &disabled, profile) {
                 Ok(resp) => write_json(&mut stream, 200, &resp),
                 Err(e) => write_json(
                     &mut stream,
@@ -1245,6 +1270,7 @@ mod tests {
             }],
             all_page_strokes: Vec::new(),
             existing_replies: Vec::new(),
+            device: None,
         })
         .unwrap();
 
@@ -1542,6 +1568,7 @@ mod tests {
                 timestamp_ms: 1,
                 author_is_ai: false,
             }],
+            device: None,
         })
         .unwrap();
         let (code, body) = send_raw_http(
@@ -1575,7 +1602,61 @@ mod tests {
         );
         assert_eq!(code, 404);
 
+        // `?device=pw3` passes 1072x1448 dimensions cleanly in isolated extension session
+        let (code, body) = send_raw_http(
+            &state,
+            "POST",
+            "/apps/echo-extension/open?device=pw3",
+            &[("Authorization", &auth_hdr)],
+            b"",
+        );
+        assert_eq!(code, 200);
+        let pw3_open: kainote_protocol::AppSessionResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(pw3_open.status, "ready:0");
+
         // Best-effort cleanup of temporary test directory.
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn http_device_query_param_serves_pw3_manifest_and_hmac_verifies() {
+        let tmp = std::env::temp_dir().join(format!("kainote_http_pw3_{}", Uuid::new_v4()));
+        let store = Arc::new(Store::open(tmp.clone()).unwrap());
+        let mut cfg = AppConfig::default();
+        let secret = "kainote_pw3_hmac_secret".to_string();
+        cfg.auth_token = Some(secret.clone());
+        let doc = store
+            .push_doc(PushDocRequest {
+                title: "PW3 HTTP Doc".into(),
+                category: DocCategory::Reading,
+                source: None,
+                kind: DocKind::Markdown,
+                content: "Paragraph for PW3 layout testing.".into(),
+                source_path: None,
+                source_url: None,
+                author: None,
+            })
+            .unwrap();
+        let state = ServerState::new(store, cfg);
+        let now = Utc::now().timestamp();
+
+        let target = format!("/docs/{}/manifest?device=pw3", doc.id);
+        let sig = sign_request(&secret, now, "GET", &target, b"");
+        let (code, body) = send_raw_http(
+            &state,
+            "GET",
+            &target,
+            &[
+                (HEADER_TIMESTAMP, &now.to_string()),
+                (HEADER_SIGNATURE, &sig),
+            ],
+            b"",
+        );
+        assert_eq!(code, 200);
+        let manifest: kainote_protocol::DocManifest = serde_json::from_str(&body).unwrap();
+        assert_eq!(manifest.pages[0].width, 1072);
+        assert_eq!(manifest.pages[0].height, 1448);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

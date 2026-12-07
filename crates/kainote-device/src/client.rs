@@ -8,13 +8,13 @@ use anyhow::{bail, Context, Result};
 use kainote_protocol::auth::{sign_request, HEADER_SIGNATURE, HEADER_TIMESTAMP};
 use kainote_protocol::{
     AppInkRequest, AppInkResponse, AppSessionResponse, AppSummary, ArchiveDocRequest,
-    AskInlineRequest, AskInlineResponse, AutosaveRequest, DocCategory, DocKind, DocManifest,
-    DocSearchRequest, DocSearchResponse, DocSummary, HealthResponse, InlineReply, PushDocRequest,
-    PushDocResponse, ReadingPositionRequest, ReviewExport, ReviewSubmission, SketchAskRequest,
-    SketchAskResponse, SketchTaskStatus, Stroke, DISPLAY_HEIGHT, DISPLAY_WIDTH,
+    AskInlineRequest, AskInlineResponse, AutosaveRequest, DeviceId, DeviceProfile, DocCategory,
+    DocKind, DocManifest, DocSearchRequest, DocSearchResponse, DocSummary, HealthResponse,
+    InlineReply, PushDocRequest, PushDocResponse, ReadingPositionRequest, ReviewExport,
+    ReviewSubmission, SketchAskRequest, SketchAskResponse, SketchTaskStatus, Stroke,
 };
 
-const CACHE_DIR_PATH: &str = "/tmp/kainote_pages";
+const DEFAULT_CACHE_DIR_PATH: &str = "/tmp/kainote_pages";
 const CACHE_MAX_BYTES: u64 = 24 * 1024 * 1024;
 const CACHE_TARGET_BYTES: u64 = 18 * 1024 * 1024;
 const MAX_RESPONSE_BODY_BYTES: u64 = 32 * 1024 * 1024;
@@ -22,6 +22,8 @@ const MAX_RESPONSE_BODY_BYTES: u64 = 32 * 1024 * 1024;
 struct ClientInner {
     endpoints: Vec<String>,
     token: Option<String>,
+    profile: DeviceProfile,
+    cache_dir: PathBuf,
     agent: ureq::Agent,
     probe_agent: ureq::Agent,
     active_idx: AtomicUsize,
@@ -32,14 +34,23 @@ struct ClientInner {
 /// Pure-Rust HTTP/1.1 + rustls HTTPS Keep-Alive client for `kainote-daemon` with:
 /// - Multi-endpoint USB -> Wi-Fi -> Cloud automatic failover
 /// - HMAC-SHA256 request signing + automatic `/health` server clock-skew resync
-/// - Bounded 24 MB `/tmp/kainote_pages` LRU page & manifest cache
+/// - Bounded 24 MB LRU page & manifest cache
 #[derive(Clone)]
 pub struct DaemonClient {
     inner: Arc<ClientInner>,
 }
 
 impl DaemonClient {
+    #[cfg(test)]
     pub fn new(servers_csv: &str, token: Option<String>) -> Self {
+        Self::new_with_profile(servers_csv, token, DeviceProfile::RM1)
+    }
+
+    pub fn new_with_profile(
+        servers_csv: &str,
+        token: Option<String>,
+        profile: DeviceProfile,
+    ) -> Self {
         let endpoints = normalize_endpoints(servers_csv);
         let connect_ms = if endpoints.len() > 1 { 1500 } else { 2500 };
 
@@ -65,16 +76,45 @@ impl DaemonClient {
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
 
+        let cache_dir = std::env::var("KAINOTE_CACHE_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CACHE_DIR_PATH));
+
         Self {
             inner: Arc::new(ClientInner {
                 endpoints,
                 token,
+                profile,
+                cache_dir,
                 agent,
                 probe_agent,
                 active_idx: AtomicUsize::new(0),
                 clock_offset_secs: AtomicI64::new(0),
                 clock_synced: AtomicBool::new(false),
             }),
+        }
+    }
+
+    pub fn profile(&self) -> DeviceProfile {
+        self.inner.profile
+    }
+
+    fn device_query(&self) -> String {
+        if self.inner.profile.id == DeviceId::Rm1 {
+            String::new()
+        } else {
+            format!("?device={}", self.inner.profile.id.as_str())
+        }
+    }
+
+    fn cache_prefix(&self, doc_id: &str) -> String {
+        if self.inner.profile.id == DeviceId::Rm1 {
+            format!("{doc_id}_")
+        } else {
+            format!("{doc_id}_{}_", self.inner.profile.id.as_str())
         }
     }
 
@@ -293,7 +333,8 @@ impl DaemonClient {
     }
 
     pub fn list_docs(&self) -> Result<Vec<DocSummary>> {
-        let (status, body) = self.request("GET", "/docs", None, 15)?;
+        let q = self.device_query();
+        let (status, body) = self.request("GET", &format!("/docs{q}"), None, 15)?;
         if status != 200 {
             bail!("GET /docs returned HTTP {status}");
         }
@@ -312,14 +353,16 @@ impl DaemonClient {
     }
 
     pub fn get_manifest(&self, doc_id: &str) -> Result<DocManifest> {
-        let cache_dir = Path::new(CACHE_DIR_PATH);
-        let cache_file = cache_dir.join(format!("{doc_id}_manifest.json"));
+        let cache_dir = &self.inner.cache_dir;
+        let cache_file = cache_dir.join(format!("{}manifest.json", self.cache_prefix(doc_id)));
         if let Ok(raw) = std::fs::read(&cache_file) {
             if let Ok(manifest) = serde_json::from_slice::<DocManifest>(&raw) {
                 return Ok(manifest);
             }
         }
-        let (status, body) = self.request("GET", &format!("/docs/{doc_id}/manifest"), None, 15)?;
+        let q = self.device_query();
+        let (status, body) =
+            self.request("GET", &format!("/docs/{doc_id}/manifest{q}"), None, 15)?;
         if status != 200 {
             bail!("GET /docs/{doc_id}/manifest returned HTTP {status}");
         }
@@ -331,13 +374,13 @@ impl DaemonClient {
     }
 
     /// Ultra-fast page loader:
-    /// 1. Checks local disk RLE cache (`/tmp/kainote_pages/`) -> ~2ms decode, zero network.
+    /// 1. Checks local disk RLE cache -> ~2ms decode, zero network.
     /// 2. Fetches `/docs/:id/pages/:n/rle` (PackBits RLE -> ~2ms ARMv7 decode, 100x faster than PNG!).
     /// 3. Falls back to `/docs/:id/pages/:n` PNG if talking to an older daemon.
     pub fn get_page_gray(&self, doc_id: &str, page: usize) -> Result<Vec<u8>> {
-        let expected = (DISPLAY_WIDTH * DISPLAY_HEIGHT) as usize;
-        let cache_dir = Path::new(CACHE_DIR_PATH);
-        let cache_file = cache_dir.join(format!("{doc_id}_{page:03}.rle"));
+        let expected = self.inner.profile.expected_pixels();
+        let cache_dir = &self.inner.cache_dir;
+        let cache_file = cache_dir.join(format!("{}{page:03}.rle", self.cache_prefix(doc_id)));
 
         if let Ok(cached_rle) = std::fs::read(&cache_file) {
             if !cached_rle.is_empty() {
@@ -345,9 +388,13 @@ impl DaemonClient {
             }
         }
 
-        if let Ok((200, rle_bytes)) =
-            self.request("GET", &format!("/docs/{doc_id}/pages/{page}/rle"), None, 12)
-        {
+        let q = self.device_query();
+        if let Ok((200, rle_bytes)) = self.request(
+            "GET",
+            &format!("/docs/{doc_id}/pages/{page}/rle{q}"),
+            None,
+            12,
+        ) {
             if !rle_bytes.is_empty() {
                 let _ = std::fs::create_dir_all(cache_dir);
                 let _ = std::fs::write(&cache_file, &rle_bytes);
@@ -357,11 +404,11 @@ impl DaemonClient {
         }
 
         let (status, body) =
-            self.request("GET", &format!("/docs/{doc_id}/pages/{page}"), None, 15)?;
+            self.request("GET", &format!("/docs/{doc_id}/pages/{page}{q}"), None, 15)?;
         if status != 200 {
             bail!("GET /docs/{doc_id}/pages/{page} returned HTTP {status}");
         }
-        decode_page_png_to_gray(&body)
+        decode_page_png_to_gray(&body, self.inner.profile)
     }
 
     pub fn get_review(&self, doc_id: &str) -> Result<Option<ReviewSubmission>> {
@@ -527,7 +574,10 @@ impl DaemonClient {
                 String::from_utf8_lossy(&body)
             );
         }
-        let manifest_cache = Path::new(CACHE_DIR_PATH).join(format!("{doc_id}_manifest.json"));
+        let manifest_cache = self
+            .inner
+            .cache_dir
+            .join(format!("{}manifest.json", self.cache_prefix(doc_id)));
         let _ = std::fs::remove_file(manifest_cache);
         Ok(serde_json::from_slice(&body)?)
     }
@@ -537,7 +587,7 @@ impl DaemonClient {
         if status != 200 && status != 404 {
             bail!("DELETE /docs/{doc_id} returned HTTP {status}");
         }
-        remove_cached_doc_files(Path::new(CACHE_DIR_PATH), doc_id);
+        remove_cached_doc_files(&self.inner.cache_dir, doc_id);
         Ok(())
     }
 
@@ -575,7 +625,9 @@ impl DaemonClient {
     }
 
     pub fn open_app(&self, id: &str) -> Result<AppSessionResponse> {
-        let (status, body) = self.request("POST", &format!("/apps/{id}/open"), Some(b"{}"), 15)?;
+        let q = self.device_query();
+        let (status, body) =
+            self.request("POST", &format!("/apps/{id}/open{q}"), Some(b"{}"), 15)?;
         if status != 200 {
             bail!(
                 "POST /apps/{id}/open returned HTTP {status}: {}",
@@ -586,8 +638,10 @@ impl DaemonClient {
     }
 
     pub fn send_app_ink(&self, id: &str, strokes: &[Stroke]) -> Result<AppInkResponse> {
+        let device = (self.inner.profile.id != DeviceId::Rm1).then_some(self.inner.profile.id);
         let payload = serde_json::to_vec(&AppInkRequest {
             strokes: strokes.to_vec(),
+            device,
         })?;
         let (status, body) =
             self.request("POST", &format!("/apps/{id}/ink"), Some(&payload), 15)?;
@@ -601,7 +655,9 @@ impl DaemonClient {
     }
 
     pub fn reset_app(&self, id: &str) -> Result<AppSessionResponse> {
-        let (status, body) = self.request("POST", &format!("/apps/{id}/reset"), Some(b"{}"), 15)?;
+        let q = self.device_query();
+        let (status, body) =
+            self.request("POST", &format!("/apps/{id}/reset{q}"), Some(b"{}"), 15)?;
         if status != 200 {
             bail!(
                 "POST /apps/{id}/reset returned HTTP {status}: {}",
@@ -734,7 +790,7 @@ fn enforce_cache_budget(cache_dir: &Path, max_bytes: u64, target_bytes: u64) {
     }
 }
 
-fn decode_page_png_to_gray(bytes: &[u8]) -> Result<Vec<u8>> {
+fn decode_page_png_to_gray(bytes: &[u8], profile: DeviceProfile) -> Result<Vec<u8>> {
     let decoder = png::Decoder::new(Cursor::new(bytes));
     let mut reader = decoder.read_info().context("page png decode failed")?;
     let mut buf = vec![0; reader.output_buffer_size()];
@@ -754,9 +810,9 @@ fn decode_page_png_to_gray(bytes: &[u8]) -> Result<Vec<u8>> {
             .iter()
             .map(|c| ((c[0] as u16 + c[1] as u16 + c[2] as u16) / 3) as u8)
             .collect(),
-        _ => vec![255u8; (DISPLAY_WIDTH * DISPLAY_HEIGHT) as usize],
+        _ => vec![255u8; profile.expected_pixels()],
     };
-    let expected = (DISPLAY_WIDTH * DISPLAY_HEIGHT) as usize;
+    let expected = profile.expected_pixels();
     if gray.len() != expected {
         gray.resize(expected, 255);
     }

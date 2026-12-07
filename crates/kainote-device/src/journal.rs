@@ -321,6 +321,8 @@ fn default_journal_dir() -> PathBuf {
     {
         if Path::new("/home/root").exists() {
             PathBuf::from("/home/root/.kainote_journal")
+        } else if Path::new("/mnt/us").exists() {
+            PathBuf::from("/mnt/us/kainote/journal")
         } else {
             PathBuf::from("/var/tmp/kainote_journal")
         }

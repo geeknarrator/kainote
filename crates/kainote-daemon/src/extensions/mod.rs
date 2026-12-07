@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use kainote_protocol::auth::is_safe_id;
 use kainote_protocol::{
-    AppInkResponse, AppSessionResponse, AppSummary, Stroke, ToolKind, DISPLAY_HEIGHT, DISPLAY_WIDTH,
+    AppInkResponse, AppSessionResponse, AppSummary, DeviceId, DeviceProfile, Stroke, ToolKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,8 +24,10 @@ pub const MAX_EXTENSION_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_STDOUT_BYTES: usize = 1024 * 1024;
 pub const MAX_DRAW_PRIMITIVES: usize = 2_000;
 
-const PAGE_W: f32 = DISPLAY_WIDTH as f32;
-const PAGE_H: f32 = DISPLAY_HEIGHT as f32;
+#[cfg(test)]
+const PAGE_W: f32 = DeviceProfile::RM1.width as f32;
+#[cfg(test)]
+const PAGE_H: f32 = DeviceProfile::RM1.height as f32;
 const DEFAULT_STROKE_WIDTH: f32 = 4.0;
 const MAX_TEXT_CHARS: usize = 512;
 const MAX_POLYLINE_POINTS: usize = 512;
@@ -178,11 +180,17 @@ pub struct ExtensionResponse {
     pub status: String,
 }
 
+const SESSION_LAYOUT_VERSION: u8 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedAppSession {
     state: Value,
     strokes: Vec<Stroke>,
     status: String,
+    #[serde(default)]
+    virtual_rm1: bool,
+    #[serde(default)]
+    layout_version: u8,
 }
 
 enum InvokeOutcome {
@@ -191,6 +199,7 @@ enum InvokeOutcome {
         clear: bool,
         ai_strokes: Vec<Stroke>,
         status: String,
+        virtual_rm1: bool,
     },
     ExtensionError {
         status: String,
@@ -224,18 +233,26 @@ impl ExtensionRunner {
             .clone()
     }
 
-    fn session_path(&self, id: &str) -> PathBuf {
-        self.apps_dir.join(format!("{id}.json"))
+    fn session_key(id: &str, profile: DeviceProfile) -> String {
+        if matches!(profile.id, DeviceId::Rm1 | DeviceId::Rm2) {
+            id.to_string()
+        } else {
+            format!("{id}.{}", profile.id.as_str())
+        }
     }
 
-    fn load_session(&self, id: &str) -> Option<PersistedAppSession> {
-        let path = self.session_path(id);
+    fn session_path(&self, session_key: &str) -> PathBuf {
+        self.apps_dir.join(format!("{session_key}.json"))
+    }
+
+    fn load_session(&self, session_key: &str) -> Option<PersistedAppSession> {
+        let path = self.session_path(session_key);
         let bytes = fs::read(&path).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
 
-    fn save_session(&self, id: &str, session: &PersistedAppSession) -> Result<()> {
-        let path = self.session_path(id);
+    fn save_session(&self, session_key: &str, session: &PersistedAppSession) -> Result<()> {
+        let path = self.session_path(session_key);
         let json = serde_json::to_vec_pretty(session)?;
         atomic_write(&path, &json)
     }
@@ -301,18 +318,34 @@ impl ExtensionRunner {
         Ok(apps)
     }
 
-    /// Opens an extension session: returns persisted `{ strokes, status }` if `<data_dir>/apps/<id>.json`
-    /// already exists, otherwise runs `event = "open"` and persists the initial session.
+    /// Opens an extension session for the default reMarkable layout (`1404x1872`).
+    #[cfg(test)]
     pub fn open(&self, id: &str, disabled: &[String]) -> Result<AppSessionResponse> {
+        self.open_for(id, disabled, DeviceProfile::RM1)
+    }
+
+    /// Opens an extension session for a specific `DeviceProfile` (`<id>.json` or `<id>.pw3.json`).
+    pub fn open_for(
+        &self,
+        id: &str,
+        disabled: &[String],
+        profile: DeviceProfile,
+    ) -> Result<AppSessionResponse> {
         let (ext_dir, manifest, timeout) = self.resolve_enabled_extension(id, disabled)?;
-        let lock = self.app_lock(id);
+        let session_key = Self::session_key(id, profile);
+        let lock = self.app_lock(&session_key);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        if let Some(existing) = self.load_session(id) {
-            return Ok(AppSessionResponse {
-                strokes: existing.strokes,
-                status: existing.status,
-            });
+        if let Some(existing) = self.load_session(&session_key) {
+            let needs_reopen = (profile.width != DeviceProfile::RM1.width
+                || profile.height != DeviceProfile::RM1.height)
+                && existing.layout_version < SESSION_LAYOUT_VERSION;
+            if !needs_reopen {
+                return Ok(AppSessionResponse {
+                    strokes: existing.strokes,
+                    status: existing.status,
+                });
+            }
         }
 
         match invoke_extension(
@@ -322,19 +355,24 @@ impl ExtensionRunner {
             ExtensionEvent::Open,
             Value::Null,
             Vec::new(),
+            profile,
+            false,
         ) {
             InvokeOutcome::Success {
                 state,
                 ai_strokes,
                 status,
+                virtual_rm1,
                 ..
             } => {
                 let session = PersistedAppSession {
                     state,
                     strokes: ai_strokes.clone(),
                     status: status.clone(),
+                    virtual_rm1,
+                    layout_version: SESSION_LAYOUT_VERSION,
                 };
-                self.save_session(id, &session)?;
+                self.save_session(&session_key, &session)?;
                 Ok(AppSessionResponse {
                     strokes: ai_strokes,
                     status,
@@ -347,24 +385,41 @@ impl ExtensionRunner {
         }
     }
 
-    /// Sends new user strokes (`event = "ink"`) with the stored `state` to the extension and
-    /// atomically persists the updated session on success.
+    /// Sends new user strokes (`event = "ink"`) using default rM1 dimensions.
+    #[cfg(test)]
     pub fn ink(
         &self,
         id: &str,
         user_strokes: Vec<Stroke>,
         disabled: &[String],
     ) -> Result<AppInkResponse> {
+        self.ink_for(id, user_strokes, disabled, DeviceProfile::RM1)
+    }
+
+    /// Sends new user strokes (`event = "ink"`) for a specific `DeviceProfile`.
+    pub fn ink_for(
+        &self,
+        id: &str,
+        user_strokes: Vec<Stroke>,
+        disabled: &[String],
+        profile: DeviceProfile,
+    ) -> Result<AppInkResponse> {
         let (ext_dir, manifest, timeout) = self.resolve_enabled_extension(id, disabled)?;
-        let lock = self.app_lock(id);
+        let session_key = Self::session_key(id, profile);
+        let lock = self.app_lock(&session_key);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        let (prev_state, prev_strokes) = match self.load_session(id) {
-            Some(s) => (s.state, s.strokes),
-            None => (Value::Null, Vec::new()),
+        let (prev_state, prev_strokes, prev_virtual_rm1) = match self.load_session(&session_key) {
+            Some(s) => (s.state, s.strokes, s.virtual_rm1),
+            None => (Value::Null, Vec::new(), false),
         };
 
-        let req_ink = strokes_to_protocol_ink(&user_strokes);
+        let vp = if prev_virtual_rm1 {
+            VirtualViewport::for_profile(profile)
+        } else {
+            None
+        };
+        let req_ink = strokes_to_protocol_ink(&user_strokes, vp);
         match invoke_extension(
             &ext_dir,
             &manifest,
@@ -372,12 +427,15 @@ impl ExtensionRunner {
             ExtensionEvent::Ink,
             prev_state,
             req_ink,
+            profile,
+            prev_virtual_rm1,
         ) {
             InvokeOutcome::Success {
                 state,
                 clear,
                 ai_strokes,
                 status,
+                virtual_rm1,
             } => {
                 let next_strokes = if clear {
                     ai_strokes.clone()
@@ -391,8 +449,10 @@ impl ExtensionRunner {
                     state,
                     strokes: next_strokes,
                     status: status.clone(),
+                    virtual_rm1: prev_virtual_rm1 || virtual_rm1,
+                    layout_version: SESSION_LAYOUT_VERSION,
                 };
-                self.save_session(id, &session)?;
+                self.save_session(&session_key, &session)?;
                 Ok(AppInkResponse {
                     strokes_to_add: ai_strokes,
                     clear,
@@ -407,11 +467,22 @@ impl ExtensionRunner {
         }
     }
 
-    /// Resets an extension session (`event = "reset"`, `state = null`, `ink = []`) and replaces
-    /// `<data_dir>/apps/<id>.json` when the extension succeeds.
+    /// Resets an extension session using default rM1 dimensions.
+    #[cfg(test)]
     pub fn reset(&self, id: &str, disabled: &[String]) -> Result<AppSessionResponse> {
+        self.reset_for(id, disabled, DeviceProfile::RM1)
+    }
+
+    /// Resets an extension session for a specific `DeviceProfile`.
+    pub fn reset_for(
+        &self,
+        id: &str,
+        disabled: &[String],
+        profile: DeviceProfile,
+    ) -> Result<AppSessionResponse> {
         let (ext_dir, manifest, timeout) = self.resolve_enabled_extension(id, disabled)?;
-        let lock = self.app_lock(id);
+        let session_key = Self::session_key(id, profile);
+        let lock = self.app_lock(&session_key);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
         match invoke_extension(
@@ -421,26 +492,34 @@ impl ExtensionRunner {
             ExtensionEvent::Reset,
             Value::Null,
             Vec::new(),
+            profile,
+            false,
         ) {
             InvokeOutcome::Success {
                 state,
                 ai_strokes,
                 status,
+                virtual_rm1,
                 ..
             } => {
                 let session = PersistedAppSession {
                     state,
                     strokes: ai_strokes.clone(),
                     status: status.clone(),
+                    virtual_rm1,
+                    layout_version: SESSION_LAYOUT_VERSION,
                 };
-                self.save_session(id, &session)?;
+                self.save_session(&session_key, &session)?;
                 Ok(AppSessionResponse {
                     strokes: ai_strokes,
                     status,
                 })
             }
             InvokeOutcome::ExtensionError { status } => {
-                let preserved = self.load_session(id).map(|s| s.strokes).unwrap_or_default();
+                let preserved = self
+                    .load_session(&session_key)
+                    .map(|s| s.strokes)
+                    .unwrap_or_default();
                 Ok(AppSessionResponse {
                     strokes: preserved,
                     status,
@@ -454,16 +533,125 @@ fn is_disabled(id: &str, disabled: &[String]) -> bool {
     disabled.iter().any(|d| d.trim() == id)
 }
 
-fn strokes_to_protocol_ink(strokes: &[Stroke]) -> Vec<InkStroke> {
+/// Uniform aspect-preserving transform between rM1's `1404x1872` extension coordinate
+/// space (below the 64px top bar) and a smaller/different target device viewport.
+#[derive(Debug, Clone, Copy)]
+struct VirtualViewport {
+    scale: f64,
+    ox: f64,
+    oy: f64,
+}
+
+impl VirtualViewport {
+    const RM1_W: f64 = 1404.0;
+    const RM1_H: f64 = 1872.0;
+    const RM1_TOP: f64 = 64.0;
+
+    fn for_profile(profile: DeviceProfile) -> Option<Self> {
+        if profile.width == DeviceProfile::RM1.width && profile.height == DeviceProfile::RM1.height
+        {
+            return None;
+        }
+        let dst_w = profile.width as f64;
+        let dst_h = profile.height as f64;
+        let dst_top = if profile.is_compact() { 58.0 } else { 64.0 };
+        let src_h = Self::RM1_H - Self::RM1_TOP;
+        let avail_h = (dst_h - dst_top).max(1.0);
+        let scale = (dst_w / Self::RM1_W).min(avail_h / src_h);
+        let ox = (dst_w - Self::RM1_W * scale) * 0.5;
+        let oy = dst_top + (avail_h - src_h * scale) * 0.5;
+        Some(Self { scale, ox, oy })
+    }
+
+    fn fwd_x(self, x: f64) -> f64 {
+        self.ox + x * self.scale
+    }
+
+    fn fwd_y(self, y: f64) -> f64 {
+        self.oy + (y - Self::RM1_TOP) * self.scale
+    }
+
+    fn inv_pt(self, x: f32, y: f32) -> [f32; 2] {
+        [
+            ((x as f64 - self.ox) / self.scale) as f32,
+            (Self::RM1_TOP + (y as f64 - self.oy) / self.scale) as f32,
+        ]
+    }
+
+    fn scale_primitives(self, ops: &[DrawPrimitive]) -> Vec<DrawPrimitive> {
+        ops.iter()
+            .map(|op| match op {
+                DrawPrimitive::Line([x1, y1, x2, y2]) => DrawPrimitive::Line([
+                    self.fwd_x(*x1),
+                    self.fwd_y(*y1),
+                    self.fwd_x(*x2),
+                    self.fwd_y(*y2),
+                ]),
+                DrawPrimitive::Circle([cx, cy, r]) => {
+                    DrawPrimitive::Circle([self.fwd_x(*cx), self.fwd_y(*cy), r * self.scale])
+                }
+                DrawPrimitive::Rect([x, y, w, h]) => DrawPrimitive::Rect([
+                    self.fwd_x(*x),
+                    self.fwd_y(*y),
+                    w * self.scale,
+                    h * self.scale,
+                ]),
+                DrawPrimitive::Text(DrawText { x, y, size, value }) => {
+                    DrawPrimitive::Text(DrawText {
+                        x: self.fwd_x(*x),
+                        y: self.fwd_y(*y),
+                        size: size * self.scale,
+                        value: value.clone(),
+                    })
+                }
+                DrawPrimitive::Polyline(pts) => DrawPrimitive::Polyline(
+                    pts.iter()
+                        .map(|p| [self.fwd_x(p[0]), self.fwd_y(p[1])])
+                        .collect(),
+                ),
+                DrawPrimitive::Arrow([x1, y1, x2, y2]) => DrawPrimitive::Arrow([
+                    self.fwd_x(*x1),
+                    self.fwd_y(*y1),
+                    self.fwd_x(*x2),
+                    self.fwd_y(*y2),
+                ]),
+            })
+            .collect()
+    }
+}
+
+fn primitives_exceed_viewport(ops: &[DrawPrimitive], max_w: f64, max_h: f64) -> bool {
+    let lim_x = max_w + 2.0;
+    let lim_y = max_h + 2.0;
+    ops.iter().any(|op| match op {
+        DrawPrimitive::Line([x1, y1, x2, y2]) | DrawPrimitive::Arrow([x1, y1, x2, y2]) => {
+            *x1 > lim_x || *x2 > lim_x || *y1 > lim_y || *y2 > lim_y
+        }
+        DrawPrimitive::Circle([cx, cy, r]) => cx + r > lim_x || cy + r > lim_y,
+        DrawPrimitive::Rect([x, y, w, h]) => x + w > lim_x || y + h > lim_y,
+        DrawPrimitive::Text(DrawText { x, y, .. }) => *x > lim_x || *y > lim_y,
+        DrawPrimitive::Polyline(pts) => pts.iter().any(|p| p[0] > lim_x || p[1] > lim_y),
+    })
+}
+
+fn strokes_to_protocol_ink(strokes: &[Stroke], vp: Option<VirtualViewport>) -> Vec<InkStroke> {
     strokes
         .iter()
         .filter(|s| s.tool != ToolKind::Eraser && !s.points.is_empty())
         .map(|s| InkStroke {
-            points: s.points.iter().map(|p| [p.x, p.y]).collect(),
+            points: s
+                .points
+                .iter()
+                .map(|p| match vp {
+                    Some(v) => v.inv_pt(p.x, p.y),
+                    None => [p.x, p.y],
+                })
+                .collect(),
         })
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn invoke_extension(
     ext_dir: &Path,
     manifest: &ExtensionManifest,
@@ -471,14 +659,21 @@ fn invoke_extension(
     event: ExtensionEvent,
     state: Value,
     ink: Vec<InkStroke>,
+    profile: DeviceProfile,
+    force_virtual_rm1: bool,
 ) -> InvokeOutcome {
+    let (req_w, req_h) = if force_virtual_rm1 {
+        (DeviceProfile::RM1.width, DeviceProfile::RM1.height)
+    } else {
+        (profile.width, profile.height)
+    };
     let req = ExtensionRequest {
         v: PROTOCOL_VERSION,
         event,
         state,
         page: PageDimensions {
-            width: DISPLAY_WIDTH,
-            height: DISPLAY_HEIGHT,
+            width: req_w,
+            height: req_h,
         },
         ink,
     };
@@ -564,66 +759,89 @@ fn invoke_extension(
         return InvokeOutcome::ExtensionError { status };
     }
 
-    let ai_strokes = draw_primitives_to_strokes(&resp.draw);
+    let vp = VirtualViewport::for_profile(profile);
+    let virtual_rm1 = vp.is_some()
+        && (force_virtual_rm1
+            || primitives_exceed_viewport(&resp.draw, profile.width as f64, profile.height as f64));
+    let scaled_draw;
+    let draw_slice: &[DrawPrimitive] = if virtual_rm1 {
+        scaled_draw = vp.unwrap().scale_primitives(&resp.draw);
+        &scaled_draw
+    } else {
+        &resp.draw
+    };
+
+    let ai_strokes =
+        draw_primitives_to_strokes_for(draw_slice, profile.width as f32, profile.height as f32);
     InvokeOutcome::Success {
         state: resp.state,
         clear: resp.clear,
         ai_strokes,
         status: sanitize_status(&resp.status),
+        virtual_rm1,
     }
 }
 
-/// Converts Protocol v1 `draw` primitives into AI-authored `Stroke`s while clamping all
-/// input parameters and output stroke coordinates strictly within `(0.0..=1404.0, 0.0..=1872.0)`.
-pub fn draw_primitives_to_strokes(ops: &[DrawPrimitive]) -> Vec<Stroke> {
+pub fn draw_primitives_to_strokes_for(
+    ops: &[DrawPrimitive],
+    page_w: f32,
+    page_h: f32,
+) -> Vec<Stroke> {
+    let clamp_pt = |x: f32, y: f32| -> (f32, f32) {
+        (
+            if x.is_nan() {
+                0.0
+            } else {
+                x.clamp(0.0, page_w)
+            },
+            if y.is_nan() {
+                0.0
+            } else {
+                y.clamp(0.0, page_h)
+            },
+        )
+    };
     let mut out = Vec::with_capacity(ops.len());
     for op in ops {
         match op {
             DrawPrimitive::Line([x1, y1, x2, y2]) => {
                 out.push(line_mapped(
-                    clamp_x(*x1),
-                    clamp_y(*y1),
-                    clamp_x(*x2),
-                    clamp_y(*y2),
+                    clamp_dim(*x1, page_w),
+                    clamp_dim(*y1, page_h),
+                    clamp_dim(*x2, page_w),
+                    clamp_dim(*y2, page_h),
                     DEFAULT_STROKE_WIDTH,
-                    clamp_page_pt,
+                    clamp_pt,
                 ));
             }
             DrawPrimitive::Circle([cx, cy, r]) => {
                 let rad = if !r.is_finite() || *r < 0.0 {
                     0.0
                 } else {
-                    (*r).min(PAGE_H as f64) as f32
+                    (*r).min(page_h as f64) as f32
                 };
                 out.push(circle_mapped(
-                    clamp_x(*cx),
-                    clamp_y(*cy),
+                    clamp_dim(*cx, page_w),
+                    clamp_dim(*cy, page_h),
                     rad,
                     DEFAULT_STROKE_WIDTH,
-                    clamp_page_pt,
+                    clamp_pt,
                 ));
             }
             DrawPrimitive::Rect([x, y, w, h]) => {
-                let x0 = clamp_x(*x);
-                let y0 = clamp_y(*y);
-                let x1 = clamp_x(*x + *w);
-                let y1 = clamp_y(*y + *h);
+                let x0 = clamp_dim(*x, page_w);
+                let y0 = clamp_dim(*y, page_h);
+                let x1 = clamp_dim(*x + *w, page_w);
+                let y1 = clamp_dim(*y + *h, page_h);
                 let rx = x0.min(x1);
                 let ry = y0.min(y1);
                 let rw = (x1 - x0).abs();
                 let rh = (y1 - y0).abs();
-                out.push(rect_mapped(
-                    rx,
-                    ry,
-                    rw,
-                    rh,
-                    DEFAULT_STROKE_WIDTH,
-                    clamp_page_pt,
-                ));
+                out.push(rect_mapped(rx, ry, rw, rh, DEFAULT_STROKE_WIDTH, clamp_pt));
             }
             DrawPrimitive::Text(DrawText { x, y, size, value }) => {
-                let tx = clamp_x(*x);
-                let ty = clamp_y(*y);
+                let tx = clamp_dim(*x, page_w);
+                let ty = clamp_dim(*y, page_h);
                 let sz = if !size.is_finite() {
                     36.0
                 } else {
@@ -631,32 +849,32 @@ pub fn draw_primitives_to_strokes(ops: &[DrawPrimitive]) -> Vec<Stroke> {
                 };
                 let width = (sz * 0.11).clamp(2.2, 6.5);
                 let truncated: String = value.chars().take(MAX_TEXT_CHARS).collect();
-                out.extend(text_mapped(tx, ty, &truncated, sz, width, clamp_page_pt));
+                out.extend(text_mapped(tx, ty, &truncated, sz, width, clamp_pt));
             }
             DrawPrimitive::Polyline(pts) => {
                 if pts.len() >= 2 {
                     let clamped: Vec<(f32, f32)> = pts
                         .iter()
                         .take(MAX_POLYLINE_POINTS)
-                        .map(|p| (clamp_x(p[0]), clamp_y(p[1])))
+                        .map(|p| (clamp_dim(p[0], page_w), clamp_dim(p[1], page_h)))
                         .collect();
                     out.push(polyline_mapped(
                         &clamped,
                         false,
                         false,
                         DEFAULT_STROKE_WIDTH,
-                        clamp_page_pt,
+                        clamp_pt,
                     ));
                 }
             }
             DrawPrimitive::Arrow([x1, y1, x2, y2]) => {
                 out.extend(arrow_mapped(
-                    clamp_x(*x1),
-                    clamp_y(*y1),
-                    clamp_x(*x2),
-                    clamp_y(*y2),
+                    clamp_dim(*x1, page_w),
+                    clamp_dim(*y1, page_h),
+                    clamp_dim(*x2, page_w),
+                    clamp_dim(*y2, page_h),
                     DEFAULT_STROKE_WIDTH,
-                    clamp_page_pt,
+                    clamp_pt,
                 ));
             }
         }
@@ -664,46 +882,18 @@ pub fn draw_primitives_to_strokes(ops: &[DrawPrimitive]) -> Vec<Stroke> {
     out
 }
 
-fn clamp_x(v: f64) -> f32 {
+fn clamp_dim(v: f64, max_dim: f32) -> f32 {
     if v.is_nan() {
         0.0
     } else if !v.is_finite() {
         if v.is_sign_positive() {
-            PAGE_W
+            max_dim
         } else {
             0.0
         }
     } else {
-        v.clamp(0.0, PAGE_W as f64) as f32
+        v.clamp(0.0, max_dim as f64) as f32
     }
-}
-
-fn clamp_y(v: f64) -> f32 {
-    if v.is_nan() {
-        0.0
-    } else if !v.is_finite() {
-        if v.is_sign_positive() {
-            PAGE_H
-        } else {
-            0.0
-        }
-    } else {
-        v.clamp(0.0, PAGE_H as f64) as f32
-    }
-}
-
-fn clamp_page_pt(x: f32, y: f32) -> (f32, f32) {
-    let cx = if x.is_nan() {
-        0.0
-    } else {
-        x.clamp(0.0, PAGE_W)
-    };
-    let cy = if y.is_nan() {
-        0.0
-    } else {
-        y.clamp(0.0, PAGE_H)
-    };
-    (cx, cy)
 }
 
 fn stderr_tail(stderr: &[u8]) -> String {
@@ -1075,5 +1265,32 @@ mod tests {
         assert_eq!(env_check.status, "env:home=yes,path=yes,leak=none");
 
         let _ = fs::remove_dir_all(&apps_dir);
+    }
+
+    #[test]
+    fn virtual_viewport_scales_legacy_rm1_extensions_for_pw3() {
+        assert!(VirtualViewport::for_profile(DeviceProfile::RM1).is_none());
+        let vp = VirtualViewport::for_profile(DeviceProfile::KINDLE_PW3).unwrap();
+        let ops = vec![
+            DrawPrimitive::Rect([94.0, 290.0, 1216.0, 1216.0]),
+            DrawPrimitive::Circle([702.0, 900.0, 100.0]),
+        ];
+        assert!(primitives_exceed_viewport(
+            &ops,
+            DeviceProfile::KINDLE_PW3.width as f64,
+            DeviceProfile::KINDLE_PW3.height as f64
+        ));
+        let scaled = vp.scale_primitives(&ops);
+        assert!(!primitives_exceed_viewport(
+            &scaled,
+            DeviceProfile::KINDLE_PW3.width as f64,
+            DeviceProfile::KINDLE_PW3.height as f64
+        ));
+        // Round-trip inverse mapping for touch ink.
+        let fx = vp.fwd_x(702.0) as f32;
+        let fy = vp.fwd_y(900.0) as f32;
+        let [ix, iy] = vp.inv_pt(fx, fy);
+        assert!((ix - 702.0).abs() < 0.5, "ix={ix}");
+        assert!((iy - 900.0).abs() < 0.5, "iy={iy}");
     }
 }

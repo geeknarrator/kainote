@@ -8,6 +8,8 @@ license.workspace = true
 default = ["sim"]
 sim = ["dep:minifb"]
 rm1 = []
+pw3 = []
+eink = []
 
 [dependencies]
 anyhow.workspace = true

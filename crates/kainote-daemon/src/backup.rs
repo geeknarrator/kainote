@@ -718,6 +718,7 @@ mod tests {
                 created_at: "2026-12-01T19:00:00Z".into(),
             }],
             submitted_at: "2026-12-01T19:00:00Z".into(),
+            device: None,
         };
         atomic_write(
             &store.doc_dir(&sketch.id).join("review_submission.json"),

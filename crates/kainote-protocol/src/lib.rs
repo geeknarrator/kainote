@@ -3,7 +3,7 @@ pub mod rle;
 
 use serde::{Deserialize, Serialize};
 
-/// Native reMarkable 1 portrait display dimensions (10.3" 226 DPI Carta).
+/// Default reMarkable 1 portrait display dimensions (10.3" 226 DPI Carta).
 pub const DISPLAY_WIDTH: u32 = 1404;
 pub const DISPLAY_HEIGHT: u32 = 1872;
 
@@ -15,6 +15,144 @@ pub const PROTOCOL_VERSION: u32 = 2;
 
 /// X coordinate separating main document text from the right-hand handwritten note & reply margin.
 pub const MARGIN_DIVIDER_X: u32 = 956;
+
+/// Supported e-ink device families.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceId {
+    #[default]
+    Rm1,
+    Rm2,
+    #[serde(alias = "pw3", alias = "kindle-pw3")]
+    KindlePw3,
+}
+
+impl DeviceId {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DeviceId::Rm1 => "rm1",
+            DeviceId::Rm2 => "rm2",
+            DeviceId::KindlePw3 => "pw3",
+        }
+    }
+
+    pub fn from_str_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rm1" | "remarkable1" | "remarkable-1" => Some(DeviceId::Rm1),
+            "rm2" | "remarkable2" | "remarkable-2" => Some(DeviceId::Rm2),
+            "pw3" | "kindle_pw3" | "kindle-pw3" | "kindle" => Some(DeviceId::KindlePw3),
+            _ => None,
+        }
+    }
+
+    pub const fn profile(self) -> DeviceProfile {
+        DeviceProfile::for_id(self)
+    }
+}
+
+/// How documents use horizontal page width on a given screen size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarginLayout {
+    /// 10.3" page with generous editorial margins and room for margin annotations.
+    WideWithMargin,
+    /// 6" compact screen using full width with narrow gutters to maximize reading measure.
+    CompactFullWidth,
+}
+
+/// Hardware dimensions and capabilities for a target e-ink device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceProfile {
+    pub id: DeviceId,
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u16,
+    pub has_emr_stylus: bool,
+    pub has_frontlight: bool,
+    pub has_physical_nav_buttons: bool,
+    pub has_power_button: bool,
+    pub margin_layout: MarginLayout,
+    pub margin_divider_x: u32,
+}
+
+impl Default for DeviceProfile {
+    fn default() -> Self {
+        Self::RM1
+    }
+}
+
+impl DeviceProfile {
+    pub const RM1: Self = Self {
+        id: DeviceId::Rm1,
+        width: DISPLAY_WIDTH,
+        height: DISPLAY_HEIGHT,
+        dpi: 226,
+        has_emr_stylus: true,
+        has_frontlight: false,
+        has_physical_nav_buttons: true,
+        has_power_button: true,
+        margin_layout: MarginLayout::WideWithMargin,
+        margin_divider_x: MARGIN_DIVIDER_X,
+    };
+
+    pub const RM2: Self = Self {
+        id: DeviceId::Rm2,
+        width: DISPLAY_WIDTH,
+        height: DISPLAY_HEIGHT,
+        dpi: 226,
+        has_emr_stylus: true,
+        has_frontlight: false,
+        has_physical_nav_buttons: false,
+        has_power_button: true,
+        margin_layout: MarginLayout::WideWithMargin,
+        margin_divider_x: MARGIN_DIVIDER_X,
+    };
+
+    pub const KINDLE_PW3: Self = Self {
+        id: DeviceId::KindlePw3,
+        width: 1072,
+        height: 1448,
+        dpi: 300,
+        has_emr_stylus: false,
+        has_frontlight: true,
+        has_physical_nav_buttons: false,
+        has_power_button: true,
+        margin_layout: MarginLayout::CompactFullWidth,
+        margin_divider_x: 730,
+    };
+
+    pub const fn for_id(id: DeviceId) -> Self {
+        match id {
+            DeviceId::Rm1 => Self::RM1,
+            DeviceId::Rm2 => Self::RM2,
+            DeviceId::KindlePw3 => Self::KINDLE_PW3,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self.id {
+            DeviceId::Rm1 => "reMarkable 1",
+            DeviceId::Rm2 => "reMarkable 2",
+            DeviceId::KindlePw3 => "Kindle Paperwhite 3",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self.id {
+            DeviceId::Rm1 => "RM1",
+            DeviceId::Rm2 => "RM2",
+            DeviceId::KindlePw3 => "PW3",
+        }
+    }
+
+    pub const fn expected_pixels(self) -> usize {
+        (self.width as usize) * (self.height as usize)
+    }
+
+    pub const fn is_compact(self) -> bool {
+        self.width < 1200 || self.height < 1600
+    }
+}
 
 /// High-level Inbox tabs for organizing reading & agentic review content.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -310,6 +448,10 @@ impl Stroke {
     }
 
     pub fn bounds(&self) -> Option<Rect> {
+        self.bounds_for(DISPLAY_WIDTH, DISPLAY_HEIGHT)
+    }
+
+    pub fn bounds_for(&self, max_w: u32, max_h: u32) -> Option<Rect> {
         if self.points.is_empty() {
             return None;
         }
@@ -326,8 +468,8 @@ impl Stroke {
         }
         let x1 = min_x.max(0.0).floor() as u32;
         let y1 = min_y.max(0.0).floor() as u32;
-        let x2 = max_x.min(DISPLAY_WIDTH as f32).ceil() as u32;
-        let y2 = max_y.min(DISPLAY_HEIGHT as f32).ceil() as u32;
+        let x2 = max_x.min(max_w as f32).ceil() as u32;
+        let y2 = max_y.min(max_h as f32).ceil() as u32;
         Some(Rect::new(
             x1,
             y1,
@@ -384,6 +526,9 @@ pub struct AskInlineRequest {
     pub all_page_strokes: Vec<Stroke>,
     /// Existing inline replies on this page (for multi-turn conversation & non-overlapping placement).
     pub existing_replies: Vec<InlineReply>,
+    /// Target device profile that captured these coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,6 +559,9 @@ pub struct PendingQuestion {
     /// Prior inline replies on this page for multi-turn margin context.
     pub prior_replies: Vec<InlineReply>,
     pub created_at: String,
+    /// Target device profile for margin placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceId>,
 }
 
 /// Request sent by an independent agent to post an inline reply to a pending question.
@@ -436,6 +584,8 @@ pub struct ReviewSubmission {
     #[serde(default)]
     pub replies: Vec<InlineReply>,
     pub submitted_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -547,6 +697,8 @@ pub struct DocSearchRequest {
     pub query: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub strokes: Vec<Stroke>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -600,6 +752,8 @@ pub struct AppSessionResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppInkRequest {
     pub strokes: Vec<Stroke>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -733,5 +887,46 @@ mod tests {
             let back: BlockKind = serde_json::from_str(&json).unwrap();
             assert_eq!(back, kind);
         }
+    }
+
+    #[test]
+    fn device_profiles_parse_and_roundtrip() {
+        assert_eq!(DeviceId::from_str_id("rm1"), Some(DeviceId::Rm1));
+        assert_eq!(DeviceId::from_str_id("rm2"), Some(DeviceId::Rm2));
+        assert_eq!(DeviceId::from_str_id("pw3"), Some(DeviceId::KindlePw3));
+        assert_eq!(
+            DeviceId::from_str_id("kindle-pw3"),
+            Some(DeviceId::KindlePw3)
+        );
+        assert_eq!(DeviceId::from_str_id("unknown"), None);
+
+        let pw3 = DeviceProfile::KINDLE_PW3;
+        assert_eq!(pw3.width, 1072);
+        assert_eq!(pw3.height, 1448);
+        assert_eq!(pw3.dpi, 300);
+        assert!(!pw3.has_emr_stylus);
+        assert!(pw3.has_frontlight);
+        assert!(!pw3.has_physical_nav_buttons);
+        assert_eq!(pw3.margin_layout, MarginLayout::CompactFullWidth);
+        assert!(pw3.is_compact());
+
+        let rm1 = DeviceProfile::RM1;
+        assert_eq!(rm1.width, DISPLAY_WIDTH);
+        assert_eq!(rm1.height, DISPLAY_HEIGHT);
+        assert!(rm1.has_emr_stylus);
+        assert!(!rm1.has_frontlight);
+        assert!(rm1.has_physical_nav_buttons);
+        assert!(!rm1.is_compact());
+
+        let encoded = serde_json::to_string(&pw3).unwrap();
+        let decoded: DeviceProfile = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, pw3);
+
+        // Legacy JSON requests without `device` must deserialize cleanly.
+        let legacy_ask: AskInlineRequest = serde_json::from_str(
+            r#"{"doc_id":"d1","page":0,"new_strokes":[],"all_page_strokes":[],"existing_replies":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_ask.device, None);
     }
 }

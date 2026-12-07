@@ -9,22 +9,30 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use kainote_protocol::auth::is_safe_id;
 use kainote_protocol::{
-    AgentReplyRequest, AskInlineRequest, AskInlineResponse, AutosaveRequest, DocCategory, DocKind,
-    DocManifest, DocSearchResponse, DocStatus, DocSummary, InlineReply, PendingQuestion,
+    AgentReplyRequest, AskInlineRequest, AskInlineResponse, AutosaveRequest, DeviceId, DocCategory,
+    DocKind, DocManifest, DocSearchResponse, DocStatus, DocSummary, InlineReply, PendingQuestion,
     PushDocRequest, PushDocResponse, ReviewExport, ReviewSubmission, SketchAskRequest,
     SketchAskResponse, SketchTaskStatus, Stroke,
 };
 use uuid::Uuid;
 
 use crate::ai::{
-    compute_reply_placement, parse_qa_reply, prepare_inline_ask, sanitize_margin_reply,
+    compute_reply_placement_in, parse_qa_reply, prepare_inline_ask, sanitize_margin_reply,
 };
 use crate::bots::BotRequest;
 use crate::config::AppConfig;
 use crate::exporter::{decode_grayscale_png, export_review};
 use crate::paginator::{
-    render_document, render_document_with_figures, render_document_with_options,
+    render_document, render_document_for_profile, render_document_with_figures,
+    render_document_with_options,
 };
+
+fn needs_layout_variant(device: Option<DeviceId>) -> Option<DeviceId> {
+    match device {
+        Some(DeviceId::KindlePw3) => Some(DeviceId::KindlePw3),
+        _ => None,
+    }
+}
 use crate::reader::figures::GrayBitmap;
 use crate::sketch_ai::{execute_sketch_job, make_immediate_response, prepare_sketch_ask};
 
@@ -279,7 +287,7 @@ impl Store {
                 &math_cmd,
             )?;
 
-            // Remove old page files so shrunk page counts leave no stale pages behind.
+            // Remove old page files & stale per-device cached renders so updated pagination regenerates cleanly.
             if let Ok(files) = fs::read_dir(&dir) {
                 for f in files.flatten() {
                     let name = f.file_name();
@@ -290,6 +298,7 @@ impl Store {
                     }
                 }
             }
+            let _ = fs::remove_dir_all(dir.join("devices"));
 
             let mut page_metas = Vec::with_capacity(rendered.len());
             for page in rendered {
@@ -319,6 +328,11 @@ impl Store {
     }
 
     pub fn list_docs(&self) -> Result<Vec<DocSummary>> {
+        self.list_docs_for(None)
+    }
+
+    pub fn list_docs_for(&self, device: Option<DeviceId>) -> Result<Vec<DocSummary>> {
+        let variant_dev = needs_layout_variant(device);
         let mut docs = Vec::new();
         let docs_dir = self.root.join("docs");
         if !docs_dir.exists() {
@@ -332,6 +346,15 @@ impl Store {
                     if let Ok(m) = serde_json::from_str::<DocManifest>(&raw) {
                         let mut summary = m.summary;
                         summary.last_page = self.read_last_page(&summary.id);
+                        if let Some(dev) = variant_dev {
+                            let v_manifest =
+                                self.variant_dir(&summary.id, dev).join("manifest.json");
+                            if let Ok(v_raw) = fs::read_to_string(&v_manifest) {
+                                if let Ok(vm) = serde_json::from_str::<DocManifest>(&v_raw) {
+                                    summary.page_count = vm.pages.len();
+                                }
+                            }
+                        }
                         docs.push(summary);
                     }
                 }
@@ -339,6 +362,73 @@ impl Store {
         }
         docs.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         Ok(docs)
+    }
+
+    fn variant_dir(&self, id: &str, dev: DeviceId) -> PathBuf {
+        self.doc_dir(id).join("devices").join(dev.as_str())
+    }
+
+    fn ensure_device_variant_unlocked(
+        &self,
+        id: &str,
+        base: &DocManifest,
+        dev: DeviceId,
+    ) -> Result<(DocManifest, PathBuf)> {
+        let vdir = self.variant_dir(id, dev);
+        let vmanifest_path = vdir.join("manifest.json");
+        if let Ok(raw) = fs::read_to_string(&vmanifest_path) {
+            if let Ok(mut vm) = serde_json::from_str::<DocManifest>(&raw) {
+                vm.summary = base.summary.clone();
+                vm.summary.page_count = vm.pages.len();
+                return Ok((vm, vdir));
+            }
+        }
+
+        let base_dir = self.doc_dir(id);
+        let content = fs::read_to_string(base_dir.join("source.txt")).unwrap_or_default();
+        let math_cmd = AppConfig::reload(&self.root)
+            .map(|c| c.reader.math_command)
+            .unwrap_or_default();
+        let saved_figs = load_saved_figures(&base_dir.join("figures"));
+        let rendered = render_document_for_profile(
+            &base.summary.title,
+            base.summary.category,
+            base.summary.kind,
+            &content,
+            base.summary
+                .source_path
+                .as_deref()
+                .or(base.summary.source_url.as_deref()),
+            &saved_figs,
+            &math_cmd,
+            dev.profile(),
+        )?;
+
+        fs::create_dir_all(&vdir)?;
+        let mut page_metas = Vec::with_capacity(rendered.len());
+        for page in rendered {
+            fs::write(
+                vdir.join(format!("page_{:03}.png", page.meta.index)),
+                &page.png_bytes,
+            )?;
+            fs::write(
+                vdir.join(format!("page_{:03}.rle", page.meta.index)),
+                &page.rle_bytes,
+            )?;
+            page_metas.push(page.meta);
+        }
+
+        let mut summary = base.summary.clone();
+        summary.page_count = page_metas.len();
+        let variant_manifest = DocManifest {
+            summary,
+            pages: page_metas,
+        };
+        atomic_write(
+            &vmanifest_path,
+            serde_json::to_string_pretty(&variant_manifest)?.as_bytes(),
+        )?;
+        Ok((variant_manifest, vdir))
     }
 
     fn load_manifest_unlocked(&self, id: &str) -> Result<DocManifest> {
@@ -349,7 +439,18 @@ impl Store {
     }
 
     pub fn load_manifest(&self, id: &str) -> Result<DocManifest> {
-        let mut m = self.load_manifest_unlocked(id)?;
+        self.load_manifest_for(id, None)
+    }
+
+    pub fn load_manifest_for(&self, id: &str, device: Option<DeviceId>) -> Result<DocManifest> {
+        let mut m = if let Some(dev) = needs_layout_variant(device) {
+            let doc_lock = self.doc_mutex(id);
+            let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let base = self.load_manifest_unlocked(id)?;
+            self.ensure_device_variant_unlocked(id, &base, dev)?.0
+        } else {
+            self.load_manifest_unlocked(id)?
+        };
         m.summary.last_page = self.read_last_page(id);
         Ok(m)
     }
@@ -382,7 +483,16 @@ impl Store {
 
     /// Full-text search over one document's source, mapped to pages.
     pub fn search_doc(&self, id: &str, query: &str) -> Result<DocSearchResponse> {
-        let manifest = self.load_manifest(id)?;
+        self.search_doc_for(id, query, None)
+    }
+
+    pub fn search_doc_for(
+        &self,
+        id: &str,
+        query: &str,
+        device: Option<DeviceId>,
+    ) -> Result<DocSearchResponse> {
+        let manifest = self.load_manifest_for(id, device)?;
         let source = fs::read_to_string(self.doc_dir(id).join("source.txt")).unwrap_or_default();
         Ok(crate::search::search_doc(&manifest, &source, query))
     }
@@ -409,19 +519,42 @@ impl Store {
         Ok(crate::search::clean_read_query(&raw))
     }
 
-    pub fn load_page_png(&self, id: &str, page: usize) -> Result<Vec<u8>> {
-        let path = self.doc_dir(id).join(format!("page_{page:03}.png"));
+    fn resolve_page_dir(&self, id: &str, device: Option<DeviceId>) -> Result<PathBuf> {
+        if let Some(dev) = needs_layout_variant(device) {
+            let doc_lock = self.doc_mutex(id);
+            let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let base = self.load_manifest_unlocked(id)?;
+            Ok(self.ensure_device_variant_unlocked(id, &base, dev)?.1)
+        } else {
+            Ok(self.doc_dir(id))
+        }
+    }
+
+    pub fn load_page_png_for(
+        &self,
+        id: &str,
+        page: usize,
+        device: Option<DeviceId>,
+    ) -> Result<Vec<u8>> {
+        let dir = self.resolve_page_dir(id, device)?;
+        let path = dir.join(format!("page_{page:03}.png"));
         fs::read(&path).with_context(|| format!("page {page} for document `{id}` not found"))
     }
 
-    /// Loads pre-encoded PackBits RLE bytes for ultra-fast decoding (~2ms on ARMv7 rM1).
+    /// Loads pre-encoded PackBits RLE bytes for ultra-fast decoding (~2ms on ARMv7).
     /// Lazily generates and caches `.rle` from existing `.png` pages if not yet cached.
-    pub fn load_page_rle(&self, id: &str, page: usize) -> Result<Vec<u8>> {
-        let rle_path = self.doc_dir(id).join(format!("page_{page:03}.rle"));
+    pub fn load_page_rle_for(
+        &self,
+        id: &str,
+        page: usize,
+        device: Option<DeviceId>,
+    ) -> Result<Vec<u8>> {
+        let dir = self.resolve_page_dir(id, device)?;
+        let rle_path = dir.join(format!("page_{page:03}.rle"));
         if rle_path.exists() {
             return Ok(fs::read(&rle_path)?);
         }
-        let png_path = self.doc_dir(id).join(format!("page_{page:03}.png"));
+        let png_path = dir.join(format!("page_{page:03}.png"));
         let (_w, _h, gray) = decode_grayscale_png(&png_path)?;
         let rle = kainote_protocol::rle::encode_rle(&gray);
         // Best-effort cache write; caller still receives the encoded `rle` bytes even if disk cache fails.
@@ -490,6 +623,7 @@ impl Store {
             stamps: req.stamps,
             replies: existing_replies,
             submitted_at: Utc::now().to_rfc3339(),
+            device: None,
         };
 
         manifest.summary.annotation_count = sub.strokes.len() + sub.stamps.len();
@@ -538,7 +672,12 @@ impl Store {
             let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
 
             let mut manifest = self.load_manifest_unlocked(id)?;
-            let doc_dir = self.doc_dir(id);
+            let (target_manifest, target_dir) = if let Some(dev) = needs_layout_variant(req.device)
+            {
+                self.ensure_device_variant_unlocked(id, &manifest, dev)?
+            } else {
+                (manifest.clone(), self.doc_dir(id))
+            };
 
             let mut sub = self
                 .load_submission_unlocked(id)?
@@ -548,6 +687,7 @@ impl Store {
                     stamps: Vec::new(),
                     replies: Vec::new(),
                     submitted_at: Utc::now().to_rfc3339(),
+                    device: req.device,
                 });
             for s in &req.new_strokes {
                 if !sub.strokes.iter().any(|existing| existing.id == s.id) {
@@ -555,7 +695,8 @@ impl Store {
                 }
             }
 
-            let prepared = prepare_inline_ask(cfg, &self.root, &manifest, &doc_dir, &req)?;
+            let prepared =
+                prepare_inline_ask(cfg, &self.root, &target_manifest, &target_dir, &req)?;
             sub.submitted_at = Utc::now().to_rfc3339();
             manifest.summary.annotation_count = sub.strokes.len() + sub.stamps.len();
             manifest.summary.reply_count = sub.replies.len();
@@ -737,6 +878,7 @@ impl Store {
                 stamps: Vec::new(),
                 replies: Vec::new(),
                 submitted_at: Utc::now().to_rfc3339(),
+                device: q.device,
             });
 
         let clean_text = sanitize_margin_reply(&req.reply_text);
@@ -750,7 +892,14 @@ impl Store {
             .filter(|r| r.page == q.page)
             .cloned()
             .collect();
-        let placement = compute_reply_placement(q.stroke_bounds, &clean_text, &existing_on_page);
+        let profile = q.device.unwrap_or(DeviceId::Rm1).profile();
+        let placement = compute_reply_placement_in(
+            q.stroke_bounds,
+            &clean_text,
+            &existing_on_page,
+            profile.width,
+            profile.height,
+        );
 
         let badge = req
             .agent
@@ -836,12 +985,18 @@ impl Store {
 
         let doc_dir = self.doc_dir(id);
         let review_dir = self.review_dir(id);
+        let (export_manifest, export_page_dir) =
+            if let Some(dev) = needs_layout_variant(submission.device) {
+                self.ensure_device_variant_unlocked(id, &manifest, dev)?
+            } else {
+                (manifest.clone(), doc_dir.clone())
+            };
         atomic_write(
             &doc_dir.join("review_submission.json"),
             serde_json::to_string_pretty(&submission)?.as_bytes(),
         )?;
 
-        let export = export_review(&manifest, &doc_dir, &review_dir, &submission)?;
+        let export = export_review(&export_manifest, &export_page_dir, &review_dir, &submission)?;
 
         manifest.summary.status = DocStatus::Annotated;
         manifest.summary.updated_at = Utc::now().to_rfc3339();
@@ -884,6 +1039,7 @@ impl Store {
             stamps: Vec::new(),
             replies: existing_replies,
             submitted_at: Utc::now().to_rfc3339(),
+            device: None,
         };
         manifest.summary.status = if strokes.is_empty() {
             DocStatus::Unread
@@ -1025,6 +1181,7 @@ impl Store {
                         stamps: Vec::new(),
                         replies: Vec::new(),
                         submitted_at: Utc::now().to_rfc3339(),
+                        device: None,
                     });
                 for s in &status.ai_strokes {
                     if !sub.strokes.iter().any(|ex| ex.id == s.id) {
@@ -1068,6 +1225,7 @@ impl Store {
                             stamps: Vec::new(),
                             replies: Vec::new(),
                             submitted_at: Utc::now().to_rfc3339(),
+                            device: None,
                         });
                     for s in &status.ai_strokes {
                         if !sub.strokes.iter().any(|ex| ex.id == s.id) {
@@ -1356,6 +1514,7 @@ mod tests {
                         new_strokes: vec![s],
                         all_page_strokes: initial_strokes.clone(),
                         existing_replies: Vec::new(),
+                        device: None,
                     },
                 )
                 .unwrap();
@@ -1607,6 +1766,57 @@ mod tests {
         assert!(fresh_tmp.exists());
 
         // Best-effort cleanup of temporary test directory.
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lazy_pw3_device_variant_caches_and_preserves_shared_metadata() {
+        let tmp = std::env::temp_dir().join(format!("kainote_store_pw3_{}", Uuid::new_v4()));
+        let store = Store::open(tmp.clone()).unwrap();
+
+        let pushed = store
+            .push_doc(PushDocRequest {
+                title: "Responsive Paper".into(),
+                category: DocCategory::Reading,
+                source: Some("blogs".into()),
+                kind: DocKind::Markdown,
+                content: "# Responsive Paper\n\n## Alpha\n\n".to_string()
+                    + &"Long sentence wrapped differently across 1072px vs 1404px viewports. "
+                        .repeat(40),
+                source_path: None,
+                source_url: None,
+                author: None,
+            })
+            .unwrap();
+
+        // Canonical manifest uses 1404x1872.
+        let rm_m = store.load_manifest_for(&pushed.id, None).unwrap();
+        assert_eq!(rm_m.pages[0].width, 1404);
+        assert_eq!(rm_m.pages[0].height, 1872);
+
+        // Requesting pw3 triggers lazy compilation under devices/pw3/ at 1072x1448.
+        let pw3_m = store
+            .load_manifest_for(&pushed.id, Some(DeviceId::KindlePw3))
+            .unwrap();
+        assert_eq!(pw3_m.pages[0].width, 1072);
+        assert_eq!(pw3_m.pages[0].height, 1448);
+        assert!(pw3_m.pages.len() >= rm_m.pages.len());
+
+        // RLE page bytes match exact 1072 * 1448 pixel count.
+        let pw3_rle = store
+            .load_page_rle_for(&pushed.id, 0, Some(DeviceId::KindlePw3))
+            .unwrap();
+        let gray = kainote_protocol::rle::decode_rle(&pw3_rle, 1072 * 1448);
+        assert_eq!(gray.len(), 1072 * 1448);
+
+        // Listing docs for pw3 reflects the cached PW3 page count.
+        let listed_pw3 = store.list_docs_for(Some(DeviceId::KindlePw3)).unwrap();
+        assert_eq!(listed_pw3[0].page_count, pw3_m.pages.len());
+
+        // Rerendering clears cached device variants cleanly.
+        let _ = store.rerender_all_docs().unwrap();
+        assert!(!store.variant_dir(&pushed.id, DeviceId::KindlePw3).exists());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -8,6 +8,8 @@ license.workspace = true
 default = ["sim"]
 sim = ["kainote-hal/sim"]
 rm1 = ["kainote-hal/rm1"]
+pw3 = ["kainote-hal/pw3"]
+eink = ["kainote-hal/eink"]
 
 [dependencies]
 anyhow.workspace = true
