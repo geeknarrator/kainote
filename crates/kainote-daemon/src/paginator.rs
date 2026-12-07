@@ -640,12 +640,20 @@ impl<'a> PageBuilder<'a> {
                             .measure_width(&word.text, c_sz, FontStyle::Mono)
                             .ceil() as u32
                             + 12;
-                        let pill = Rect::new(px as u32, self.cursor_y + 4, pw, 29);
+                        // Size the pill from the mono font's metrics so descenders
+                        // (g, p, y) and underscores stay inside it instead of being
+                        // clipped. Capped so it never touches the next line's pill.
+                        let (asc, desc) = self.text.line_metrics(c_sz, FontStyle::Mono);
+                        let pill_y = self.cursor_y + 4;
+                        let text_y = pill_y + 4;
+                        let bottom = (text_y as f32 + asc + desc).ceil() as u32 + 3;
+                        let pill_h = bottom.saturating_sub(pill_y).clamp(29, line_h - 8);
+                        let pill = Rect::new(px as u32, pill_y, pw, pill_h);
                         self.canvas.fill_rect(pill, 240);
                         self.canvas.stroke_rect(pill, 1, 200);
                         self.put_clip(
                             (pill.x + 6) as i32,
-                            (pill.y + 4) as i32,
+                            text_y as i32,
                             &word.text,
                             (c_sz, 18, FontStyle::Mono),
                             pill,

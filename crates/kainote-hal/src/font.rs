@@ -250,6 +250,16 @@ impl TextRenderer {
         }
     }
 
+    /// Returns `(ascent, descent)` in pixels for `style` at `size_px`, both positive.
+    /// `draw_text` puts the baseline `ascent` below its `y`, and glyphs such as
+    /// `g`, `p` and `_` reach down to about `descent` below the baseline.
+    pub fn line_metrics(&self, size_px: f32, style: FontStyle) -> (f32, f32) {
+        self.font_for(style)
+            .and_then(|f| f.horizontal_line_metrics(size_px))
+            .map(|m| (m.ascent, -m.descent))
+            .unwrap_or((size_px * 0.8, size_px * 0.2))
+    }
+
     /// Draws single-line text with top-left anchor `(x, y)` using the in-memory glyph cache.
     pub fn draw_text(
         &self,
