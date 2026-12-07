@@ -249,6 +249,9 @@ pub struct DocSummary {
     pub reply_count: usize,
     #[serde(default)]
     pub archived: bool,
+    /// Page the reader was last on (0-based), so a document reopens where it was left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_page: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -529,6 +532,44 @@ pub struct AutosaveRequest {
 pub struct ArchiveDocRequest {
     pub archived: bool,
 }
+
+/// `POST /docs/{id}/position`: remember the page the reader is on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadingPositionRequest {
+    pub page: usize,
+}
+
+/// `POST /docs/{id}/search`: full-text search inside one document. Either `query` is typed
+/// text, or `strokes` is handwriting the daemon reads into a query first.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DocSearchRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strokes: Vec<Stroke>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocSearchHit {
+    /// 0-based page index.
+    pub page: usize,
+    /// Nearest heading above the match ("" when there is none).
+    pub section: String,
+    /// A short excerpt around the match.
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DocSearchResponse {
+    /// The query that was searched (the handwriting as read, when strokes were sent).
+    pub query: String,
+    /// Matches in reading order, capped at `MAX_SEARCH_HITS`.
+    pub hits: Vec<DocSearchHit>,
+    /// Number of matching blocks before the cap.
+    pub total: usize,
+}
+
+pub const MAX_SEARCH_HITS: usize = 200;
 
 fn default_protocol_version() -> u32 {
     PROTOCOL_VERSION

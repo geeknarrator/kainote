@@ -389,6 +389,16 @@ impl<'a> PageBuilder<'a> {
         Ok(())
     }
 
+    /// `<!-- pagebreak -->`: continue on a fresh page, unless nothing is on this one yet
+    /// (the masthead alone does not count).
+    fn page_break(&mut self) -> Result<()> {
+        if !self.current_blocks.is_empty() {
+            self.flush_page()?;
+            self.init_page_chrome();
+        }
+        Ok(())
+    }
+
     fn ensure_space(&mut self, needed_h: u32) -> Result<()> {
         if self.cursor_y + needed_h > CONTENT_BOTTOM && self.cursor_y > CONTENT_TOP + 40 {
             self.flush_page()?;
@@ -640,12 +650,20 @@ impl<'a> PageBuilder<'a> {
                             .measure_width(&word.text, c_sz, FontStyle::Mono)
                             .ceil() as u32
                             + 12;
-                        let pill = Rect::new(px as u32, self.cursor_y + 4, pw, 29);
+                        // Size the pill from the mono font's metrics so descenders
+                        // (g, p, y) and underscores stay inside it instead of being
+                        // clipped. Capped so it never touches the next line's pill.
+                        let (asc, desc) = self.text.line_metrics(c_sz, FontStyle::Mono);
+                        let pill_y = self.cursor_y + 4;
+                        let text_y = pill_y + 4;
+                        let bottom = (text_y as f32 + asc + desc).ceil() as u32 + 3;
+                        let pill_h = bottom.saturating_sub(pill_y).clamp(29, line_h - 8);
+                        let pill = Rect::new(px as u32, pill_y, pw, pill_h);
                         self.canvas.fill_rect(pill, 240);
                         self.canvas.stroke_rect(pill, 1, 200);
                         self.put_clip(
                             (pill.x + 6) as i32,
-                            (pill.y + 4) as i32,
+                            text_y as i32,
                             &word.text,
                             (c_sz, 18, FontStyle::Mono),
                             pill,
@@ -1337,6 +1355,11 @@ fn render_markdown(builder: &mut PageBuilder, content: &str, source_path: Option
                 // Ignore PNG encoding failure on horizontal rule during pagination.
                 let _ = builder.add_rule();
             }
+            Event::Html(html) if html.trim().eq_ignore_ascii_case("<!-- pagebreak -->") => {
+                st.flush(builder, at(st.start_offset, range.start), st.depths[0]);
+                // Ignore PNG encoding failure when closing the page early.
+                let _ = builder.page_break();
+            }
             Event::TaskListMarker(checked) => st.task_marker = Some(checked),
             _ => {}
         }
@@ -1371,6 +1394,24 @@ pub fn encode_grayscale_png(canvas: &Canvas) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pagebreak_comment_starts_a_new_page_but_never_an_empty_one() {
+        let md = "<!-- pagebreak -->\n\n# One\n\nFirst chapter.\n\n<!-- pagebreak -->\n\n# Two\n\nSecond chapter.\n";
+        let pages =
+            render_document("Book", DocCategory::Reading, DocKind::Markdown, md, None).unwrap();
+        assert_eq!(pages.len(), 2);
+        let first_heading = |i: usize| {
+            pages[i]
+                .meta
+                .blocks
+                .iter()
+                .find(|b| matches!(b.kind, BlockKind::Heading(1)))
+                .map(|b| b.text_excerpt.clone())
+        };
+        assert_eq!(first_heading(0).as_deref(), Some("One"));
+        assert_eq!(first_heading(1).as_deref(), Some("Two"));
+    }
 
     #[test]
     fn renders_markdown_into_pages_with_anchors() {

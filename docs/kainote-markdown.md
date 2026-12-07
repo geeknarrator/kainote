@@ -40,6 +40,7 @@ Verbatim quotes from the source must be preserved character for character (never
 - **Lists:** Bullet (`-`) and numbered (`1.`) lists, including nested lists.
 - **Code:** Fenced code blocks (` ```lang ... ``` `).
 - **Tables:** GitHub-Flavored Markdown tables with **5 columns or fewer** and short cell text so columns fit the e-ink reading width without horizontal scrolling.
+- **Page breaks:** A line holding only `<!-- pagebreak -->` starts a fresh page (never an empty one). Use it between the chapters of a long document.
 
 ## Math
 

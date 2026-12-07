@@ -656,6 +656,7 @@ mod tests {
                 annotation_count: 0,
                 reply_count: 0,
                 archived: false,
+                last_page: None,
             },
             pages: vec![rendered[0].meta.clone()],
         };

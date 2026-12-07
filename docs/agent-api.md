@@ -118,6 +118,22 @@ kainote-daemon wait <doc-id>          # Wait until I tap EXPORT, then print revi
 
 ---
 
+## Part 4: Searching a Document and the Reading Position
+
+Long documents are fine: the tablet has a contents panel (from `#`, `##` and `###` headings), handwritten search and go-to-page, and each document reopens on the page last read. So a book can go out as one document; give it clear `#` chapter and `##` section headings. Put `<!-- pagebreak -->` on its own line before each chapter so it opens on a fresh page.
+
+```bash
+kainote-daemon search <doc-id> "checkpoint barrier"         # pages that mention it, with snippets
+kainote-daemon search <doc-id> "runMailboxLoop" --json      # same, as JSON
+kainote-daemon list --json                                  # each doc's `last_page` (0-based), if any
+```
+
+Over HTTP: `POST /docs/<id>/search` with `{"query": "..."}` returns `{query, total, hits: [{page, section, snippet}]}` (pages are 0-based). Sending `{"strokes": [...]}` instead has the `reply` bot read handwriting first. `POST /docs/<id>/position` with `{"page": N}` sets where the document reopens.
+
+Matches start at a word or a camelCase hump and may end inside a word, so `checkpoint` finds "checkpoints" and `MailboxLoop` finds `runMailboxLoop`. Text drawn inside SVG figures (code panes, diagram labels) is searched too.
+
+---
+
 ## Formatting Tips for E-Ink
 - Follow [docs/kainote-markdown.md](docs/kainote-markdown.md) when formatting reading items or summaries.
 - Keep paragraphs short (6 sentences or fewer), use `#` / `##` / `###` headings, and put verbatim passages or open design questions in `> blockquotes`.
