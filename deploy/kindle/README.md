@@ -7,11 +7,21 @@ Standalone setup guide for running Kainote natively on a jailbroken **Kindle Pap
 ## Prerequisites
 
 - A jailbroken **Kindle Paperwhite 3 (7th Gen)** with [WinterBreak](https://kindlemodding.org/) + `sh_integration` (so `.sh` files in `/mnt/us/documents/` run as root when tapped in the Kindle Library).
-- A **Mac** (or Linux host) on the same Wi-Fi network with [Rust](https://rustup.rs) and the ARMv7 musl target installed:
-  ```bash
-  rustup target add armv7-unknown-linux-musleabihf
-  ```
+- A **Mac** (or Linux host) on the same Wi-Fi network as the Kindle, with:
+  - [Rust](https://rustup.rs) and the ARMv7 musl target:
+    ```bash
+    rustup target add armv7-unknown-linux-musleabihf
+    ```
+  - `clang`, which the Kindle build uses to compile its C dependencies. On a Mac it comes with the Xcode command line tools (`xcode-select --install`); on Linux, install your distribution's `clang` package.
+  - for AI answers, the [`claude` CLI](https://docs.claude.com/en/docs/claude-code/setup), logged in, or an API key for another provider (see [Configure](../../README.md#configure)).
 - Optional: a capacitive stylus for handwriting in **DRAW** mode (a finger also works).
+
+Get the code and run every command below from the repository folder:
+
+```bash
+git clone https://github.com/geeknarrator/kainote.git
+cd kainote
+```
 
 ## 1. Build and start the daemon on your computer
 
@@ -23,11 +33,16 @@ cargo build --release -p kainote-daemon
 ```
 
 - When macOS asks whether `kainote-daemon` may accept incoming network connections, click **Allow**.
-- Note your computer's LAN IP address (e.g. `ipconfig getifaddr en0` on macOS) and, if authentication is enabled, the `auth_token` in `~/.kainote/config.toml`.
+- Note two values for step 3:
+  - your computer's LAN IP address: `ipconfig getifaddr en0` on macOS, `hostname -I` on Linux;
+  - the daemon's token, which it creates on first start. The Kindle can't connect without it:
+    ```bash
+    grep auth_token ~/.kainote/config.toml
+    ```
 
 ## 2. Build the Kindle device binary
 
-Cross-compile the static ARMv7 musl binary (no glibc dependency on the Kindle's `3.0.35-lab126` kernel):
+Cross-compile the static ARMv7 musl binary (no glibc dependency on the Kindle's `3.0.35-lab126` kernel). The `rm1` feature is the Linux e-ink driver shared by the reMarkable 1 and the Kindle, so it is the right one here:
 
 ```bash
 cargo build --release --target armv7-unknown-linux-musleabihf -p kainote-device --no-default-features --features rm1
@@ -44,15 +59,16 @@ cargo build --release --target armv7-unknown-linux-musleabihf -p kainote-device 
    cp deploy/kindle/kainote-pw3.sh /Volumes/Kindle/documents/Kainote.sh
    ```
 
-3. Create `/Volumes/Kindle/kainote/device.env` with your daemon URL and optional token:
+3. Create `/Volumes/Kindle/kainote/device.env` with your daemon URL and token from step 1:
 
    ```sh
    KAINOTE_SERVER="http://<your-computer-lan-ip>:8787"
+   KAINOTE_TOKEN="<auth_token from ~/.kainote/config.toml>"
    KAINOTE_DEVICE="pw3"
    KAINOTE_CACHE_DIR="/mnt/us/kainote/cache"
-   # Set this if auth_token is configured in ~/.kainote/config.toml:
-   # KAINOTE_TOKEN="<your-auth-token>"
    ```
+
+   Only leave out `KAINOTE_TOKEN` if you removed `auth_token` from the daemon's config.
 
 4. Safely eject the Kindle (`sync && diskutil eject /Volumes/Kindle` on macOS) and unplug the USB cable.
 
@@ -74,7 +90,8 @@ The launcher pauses Kindle's stock UI (`cvm`, `mesquite`, `pillowd`, `awesome`, 
 
 - **Kindle doesn't mount over USB while Kainote is open**: Tap **EXIT >** in Kainote first so the stock Kindle UI resumes and can enter USB Drive Mode, then replug USB if needed.
 - **Check logs**: Runtime stdout/stderr is written to `/mnt/us/kainote/kainote.log` (visible at `/Volumes/Kindle/kainote/kainote.log` over USB).
-- **Can't reach the computer (`OFF` in header)**: Verify `kainote-daemon` is running, macOS firewall allows incoming connections for `kainote-daemon`, and `KAINOTE_SERVER` in `device.env` matches your computer's current LAN IP.
+- **Can't reach the computer (`OFF` in header)**: Verify `kainote-daemon` is running, macOS firewall allows incoming connections for `kainote-daemon`, the Kindle is on Wi-Fi (not in Airplane Mode), and `KAINOTE_SERVER` in `device.env` matches your computer's current LAN IP.
+- **HTTP 401 errors in `kainote.log`**: `KAINOTE_TOKEN` in `device.env` is missing or doesn't match `auth_token` in `~/.kainote/config.toml` on your computer. Copy it again, without extra spaces.
 - **Updating Kainote**: Rebuild `kainote-device`, tap **EXIT >** on the Kindle, plug in USB, replace `/Volumes/Kindle/kainote/kainote-device` (and `Kainote.sh` if changed), and eject.
 
 ## Mac Simulator Testing
