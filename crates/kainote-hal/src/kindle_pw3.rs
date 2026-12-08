@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use kainote_protocol::{DeviceProfile, Rect};
 
 use crate::linux_evdev::{
-    drain_evdev_fd, grab_evdev, poll_fds, read_input_events, scan_input_devices,
+    drain_evdev_fd, grab_evdev, poll_fds, read_input_events, scan_input_devices, set_evdev_grab,
     wait_for_power_release, EvdevTouchDevice, KernelInputEvent, EV_KEY, KEY_POWER,
 };
 use crate::linux_fb::{EpdcConfig, LinuxFb};
@@ -101,12 +101,23 @@ pub struct KindlePw3Backend {
 
 impl KindlePw3Backend {
     pub fn open() -> Result<Self> {
-        let profile = DeviceProfile::KINDLE_PW3;
-        let fb = LinuxFb::open(EpdcConfig::KINDLE_PW3)?;
         let grab = !matches!(
             std::env::var("KAINOTE_EVDEV_NO_GRAB").ok().as_deref(),
             Some("1") | Some("true")
         );
+        Self::open_with_grab(grab)
+    }
+
+    /// Opens the screen and inputs without taking the touchscreen or buttons away from the
+    /// stock Kindle UI. The overlay takes the touchscreen with `set_touch_grab` only while
+    /// you write on a page.
+    pub fn open_shared() -> Result<Self> {
+        Self::open_with_grab(false)
+    }
+
+    fn open_with_grab(grab: bool) -> Result<Self> {
+        let profile = DeviceProfile::KINDLE_PW3;
+        let fb = LinuxFb::open(EpdcConfig::KINDLE_PW3)?;
         let (touch, buttons) = discover_pw3_inputs(profile, grab);
         let frontlight = FrontlightSysfs::discover();
         if let Some(fl) = &frontlight {
@@ -125,6 +136,35 @@ impl KindlePw3Backend {
             buttons,
             frontlight,
         })
+    }
+
+    /// Takes or releases the touchscreen. While taken, no other program (the stock reader)
+    /// sees touches. Input queued before the change is dropped. Returns false if the kernel
+    /// refused, or there is no touchscreen.
+    pub fn set_touch_grab(&mut self, grab: bool) -> bool {
+        let Some(t) = &mut self.touch else {
+            return false;
+        };
+        let ok = set_evdev_grab(&t.file, grab);
+        t.reset_after_wake();
+        ok
+    }
+
+    /// Reads the current screen contents (as drawn by whichever program) into `canvas`.
+    pub fn capture_screen(&mut self, canvas: &mut Canvas) -> Result<()> {
+        self.fb.capture(canvas)
+    }
+
+    /// Waits until the panel has finished every update Kainote sent.
+    pub fn wait_for_screen(&mut self) {
+        self.fb.wait_all_pending();
+    }
+
+    /// Drops queued power button events.
+    pub fn drain_buttons(&mut self) {
+        if let Some(b) = &self.buttons {
+            drain_evdev_fd(b.as_raw_fd());
+        }
     }
 }
 

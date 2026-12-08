@@ -86,13 +86,80 @@ The launcher pauses Kindle's stock UI (`cvm`, `mesquite`, `pillowd`, `awesome`, 
 | **APPS** tab | Opens Sketchpad and installed extensions (legacy `1404 × 1872` extensions are automatically scaled to `1072 × 1448` with inverse-mapped touch ink) |
 | **EXIT >** (Inbox header) | Exit Kainote and resume the stock Kindle Library immediately |
 
+## 5. Overlay: write on your Kindle books (experimental)
+
+The overlay lets you write over pages in the **stock Kindle reader**, including books bought from Amazon. The reader keeps running as normal, and Kainote waits in the background. Once installed, it starts with the Kindle, and the full Kainote app opens from its toolbar, so no Kainote scripts stay in your Library.
+
+**Setup:** after steps 1–3 above, copy the overlay installer to the Kindle. It uses the same `kainote-device` binary and `device.env`:
+
+```bash
+cp deploy/kindle/kainote-overlay.sh /Volumes/Kindle/documents/KainoteOverlay.sh
+```
+
+Eject the Kindle and tap **Kainote Overlay** in the Library once. That:
+- starts the overlay, and shows "Kainote is ready" at the bottom of the screen;
+- sets it to start whenever the Kindle starts, by adding a small startup job to the Kindle's system (`/etc/upstart/kainote-overlay.conf`);
+- takes **Kainote Overlay** and **Kainote.sh** out of the Library (they move to `/mnt/us/kainote/`). The Library may show them until it next refreshes its list.
+
+If the installer can't add the startup job, the overlay still runs until you restart the Kindle, the scripts stay in the Library, and `overlay.log` says why.
+
+**Using it:**
+
+| Action | What happens |
+|---|---|
+| **Two-finger tap** on a book page (both fingers down briefly, without moving them) | The reader pauses and a toolbar appears at the top: pen, highlighter, eraser, undo, clear page, Ask (✦), **Kainote**, close (X). Write with a finger or a capacitive stylus. |
+| **Close (X)**, the power button, or 3 minutes without touching | Your ink is saved and the reader comes back. The ink stays on screen. |
+| Turning to a page you wrote on | The ink is drawn back over the page, about half a second after the page appears. |
+| **Ask** (✦) | Sends the page and the handwriting you added since the last answer to the Kainote daemon. The daemon passes it to your reply bot (`reply` in `~/.kainote/config.toml`). The answer appears as a card below your note and is saved with the page. |
+| **×** on an answer card (while the toolbar is open) | Removes the card. Undo brings it back. The eraser removes cards too. While you're only reading, cards show without the ×, because taps there go to the reader; two-finger tap first. |
+| **Kainote** | Saves your ink and opens the full Kainote app (inbox, articles, apps). **EXIT >** in the app brings you back to your book. |
+
+**How pages are recognised:** the Kindle reader does not tell other programs which page is showing. Kainote recognises a page by its pixels instead: it takes a fingerprint of the text area and leaves out the header and footer.
+
+**Limits:**
+- Changing the font, font size, margins, line spacing or orientation changes every page's fingerprint. Ink written before the change stops showing up. Change the settings back and the ink comes back.
+- Kindle's own highlights, menus and popups change the screen. Ink may disappear while they show, and it comes back after your next touch.
+- Portrait only.
+- Kainote cannot read the book's text directly. Ask works from an image of the page, so answers depend on the AI reading the page correctly.
+
+**Ask needs the daemon:** the Kindle must reach the daemon at `KAINOTE_SERVER` in `device.env`. The daemon must be a build that has the `POST /overlay/ask` endpoint. You can keep writing while the answer is on its way. Tapping close while waiting asks once more before leaving without the answer.
+
+**Where ink is stored:** each annotated page is a folder in `/mnt/us/kainote/overlay/pages/<id>/`. It holds the page fingerprint (`page.sig`), the strokes and Ask answers in Kainote's usual formats (`ink.json`), and a clean image of the page (`page.png`). Over USB this is `/Volumes/Kindle/kainote/overlay/`. Delete a folder to remove that page's ink.
+
+**Settings** (in `device.env`): `KAINOTE_OVERLAY_FINGERS` sets the number of fingers for the tap (default 2; the Paperwhite 3 touchscreen reports at most two). `KAINOTE_OVERLAY_DIR` moves the ink store.
+
+**Switch it off for a while:** over USB, create an empty file named `overlay.off` in the `kainote` folder (`touch /Volumes/Kindle/kainote/overlay.off`), eject, and restart the Kindle (**Settings → Device Options → Restart**). Delete the file and restart to switch it back on.
+
+**Remove it:** copy the remover to the Library, eject, and tap **Remove Kainote Overlay**:
+
+```bash
+cp deploy/kindle/kainote-overlay-remove.sh /Volumes/Kindle/documents/RemoveKainoteOverlay.sh
+```
+
+It stops the overlay, deletes the startup job, puts **Kainote.sh** and **Kainote Overlay** back in the Library, and then removes itself. Your ink stays in `/mnt/us/kainote/overlay/`.
+
+**Log:** `/mnt/us/kainote/overlay.log`. After installing, check it for:
+- `installed /etc/upstart/kainote-overlay.conf`: the overlay will start with the Kindle.
+- `Kainote overlay start (boot)`: it started with the Kindle (about 15 seconds after the Library appears).
+- `listening to touch …`: Kainote found the touchscreen.
+- `opening the writing toolbar`: your tap was recognised.
+- `page … on screen: drew N strokes`: Kainote recognised a page you wrote on.
+
+**Preview on a Mac:** try the toolbar over any page image. Ink is saved in `~/.kainote/overlay-preview`, and running the command again on the same image brings it back:
+
+```bash
+cargo run -p kainote-device -- --overlay-preview page.png --scale 1
+```
+
 ## Troubleshooting
 
 - **Kindle doesn't mount over USB while Kainote is open**: Tap **EXIT >** in Kainote first so the stock Kindle UI resumes and can enter USB Drive Mode, then replug USB if needed.
 - **Check logs**: Runtime stdout/stderr is written to `/mnt/us/kainote/kainote.log` (visible at `/Volumes/Kindle/kainote/kainote.log` over USB).
 - **Can't reach the computer (`OFF` in header)**: Verify `kainote-daemon` is running, macOS firewall allows incoming connections for `kainote-daemon`, the Kindle is on Wi-Fi (not in Airplane Mode), and `KAINOTE_SERVER` in `device.env` matches your computer's current LAN IP.
 - **HTTP 401 errors in `kainote.log`**: `KAINOTE_TOKEN` in `device.env` is missing or doesn't match `auth_token` in `~/.kainote/config.toml` on your computer. Copy it again, without extra spaces.
-- **Updating Kainote**: Rebuild `kainote-device`, tap **EXIT >** on the Kindle, plug in USB, replace `/Volumes/Kindle/kainote/kainote-device` (and `Kainote.sh` if changed), and eject.
+- **Updating Kainote**: Rebuild `kainote-device`, tap **EXIT >** on the Kindle, plug in USB, replace `/Volumes/Kindle/kainote/kainote-device`, and eject. With the overlay installed, also copy `deploy/kindle/kainote-overlay.sh` to `/Volumes/Kindle/kainote/kainote-overlay.sh` if it changed, then restart the Kindle: the overlay runs a copy made when it started.
+- **Overlay: the reader stops responding after a two-finger tap**: the writing toolbar may not have appeared. Press the power button, or wait 3 minutes, and the reader resumes. As a last resort, hold the power button for about 20 seconds to restart the Kindle. If it keeps happening, switch the overlay off with `overlay.off` (above) and check `overlay.log`.
+- **Overlay: the two-finger tap does nothing**: `overlay.log` has a `touch ended` line for every touch, with the number of fingers seen. Keep both fingers still and lift them within about a second.
 
 ## Mac Simulator Testing
 

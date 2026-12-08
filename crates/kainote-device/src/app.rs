@@ -7325,7 +7325,7 @@ fn collect_recent_unasked_cluster(r: &ReaderState) -> Vec<Stroke> {
 /// Draws a segment of the stroke being drawn right now. The fast black-and-white pen update
 /// shows only near-black pixels, so the pencil draws in black and the highlighter as black dots.
 /// On pen-up the stroke area is repainted with the real grays (see `App::repaint_ink_region`).
-fn draw_live_segment(
+pub(crate) fn draw_live_segment(
     canvas: &mut Canvas,
     tool: ToolKind,
     base_width: f32,
@@ -7354,7 +7354,7 @@ fn pencil_diameter(base_width: f32, pressure: f32) -> f32 {
     (base_width * (0.6 + 0.75 * pressure)).clamp(2.0, 12.0)
 }
 
-fn draw_stroke_segment(
+pub(crate) fn draw_stroke_segment(
     canvas: &mut Canvas,
     tool: ToolKind,
     base_width: f32,
@@ -7378,7 +7378,7 @@ fn draw_stroke_segment(
     }
 }
 
-fn replay_stroke(canvas: &mut Canvas, stroke: &Stroke, clip: Option<Rect>) {
+pub(crate) fn replay_stroke(canvas: &mut Canvas, stroke: &Stroke, clip: Option<Rect>) {
     if stroke.points.is_empty() {
         return;
     }
