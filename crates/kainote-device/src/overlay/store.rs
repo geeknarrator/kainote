@@ -228,12 +228,16 @@ pub fn decode_gray_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
         png::ColorType::Grayscale => raw.to_vec(),
         png::ColorType::GrayscaleAlpha => raw.iter().step_by(2).copied().collect(),
         png::ColorType::Rgb => raw
-            .chunks_exact(3)
-            .map(|c| ((c[0] as u16 + c[1] as u16 + c[2] as u16) / 3) as u8)
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&[r, g, b]| ((r as u16 + g as u16 + b as u16) / 3) as u8)
             .collect(),
         png::ColorType::Rgba => raw
-            .chunks_exact(4)
-            .map(|c| ((c[0] as u16 + c[1] as u16 + c[2] as u16) / 3) as u8)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[r, g, b, _]| ((r as u16 + g as u16 + b as u16) / 3) as u8)
             .collect(),
         other => anyhow::bail!("unsupported png color type {other:?}"),
     };
