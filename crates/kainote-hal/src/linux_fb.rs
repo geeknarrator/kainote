@@ -618,6 +618,49 @@ impl LinuxFb {
         Ok(())
     }
 
+    /// Copies what is on the framebuffer right now into `canvas` (same size as the display) and
+    /// into the diff shadow, so later `present` calls only send the pixels Kainote changes.
+    /// Needed when another program (the stock Kindle UI) has drawn the screen.
+    pub fn capture(&mut self, canvas: &mut Canvas) -> Result<()> {
+        if self.bpp != 8 {
+            bail!(
+                "screen capture supports 8bpp framebuffers only (bpp={})",
+                self.bpp
+            );
+        }
+        if canvas.width != self.fb_w || canvas.height != self.fb_h {
+            bail!(
+                "screen is {}x{} but the canvas is {}x{} (rotated?)",
+                self.fb_w,
+                self.fb_h,
+                canvas.width,
+                canvas.height
+            );
+        }
+        let w = canvas.width as usize;
+        let fb_slice = unsafe { std::slice::from_raw_parts(self.fb_ptr, self.fb_len) };
+        for y in 0..canvas.height as usize {
+            let src = self.base_byte_offset + y * self.line_length;
+            if src + w > fb_slice.len() {
+                bail!("framebuffer shorter than expected at row {y}");
+            }
+            let dst = &mut canvas.pixels[y * w..(y + 1) * w];
+            dst.copy_from_slice(&fb_slice[src..src + w]);
+            if self.invert_8bpp {
+                for px in dst.iter_mut() {
+                    *px = 255 - *px;
+                }
+            }
+        }
+        if self.shadow_gray.len() != canvas.pixels.len() {
+            self.shadow_gray.resize(canvas.pixels.len(), 255);
+        }
+        self.shadow_gray.copy_from_slice(&canvas.pixels);
+        self.shadow_valid = true;
+        self.monochrome_tainted = false;
+        Ok(())
+    }
+
     pub fn present(&mut self, canvas: &Canvas, region: Rect, mode: RefreshMode) -> Result<()> {
         let mut r = canvas.clamp_rect(region);
         let max_w = self.fb_w.min(canvas.width);

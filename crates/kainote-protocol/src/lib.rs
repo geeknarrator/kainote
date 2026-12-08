@@ -531,6 +531,34 @@ pub struct AskInlineRequest {
     pub device: Option<DeviceId>,
 }
 
+/// Ask AI about a page of a book in the stock Kindle reader (Kindle overlay). The Kindle sends
+/// the clean page image, since the daemon has no copy of the book.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayAskRequest {
+    pub width: u32,
+    pub height: u32,
+    /// Grayscale PNG of the page as the reader drew it (without overlay ink), base64.
+    pub page_png_base64: String,
+    /// The handwriting being asked about (written since the last answer on this page).
+    pub question_strokes: Vec<Stroke>,
+    /// All overlay ink on the page, for context.
+    pub all_strokes: Vec<Stroke>,
+    /// Earlier answers on this page (for follow-up questions).
+    #[serde(default)]
+    pub prior_replies: Vec<InlineReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayAskResponse {
+    /// Short transcription of the handwritten question, if the AI gave one.
+    pub handwriting_summary: Option<String>,
+    pub reply_text: String,
+    /// Provider badge (e.g. "CLAUDE").
+    pub provider: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AskInlineResponse {
     /// Immediately returned reply (when answered synchronously via CLI hook or API), if any.

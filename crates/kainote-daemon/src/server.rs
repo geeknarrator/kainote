@@ -14,8 +14,8 @@ use kainote_protocol::auth::{
 };
 use kainote_protocol::{
     AgentReplyRequest, AppInkRequest, ArchiveDocRequest, AskInlineRequest, AutosaveRequest,
-    DocSearchRequest, HealthResponse, PushDocRequest, ReadingPositionRequest, ReviewSubmission,
-    SketchAskRequest, Stroke,
+    DocSearchRequest, HealthResponse, OverlayAskRequest, PushDocRequest, ReadingPositionRequest,
+    ReviewSubmission, SketchAskRequest, Stroke,
 };
 
 use crate::config::AppConfig;
@@ -709,6 +709,38 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                     &mut stream,
                     404,
                     &serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        ("POST", ["overlay", "ask"]) => {
+            let ask_req: OverlayAskRequest = match serde_json::from_slice(&req.body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        &serde_json::json!({ "error": format!("invalid overlay ask json: {e}") }),
+                    );
+                }
+            };
+            let _interactive_wait = state.reader.begin_interactive_wait();
+            let Some(_permit) = state.heavy_sem.try_acquire(state.heavy_wait_timeout) else {
+                return write_json(
+                    &mut stream,
+                    429,
+                    &serde_json::json!({ "error": "too many concurrent requests" }),
+                );
+            };
+            let fresh_cfg = AppConfig::load_or_create(store.root()).unwrap_or_else(|_| cfg.clone());
+            match crate::overlay_ask::answer(&fresh_cfg, &ask_req) {
+                Ok(resp) => {
+                    println!("[overlay-ask] [{}] -> {}", resp.provider, resp.reply_text);
+                    write_json(&mut stream, 200, &resp)
+                }
+                Err(e) => write_json(
+                    &mut stream,
+                    400,
+                    &serde_json::json!({ "error": format!("{e:#}") }),
                 ),
             }
         }

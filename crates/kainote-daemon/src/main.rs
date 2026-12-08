@@ -7,6 +7,7 @@ mod extensions;
 mod ink;
 mod learnings;
 mod net;
+mod overlay_ask;
 mod paginator;
 mod proc;
 mod reader;

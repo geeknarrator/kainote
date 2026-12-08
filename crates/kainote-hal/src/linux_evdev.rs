@@ -91,7 +91,15 @@ pub fn open_nonblock(path: &Path) -> Option<File> {
 /// Acquires an exclusive kernel `EVIOCGRAB` on `file` so background UI servers (e.g. Kindle Xorg)
 /// do not receive phantom touches or button presses while Kainote is running.
 pub fn grab_evdev(file: &File) -> bool {
-    unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGRAB, 1 as libc::c_int) == 0 }
+    set_evdev_grab(file, true)
+}
+
+/// Takes (`grab = true`) or releases (`grab = false`) the exclusive `EVIOCGRAB` on `file`.
+/// Used by the Kindle overlay, which shares the touchscreen with the stock reader and only
+/// takes it while you write on a page.
+pub fn set_evdev_grab(file: &File, grab: bool) -> bool {
+    let arg: libc::c_int = i32::from(grab);
+    unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGRAB, arg) == 0 }
 }
 
 pub fn query_abs_info(file: &File, axis: u16) -> Option<InputAbsInfo> {

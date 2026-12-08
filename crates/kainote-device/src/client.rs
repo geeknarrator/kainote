@@ -10,8 +10,9 @@ use kainote_protocol::{
     AppInkRequest, AppInkResponse, AppSessionResponse, AppSummary, ArchiveDocRequest,
     AskInlineRequest, AskInlineResponse, AutosaveRequest, DeviceId, DeviceProfile, DocCategory,
     DocKind, DocManifest, DocSearchRequest, DocSearchResponse, DocSummary, HealthResponse,
-    InlineReply, PushDocRequest, PushDocResponse, ReadingPositionRequest, ReviewExport,
-    ReviewSubmission, SketchAskRequest, SketchAskResponse, SketchTaskStatus, Stroke,
+    InlineReply, OverlayAskRequest, OverlayAskResponse, PushDocRequest, PushDocResponse,
+    ReadingPositionRequest, ReviewExport, ReviewSubmission, SketchAskRequest, SketchAskResponse,
+    SketchTaskStatus, Stroke,
 };
 
 const DEFAULT_CACHE_DIR_PATH: &str = "/tmp/kainote_pages";
@@ -443,6 +444,21 @@ impl DaemonClient {
                 "POST /docs/{doc_id}/ask returned HTTP {status}: {}",
                 String::from_utf8_lossy(&body)
             );
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Asks the reply bot about a page from the Kindle overlay (a book page the daemon has no
+    /// copy of; the request carries the page image).
+    pub fn ask_overlay(&self, req: &OverlayAskRequest) -> Result<OverlayAskResponse> {
+        let payload = serde_json::to_vec(req)?;
+        let (status, body) = self.request("POST", "/overlay/ask", Some(&payload), 120)?;
+        if status != 200 {
+            let msg = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+                .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+            bail!("HTTP {status}: {msg}");
         }
         Ok(serde_json::from_slice(&body)?)
     }

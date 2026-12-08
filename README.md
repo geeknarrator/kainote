@@ -33,7 +33,7 @@ The tablet is a thin, fast client: it draws pages and captures ink. Everything e
 Kainote supports two e-ink devices, each with its own setup flow:
 
 - **reMarkable 1** (`1404 × 1872`, EMR stylus) — follow the steps below.
-- **Kindle Paperwhite 3 (7th Gen)** (`1072 × 1448`, jailbroken, capacitive stylus + frontlight) — see the dedicated guide in [deploy/kindle/README.md](deploy/kindle/README.md).
+- **Kindle Paperwhite 3 (7th Gen)** (`1072 × 1448`, jailbroken, capacitive stylus + frontlight) — see the dedicated guide in [deploy/kindle/README.md](deploy/kindle/README.md). It also covers the overlay, which lets you write on, and Ask AI about, pages of the Kindle's own books.
 
 ### reMarkable 1
 

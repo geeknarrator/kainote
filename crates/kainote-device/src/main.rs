@@ -3,6 +3,7 @@ mod client;
 mod hotkey;
 mod journal;
 mod launcher;
+mod overlay;
 
 use std::collections::HashMap;
 use std::fs;
@@ -48,6 +49,15 @@ struct Cli {
     /// Run background hardware chord listener (Left+Right buttons toggle Kainote <-> reMarkable OS)
     #[arg(long)]
     hotkey_daemon: bool,
+
+    /// Kindle: run in the background next to the stock reader; a two-finger tap on a page
+    /// opens a writing toolbar over it (see deploy/kindle/README.md)
+    #[arg(long)]
+    overlay: bool,
+
+    /// Simulator: open the Kindle overlay's writing toolbar over a page image (PNG)
+    #[arg(long, value_name = "PNG")]
+    overlay_preview: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -88,6 +98,22 @@ fn main() -> Result<()> {
         &env_map,
         desktop_cfg_token,
     );
+
+    if cli.overlay || cli.overlay_preview.is_some() {
+        let client = DaemonClient::new_with_profile(
+            &server,
+            token,
+            kainote_protocol::DeviceProfile::KINDLE_PW3,
+        );
+        if cli.overlay {
+            return overlay::run_daemon(&overlay::default_root(), Some(client));
+        }
+        #[cfg(feature = "sim")]
+        if let Some(png) = &cli.overlay_preview {
+            return overlay::run_preview(png, &overlay::default_root(), cli.scale, Some(client));
+        }
+        anyhow::bail!("--overlay-preview needs the desktop simulator build");
+    }
 
     if cli.rm1 {
         #[cfg(target_os = "linux")]
