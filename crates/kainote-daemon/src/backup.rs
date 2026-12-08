@@ -240,7 +240,22 @@ fn format_inline_replies_markdown(replies: &[InlineReply], out: &mut String) {
                 let _ = writeln!(out, "\n> **Note:** {}", q.trim());
             }
         }
-        let _ = writeln!(out, "\n{}\n", r.reply_text.trim());
+        let _ = writeln!(
+            out,
+            "\n{}\n",
+            crate::exporter::marked_answer(r, None).trim()
+        );
+        for (i, t) in r.thread.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "> **Reply:** {}\n\n{}\n",
+                t.user_text
+                    .as_deref()
+                    .unwrap_or("(handwritten reply)")
+                    .trim(),
+                crate::exporter::marked_answer(r, Some(i)).trim()
+            );
+        }
     }
 }
 
@@ -372,6 +387,7 @@ pub fn export_doc_to_vault(store: &Store, vault_dir: &Path, doc_id: &str) -> Res
                 doc_dir.join("review_crops"),
                 review_dir.join("review_crops"),
                 review_dir.join("crops"),
+                review_dir.join("notes"),
                 review_dir.clone(),
             ] {
                 let _ = copy_png_files_into(&candidate, &dst_crops)?;
@@ -716,6 +732,8 @@ mod tests {
                 reply_text: "Yes, partition by Grace hash join.".into(),
                 provider: "CLAUDE".into(),
                 created_at: "2026-12-01T19:00:00Z".into(),
+                thread: Vec::new(),
+                highlights: Vec::new(),
             }],
             submitted_at: "2026-12-01T19:00:00Z".into(),
             device: None,

@@ -11,8 +11,8 @@ use kainote_protocol::{
     AskInlineRequest, AskInlineResponse, AutosaveRequest, DeviceId, DeviceProfile, DocCategory,
     DocKind, DocManifest, DocSearchRequest, DocSearchResponse, DocSummary, HealthResponse,
     InlineReply, OverlayAskRequest, OverlayAskResponse, PushDocRequest, PushDocResponse,
-    ReadingPositionRequest, ReviewExport, ReviewSubmission, SketchAskRequest, SketchAskResponse,
-    SketchTaskStatus, Stroke,
+    ReadingPositionRequest, ReplyHighlight, ReplyHighlightsRequest, ReviewExport, ReviewSubmission,
+    SketchAskRequest, SketchAskResponse, SketchTaskStatus, Stroke, ThreadReplyRequest,
 };
 
 const DEFAULT_CACHE_DIR_PATH: &str = "/tmp/kainote_pages";
@@ -463,6 +463,40 @@ impl DaemonClient {
         Ok(serde_json::from_slice(&body)?)
     }
 
+    /// Sends a handwritten reply to an AI reply; returns the reply with the new thread turn.
+    pub fn reply_in_thread(
+        &self,
+        doc_id: &str,
+        reply_id: &str,
+        req: &ThreadReplyRequest,
+    ) -> Result<InlineReply> {
+        let payload = serde_json::to_vec(req)?;
+        let path = format!("/docs/{doc_id}/replies/{reply_id}/thread");
+        let (status, body) = self.request("POST", &path, Some(&payload), 120)?;
+        if status != 200 {
+            bail!("HTTP {status}: {}", error_message(&body));
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Saves the highlighted words of an AI reply.
+    pub fn set_reply_highlights(
+        &self,
+        doc_id: &str,
+        reply_id: &str,
+        highlights: &[ReplyHighlight],
+    ) -> Result<InlineReply> {
+        let payload = serde_json::to_vec(&ReplyHighlightsRequest {
+            highlights: highlights.to_vec(),
+        })?;
+        let path = format!("/docs/{doc_id}/replies/{reply_id}/highlights");
+        let (status, body) = self.request("POST", &path, Some(&payload), 15)?;
+        if status != 200 {
+            bail!("HTTP {status}: {}", error_message(&body));
+        }
+        Ok(serde_json::from_slice(&body)?)
+    }
+
     /// Remembers the page the reader is on, so the document reopens there.
     pub fn set_position(&self, doc_id: &str, page: usize) -> Result<()> {
         let payload = serde_json::to_vec(&ReadingPositionRequest { page })?;
@@ -833,6 +867,14 @@ fn decode_page_png_to_gray(bytes: &[u8], profile: DeviceProfile) -> Result<Vec<u
         gray.resize(expected, 255);
     }
     Ok(gray)
+}
+
+/// The `error` field of a daemon JSON error body, or the body itself.
+fn error_message(body: &[u8]) -> String {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+        .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned())
 }
 
 #[cfg(test)]

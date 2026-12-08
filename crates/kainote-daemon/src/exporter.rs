@@ -7,8 +7,9 @@ use anyhow::{Context, Result};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder, ImageFormat, ImageReader};
 use kainote_protocol::{
-    AnnotatedItem, BlockAnchor, DocManifest, InlineReply, PageMeta, Rect, ReviewExport,
-    ReviewSubmission, Stamp, StampKind, Stroke, ToolKind,
+    is_notes_page, notes_sheet, AnnotatedItem, BlockAnchor, DocManifest, InlineReply,
+    NotesSheetExport, PageMeta, Rect, ReviewExport, ReviewSubmission, Stamp, StampKind, Stroke,
+    ToolKind,
 };
 
 /// Clusters handwritten strokes, stamps, and inline AI margin replies against semantic
@@ -148,6 +149,8 @@ pub fn export_review(
         }
     }
 
+    let notes = export_notes_sheets(review_dir, submission)?;
+
     let review_md_path = review_dir.join("review.md");
     let export = ReviewExport {
         doc_id: manifest.summary.id.clone(),
@@ -155,6 +158,7 @@ pub fn export_review(
         submitted_at: submission.submitted_at.clone(),
         review_markdown_path: review_md_path.display().to_string(),
         items,
+        notes,
     };
 
     let md = format_review_markdown(manifest, &export, review_dir);
@@ -163,6 +167,144 @@ pub fn export_review(
     fs::write(review_dir.join("review.json"), json).context("failed to write review.json")?;
 
     Ok(export)
+}
+
+/// Side-notes sheets: an image of each sheet's handwriting plus the AI answers asked on it.
+fn export_notes_sheets(
+    review_dir: &Path,
+    submission: &ReviewSubmission,
+) -> Result<Vec<NotesSheetExport>> {
+    let mut sheets: BTreeMap<usize, (Vec<&Stroke>, Vec<InlineReply>)> = BTreeMap::new();
+    for s in submission
+        .strokes
+        .iter()
+        .filter(|s| is_notes_page(s.page) && s.tool != ToolKind::Eraser && !s.points.is_empty())
+    {
+        sheets.entry(notes_sheet(s.page)).or_default().0.push(s);
+    }
+    for r in submission.replies.iter().filter(|r| r.is_notes()) {
+        sheets
+            .entry(notes_sheet(r.page))
+            .or_default()
+            .1
+            .push(r.clone());
+    }
+    if sheets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let notes_dir = review_dir.join("notes");
+    fs::create_dir_all(&notes_dir).context("failed to create review notes dir")?;
+    let mut out = Vec::with_capacity(sheets.len());
+    for (sheet, (strokes, mut replies)) in sheets {
+        replies.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        let image_file = if strokes.is_empty() {
+            None
+        } else {
+            let (mut max_x, mut max_y) = (0f32, 0f32);
+            for s in &strokes {
+                for p in &s.points {
+                    max_x = max_x.max(p.x);
+                    max_y = max_y.max(p.y);
+                }
+            }
+            let w = ((max_x + 48.0).ceil() as u32).clamp(200, 4096);
+            let h = ((max_y + 48.0).ceil() as u32).clamp(120, 4096);
+            let white = vec![255u8; (w * h) as usize];
+            let png = render_annotated_crop_png_bytes(
+                w,
+                h,
+                &white,
+                Rect::new(0, 0, w, h),
+                &strokes,
+                &[],
+            )?;
+            let rel = format!("notes/sheet_{:02}.png", sheet + 1);
+            let abs = review_dir.join(&rel);
+            fs::write(&abs, png).with_context(|| format!("failed to write {}", abs.display()))?;
+            Some(rel)
+        };
+        out.push(NotesSheetExport {
+            sheet,
+            stroke_count: strokes.len(),
+            image_file,
+            replies,
+        });
+    }
+    Ok(out)
+}
+
+/// The answer text with highlighted words wrapped in `==...==` (Markdown highlight).
+pub fn marked_answer(reply: &InlineReply, turn: Option<usize>) -> String {
+    let Some(text) = reply.answer_text(turn) else {
+        return String::new();
+    };
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut marked = vec![false; words.len()];
+    for h in reply.highlights.iter().filter(|h| h.turn == turn) {
+        for m in marked
+            .iter_mut()
+            .take(h.end_word.min(words.len()))
+            .skip(h.start_word)
+        {
+            *m = true;
+        }
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut i = 0;
+    while i < words.len() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if marked[i] {
+            let start = i;
+            while i < words.len() && marked[i] {
+                i += 1;
+            }
+            out.push_str("==");
+            out.push_str(&words[start..i].join(" "));
+            out.push_str("==");
+        } else {
+            out.push_str(words[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// A reply with its whole thread and highlights, as Markdown list lines.
+pub fn format_reply_markdown(r: &InlineReply, indent: &str) -> String {
+    let mut md = String::new();
+    if let Some(q) = r
+        .handwriting_summary
+        .as_deref()
+        .filter(|q| !q.trim().is_empty())
+    {
+        md.push_str(&format!("{indent}- **You asked:** {q}\n"));
+    }
+    md.push_str(&format!(
+        "{indent}- **Inline reply [{}]:** {}\n",
+        r.provider,
+        marked_answer(r, None)
+    ));
+    for (i, t) in r.thread.iter().enumerate() {
+        md.push_str(&format!(
+            "{indent}  - **You replied:** {}\n",
+            t.user_text.as_deref().unwrap_or("(handwritten reply)")
+        ));
+        md.push_str(&format!(
+            "{indent}  - **{}:** {}\n",
+            t.provider,
+            marked_answer(r, Some(i))
+        ));
+    }
+    let passages = r.highlighted_passages();
+    if !passages.is_empty() {
+        md.push_str(&format!("{indent}- **Highlighted:**\n"));
+        for (_, p) in passages {
+            md.push_str(&format!("{indent}  - \"{p}\"\n"));
+        }
+    }
+    md
 }
 
 pub fn match_stroke_to_anchor<'a>(stroke: &Stroke, page: &'a PageMeta) -> Option<&'a BlockAnchor> {
@@ -528,11 +670,20 @@ fn format_review_markdown(
     }
     md.push_str(&format!("- **Exported:** {}\n", export.submitted_at));
     md.push_str(&format!(
-        "- **Annotated Regions:** {}\n\n",
+        "- **Annotated Regions:** {}\n",
         export.items.len()
     ));
+    let thread_turns: usize = export.all_replies().map(|r| r.thread.len()).sum();
+    let highlights: usize = export
+        .all_replies()
+        .map(|r| r.highlighted_passages().len())
+        .sum();
+    md.push_str(&format!(
+        "- **Notes Sheets:** {} · **Thread Replies:** {thread_turns} · **Highlights:** {highlights}\n\n",
+        export.notes.len()
+    ));
 
-    if export.items.is_empty() {
+    if export.items.is_empty() && export.notes.is_empty() {
         md.push_str("_No handwritten annotations or replies were recorded._\n");
         return md;
     }
@@ -592,10 +743,7 @@ fn format_review_markdown(
         }
 
         for r in &item.replies {
-            md.push_str(&format!(
-                "- **Inline reply [{}]:** {}\n",
-                r.provider, r.reply_text
-            ));
+            md.push_str(&format_reply_markdown(r, ""));
         }
 
         let abs_crop = review_dir.join(&item.crop_image_file);
@@ -607,6 +755,32 @@ fn format_review_markdown(
             "![Annotation {}]({})\n\n",
             item.index, item.crop_image_file
         ));
+    }
+
+    if !export.notes.is_empty() {
+        md.push_str("## Side Notes\n\n");
+        md.push_str(
+            "Handwritten notes the user kept on separate sheets while reading (red ink in the images), with the questions they asked the AI about them.\n\n",
+        );
+        for sheet in &export.notes {
+            md.push_str(&format!(
+                "### Notes sheet {} ({} stroke{})\n\n",
+                sheet.sheet + 1,
+                sheet.stroke_count,
+                if sheet.stroke_count == 1 { "" } else { "s" }
+            ));
+            for r in &sheet.replies {
+                md.push_str(&format_reply_markdown(r, ""));
+            }
+            if let Some(img) = &sheet.image_file {
+                md.push_str(&format!(
+                    "- **Notes image:** `{}`\n",
+                    review_dir.join(img).display()
+                ));
+                md.push_str(&format!("![Notes sheet {}]({img})\n", sheet.sheet + 1));
+            }
+            md.push('\n');
+        }
     }
 
     md
@@ -702,6 +876,8 @@ mod tests {
                     .into(),
                 provider: "CLAUDE".into(),
                 created_at: "2026-11-29T12:01:00Z".into(),
+                thread: Vec::new(),
+                highlights: Vec::new(),
             }],
             submitted_at: "2026-11-29T12:05:00Z".into(),
             device: None,

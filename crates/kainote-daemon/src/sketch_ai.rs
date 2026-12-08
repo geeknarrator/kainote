@@ -560,6 +560,8 @@ fn build_sketch_inline_reply(
         reply_text: clean,
         provider: badge.to_string(),
         created_at: Utc::now().to_rfc3339(),
+        thread: Vec::new(),
+        highlights: Vec::new(),
     })
 }
 

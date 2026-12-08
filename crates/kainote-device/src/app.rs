@@ -21,7 +21,11 @@ use crate::client::DaemonClient;
 use crate::journal::{JournalEntry, LocalJournal};
 
 mod nav;
+mod notes;
+mod threads;
 use nav::{NavState, NavTab};
+use notes::{notes_layout, NotesState, NotesView};
+use threads::{draw_reply_overlay, HighlightSwipe, OverlayGeom, OverlaySpec, ReplyComposer};
 
 const BRAND_NAME: &str = "KAINOTE";
 const BRAND_TAGLINE: &str = "BUILT FOR THINKERS";
@@ -704,13 +708,31 @@ struct ReaderState {
     /// Target viewport width/height for zoom & coordinate clamping.
     disp_w: u32,
     disp_h: u32,
+    /// Reply being handwritten under an AI answer.
+    composer: Option<ReplyComposer>,
+    /// Where AI words and the reply box are in the open overlay.
+    overlay_geom: OverlayGeom,
+    highlight_swipe: Option<HighlightSwipe>,
+    /// Reply id with a follow-up in flight, and its answer.
+    thread_rx: Option<(String, Receiver<Result<InlineReply>>)>,
+    highlight_rx: Option<Receiver<Result<InlineReply>>>,
+    /// Newest messages scrolled away in a single reply card.
+    thread_scroll: usize,
+    /// The side notes sheet.
+    notes: NotesState,
 }
 
 impl ReaderState {
     fn viewport(&self, lay: UiLayout) -> Rect {
         let left = if self.rail_open { lay.rail_w } else { 0 };
         let top = if self.rail_open { lay.reader_top_h } else { 0 };
-        Rect::new(left, top, self.disp_w - left, self.disp_h - top)
+        // The open notes sheet covers the bottom of the page: page ink stops above it.
+        let bottom = if self.notes.view == NotesView::Open {
+            notes_layout(lay).panel.y.saturating_sub(2).max(top + 1)
+        } else {
+            self.disp_h
+        };
+        Rect::new(left, top, self.disp_w - left, bottom - top)
     }
 
     #[inline]
@@ -824,6 +846,13 @@ impl ReaderState {
             last_saved_page: 0,
             disp_w: profile.width,
             disp_h: profile.height,
+            composer: None,
+            overlay_geom: OverlayGeom::default(),
+            highlight_swipe: None,
+            thread_rx: None,
+            highlight_rx: None,
+            thread_scroll: 0,
+            notes: NotesState::default(),
         }
     }
 }
@@ -848,7 +877,7 @@ struct UiButton {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum UiAction {
     // Inbox
     SyncInbox,
@@ -912,6 +941,23 @@ enum UiAction {
     SelectionAskAi,
     SelectionDelete,
     SelectionCancel,
+    // Reply threads on AI answers
+    StartReply(String),
+    SendReply,
+    ClearReply,
+    CancelReply,
+    ThreadEarlier,
+    ThreadLater,
+    OpenReplyById(String),
+    // Side notes sheet
+    ToggleNotes,
+    NotesShow,
+    NotesHide,
+    NotesClose,
+    NotesPrevSheet,
+    NotesNextSheet,
+    NotesNewSheet,
+    NotesAsk,
 }
 
 pub struct App {
@@ -1011,6 +1057,9 @@ impl App {
             Screen::Reader(r) => {
                 if let Some(nav) = &r.nav {
                     nav.tab == NavTab::Search
+                } else if r.composer.is_some() && r.comment_view != CommentView::Closed {
+                    // Fingers write in the reply box.
+                    true
                 } else if r.comment_view != CommentView::Closed {
                     false
                 } else {
@@ -1039,7 +1088,11 @@ impl App {
     /// The tool of the stroke being drawn right now, if any.
     fn active_ink_tool(&self) -> Option<ToolKind> {
         match &self.screen {
-            Screen::Reader(r) => r.active_stroke.as_ref().map(|s| s.tool),
+            Screen::Reader(r) => r
+                .active_stroke
+                .as_ref()
+                .or(r.notes.active.as_ref())
+                .map(|s| s.tool),
             Screen::Sketchpad(s) => s.surface.active_stroke.as_ref().map(|s| s.tool),
             Screen::App(a) => a.surface.active_stroke.as_ref().map(|s| s.tool),
             Screen::Inbox => None,
@@ -1054,6 +1107,13 @@ impl App {
         let canvas = &mut self.canvas;
         let clip = match &self.screen {
             Screen::Reader(r) => {
+                let nl = notes_layout(lay);
+                if r.notes.view == NotesView::Open && rects_intersect(region, nl.ink) {
+                    let clip = clamp_rect_to(region, nl.ink);
+                    notes::paint_notes_ink(canvas, r, &nl, clip);
+                    canvas.take_dirty();
+                    return clip;
+                }
                 let clip = clamp_rect_to(region, r.viewport(lay));
                 if !clip.is_empty() {
                     paint_reader_region(canvas, r, clip);
@@ -1169,6 +1229,10 @@ impl App {
                     r.active_stroke.is_some()
                         || !r.lasso_points.is_empty()
                         || r.nav.as_ref().is_some_and(|n| n.search_active.is_some())
+                        || r.notes.active.is_some()
+                        || r.notes.eraser_active
+                        || r.highlight_swipe.is_some()
+                        || r.composer.as_ref().is_some_and(|c| c.active.is_some())
                 }
                 Screen::Sketchpad(s) => s.surface.active_stroke.is_some(),
                 Screen::App(a) => a.surface.active_stroke.is_some(),
@@ -1230,7 +1294,7 @@ impl App {
                 Screen::App(_) | Screen::Inbox => false,
             };
             let waiting_ai = match &self.screen {
-                Screen::Reader(r) => r.pending_ask.is_some(),
+                Screen::Reader(r) => r.pending_ask.is_some() || r.thread_rx.is_some(),
                 Screen::Sketchpad(s) => s.is_ai_working(),
                 Screen::App(a) => a.ink_rx.is_some() || !a.unsent_strokes.is_empty(),
                 Screen::Inbox => false,
@@ -1282,6 +1346,7 @@ impl App {
 
     fn tick_background(&mut self, backend: &mut dyn PlatformBackend) -> Result<()> {
         self.poll_nav_search();
+        self.poll_threads();
         if let Screen::Reader(r) = &mut self.screen {
             if let Some(rx) = &r.prefetch_rx {
                 while let Ok((pidx, pixels)) = rx.try_recv() {
@@ -1557,8 +1622,14 @@ impl App {
                                 for sid in &reply.stroke_ids {
                                     r.answered_stroke_ids.insert(sid.clone());
                                 }
-                                r.replies.push(reply);
-                                if r.page_idx == page {
+                                // The background reply poll may have brought it in already.
+                                match r.replies.iter_mut().find(|rep| rep.id == reply.id) {
+                                    Some(slot) => *slot = reply,
+                                    None => r.replies.push(reply),
+                                }
+                                let on_open_sheet = r.notes.view == NotesView::Open
+                                    && page == kainote_protocol::notes_page(r.notes.sheet);
+                                if r.page_idx == page || on_open_sheet {
                                     let pen_busy = r
                                         .last_pen_activity
                                         .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
@@ -1581,7 +1652,11 @@ impl App {
                                     page,
                                     anchor_y: y,
                                 });
-                                if r.page_idx == page && r.comment_view != CommentView::Closed {
+                                let on_open_sheet = r.notes.view == NotesView::Open
+                                    && page == kainote_protocol::notes_page(r.notes.sheet);
+                                if (r.page_idx == page && r.comment_view != CommentView::Closed)
+                                    || on_open_sheet
+                                {
                                     self.pending_refresh =
                                         Some(RefreshScope::Full(RefreshMode::Crisp));
                                 }
@@ -1648,7 +1723,9 @@ impl App {
                             r.answered_stroke_ids.insert(sid.clone());
                         }
                         r.queued_notes.retain(|q| q.question_id != rep.id);
-                        if rep.page == cur_page {
+                        let on_open_sheet = r.notes.view == NotesView::Open
+                            && rep.page == kainote_protocol::notes_page(r.notes.sheet);
+                        if rep.page == cur_page || on_open_sheet {
                             newest_on_page = Some(rep.id.clone());
                         }
                         r.replies.push(rep);
@@ -1656,7 +1733,8 @@ impl App {
                     if let Some(new_id) = newest_on_page {
                         let pen_busy = r
                             .last_pen_activity
-                            .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
+                            || r.composer.is_some();
                         if pen_busy {
                             // Never interrupt active handwriting: silently update the right-gutter `C` pin.
                             self.pending_refresh = Some(RefreshScope::AskChromeOnly);
@@ -1866,6 +1944,7 @@ impl App {
             all_page_strokes,
             existing_replies,
             device: (profile.id != DeviceId::Rm1).then_some(profile.id),
+            notes: None,
         };
 
         let client = self.client.clone();
@@ -2660,6 +2739,13 @@ impl App {
                     last_saved_page: start_page,
                     disp_w: self.profile.width,
                     disp_h: self.profile.height,
+                    composer: None,
+                    overlay_geom: OverlayGeom::default(),
+                    highlight_swipe: None,
+                    thread_rx: None,
+                    highlight_rx: None,
+                    thread_scroll: 0,
+                    notes: NotesState::default(),
                 }));
                 self.prefetch_nearby_pages();
                 self.status_msg = None;
@@ -2788,6 +2874,9 @@ impl App {
         if self.nav_open() && ev != InputEvent::Quit {
             let d = self.handle_nav_event(ev, backend)?;
             self.sync_touch_mode(backend);
+            return Ok(d);
+        }
+        if let Some(d) = self.handle_reader_extras(ev, backend)? {
             return Ok(d);
         }
         match ev {
@@ -4126,13 +4215,36 @@ impl App {
                             };
                             self.journal.save(&entry);
                             let n = exp.items.len();
-                            self.status_msg = Some(if n == 0 {
+                            let sheets = exp.notes.len();
+                            let turns: usize = exp.all_replies().map(|r| r.thread.len()).sum();
+                            let marks: usize = exp
+                                .all_replies()
+                                .map(|r| r.highlighted_passages().len())
+                                .sum();
+                            self.status_msg = Some(if n == 0 && sheets == 0 {
                                 "NOTHING TO EXPORT YET".to_string()
                             } else {
-                                format!(
-                                    "EXPORTED {n} REGION{} · AI SUMMARY ON MAC",
-                                    if n == 1 { "" } else { "S" }
-                                )
+                                let mut parts =
+                                    vec![format!("{n} REGION{}", if n == 1 { "" } else { "S" })];
+                                if sheets > 0 {
+                                    parts.push(format!(
+                                        "{sheets} NOTES SHEET{}",
+                                        if sheets == 1 { "" } else { "S" }
+                                    ));
+                                }
+                                if turns > 0 {
+                                    parts.push(format!(
+                                        "{turns} THREAD REPL{}",
+                                        if turns == 1 { "Y" } else { "IES" }
+                                    ));
+                                }
+                                if marks > 0 {
+                                    parts.push(format!(
+                                        "{marks} HIGHLIGHT{}",
+                                        if marks == 1 { "" } else { "S" }
+                                    ));
+                                }
+                                format!("EXPORTED {} · AI SUMMARY ON MAC", parts.join(" + "))
                             });
                         }
                         Err(e) => {
@@ -4325,6 +4437,27 @@ impl App {
             | UiAction::NavDigit(_)
             | UiAction::NavBackspace
             | UiAction::NavGo => self.nav_action(action),
+            UiAction::StartReply(_)
+            | UiAction::SendReply
+            | UiAction::ClearReply
+            | UiAction::CancelReply
+            | UiAction::ThreadEarlier
+            | UiAction::ThreadLater
+            | UiAction::OpenReplyById(_) => {
+                self.thread_action(&action);
+                self.sync_touch_mode(backend);
+            }
+            UiAction::ToggleNotes
+            | UiAction::NotesShow
+            | UiAction::NotesHide
+            | UiAction::NotesClose
+            | UiAction::NotesPrevSheet
+            | UiAction::NotesNextSheet
+            | UiAction::NotesNewSheet
+            | UiAction::NotesAsk => {
+                self.notes_action(&action);
+                self.sync_touch_mode(backend);
+            }
             UiAction::SelectionAskAi => {
                 let selected_strokes = if let Screen::Reader(r) = &mut self.screen {
                     if let Some(sel) = r.selection.take() {
@@ -5061,6 +5194,23 @@ impl App {
     }
 
     /// Returns `(exp_r, page_pill, arc_r, c_rect, ask_r, undo_r, touch_toggle_r, zoom_r)`.
+    /// The NOTES button: left of UNDO in the top bar, or of the UNDO pill when the rail is
+    /// folded away.
+    fn reader_notes_rect(&self, rail_open: bool) -> Rect {
+        let lay = self.layout;
+        let btn_h = if lay.compact { 38 } else { 40 };
+        let w = if lay.compact { 86 } else { 104 };
+        if rail_open {
+            let (_, _, _, _, _, undo_r, _, _) = self.reader_top_bar_rects();
+            let gap = if lay.compact { 6 } else { 8 };
+            Rect::new(undo_r.x - gap - w, (lay.reader_top_h - btn_h) / 2, w, btn_h)
+        } else {
+            let (_, _, undo_pill, _, _) = self.reader_collapsed_rects();
+            let gap = if lay.compact { 8 } else { 10 };
+            Rect::new(undo_pill.x - gap - w, 10, w, btn_h)
+        }
+    }
+
     fn reader_top_bar_rects(&self) -> (Rect, Rect, Rect, Rect, Rect, Rect, Option<Rect>, Rect) {
         let lay = self.layout;
         let top_h = lay.reader_top_h;
@@ -5084,12 +5234,15 @@ impl App {
         let ask_r = Rect::new(c_rect.x - gap - ask_w, btn_y, ask_w, btn_h);
         let undo_r = Rect::new(ask_r.x - gap - undo_w, btn_y, undo_w, btn_h);
 
+        // The NOTES button sits between UNDO and the rest.
+        let notes_w = if lay.compact { 86 } else { 104 };
+        let before_notes_x = undo_r.x - gap - notes_w;
         let (touch_toggle_r, before_zoom_x) = if !self.profile.has_emr_stylus {
             let td_w = 78u32;
-            let td_r = Rect::new(undo_r.x - gap - td_w, btn_y, td_w, btn_h);
+            let td_r = Rect::new(before_notes_x - gap - td_w, btn_y, td_w, btn_h);
             (Some(td_r), td_r.x)
         } else {
-            (None, undo_r.x)
+            (None, before_notes_x)
         };
         let zoom_w = if lay.compact { 88 } else { 102 };
         let zoom_r = Rect::new(before_zoom_x - gap - zoom_w, btn_y, zoom_w, btn_h);
@@ -5116,12 +5269,14 @@ impl App {
         let c_pill = Rect::new(p_x - gap - c_w - 2, y, c_w, btn_h);
         let undo_w = if lay.compact { 84 } else { 96 };
         let undo_pill = Rect::new(c_pill.x - gap - undo_w, y, undo_w, btn_h);
+        let notes_w = if lay.compact { 86 } else { 104 };
+        let before_notes_x = undo_pill.x - gap - notes_w;
         let (touch_toggle_r, before_zoom_x) = if !self.profile.has_emr_stylus {
             let td_w = 78u32;
-            let td_r = Rect::new(undo_pill.x - gap - td_w, y, td_w, btn_h);
+            let td_r = Rect::new(before_notes_x - gap - td_w, y, td_w, btn_h);
             (Some(td_r), td_r.x)
         } else {
-            (None, undo_pill.x)
+            (None, before_notes_x)
         };
         let zoom_w = if lay.compact { 88 } else { 102 };
         let zoom_pill = Rect::new(before_zoom_x - gap - zoom_w, y, zoom_w, btn_h);
@@ -5359,6 +5514,10 @@ impl App {
             }
 
             self.draw_swiss_pill_opt(undo_pill, "UNDO", false, UiAction::Undo, true);
+            let notes_on =
+                matches!(&self.screen, Screen::Reader(r) if r.notes.view != NotesView::Closed);
+            let notes_pill = self.reader_notes_rect(false);
+            self.draw_swiss_pill_opt(notes_pill, "NOTES", notes_on, UiAction::ToggleNotes, true);
 
             if is_loading || !replies.is_empty() || comments_open {
                 let label = if is_loading {
@@ -5394,7 +5553,11 @@ impl App {
             );
         }
 
-        // 4. Right-gutter inline `C1`/`C2`/`C..` comment pins + optional decoupled Comments Overlay.
+        // 4. Right-gutter inline `C1`/`C2`/`C..` comment pins, the notes sheet, then the reply
+        //    overlay on top of everything.
+        let notes_open =
+            matches!(&self.screen, Screen::Reader(r) if r.notes.view == NotesView::Open);
+        let sheet_top = notes_layout(lay).panel.y;
         let pin_buttons = draw_gutter_comment_pins(
             &mut self.canvas,
             &self.text,
@@ -5406,38 +5569,20 @@ impl App {
             pan_y,
             if rail_open { lay.reader_top_h + 14 } else { 66 },
         );
+        self.render_notes();
         if !comments_open {
             for (pin, action) in pin_buttons {
-                self.buttons.push(UiButton { rect: pin, action });
+                // Pins under the open notes sheet are covered by it.
+                if !(notes_open && pin.bottom() > sheet_top) {
+                    self.buttons.push(UiButton { rect: pin, action });
+                }
             }
             if let Screen::Reader(r) = &mut self.screen {
                 r.comments_overlay_rect = None;
+                r.overlay_geom = OverlayGeom::default();
             }
         } else {
-            let (overlay_rect, close_btn, all_btn) = draw_comments_overlay(
-                &mut self.canvas,
-                &self.text,
-                lay,
-                page_idx,
-                &comment_view,
-                &strokes,
-                &replies,
-                &queued,
-                is_loading,
-            );
-            if let Screen::Reader(r) = &mut self.screen {
-                r.comments_overlay_rect = Some(overlay_rect);
-            }
-            self.buttons.push(UiButton {
-                rect: close_btn,
-                action: UiAction::CloseComments,
-            });
-            if let Some(ab) = all_btn {
-                self.buttons.push(UiButton {
-                    rect: ab,
-                    action: UiAction::ToggleCommentsAll,
-                });
-            }
+            self.render_reader_reply_overlay(&strokes, is_loading);
         }
     }
 
@@ -5534,6 +5679,10 @@ impl App {
         }
 
         // 2. Update ONLY the 66px right gutter with `C..` / `C1` pins + refresh their hitboxes.
+        //    The open notes sheet covers the gutter, so it waits for the next full redraw.
+        if matches!(&self.screen, Screen::Reader(r) if r.notes.view == NotesView::Open) {
+            return Ok(());
+        }
         self.buttons
             .retain(|b| !matches!(b.action, UiAction::OpenComment(_)));
         let pin_buttons = draw_gutter_comment_pins(
@@ -5943,29 +6092,25 @@ impl App {
                     s.comments_overlay_rect = None;
                 }
             } else {
-                let (overlay_rect, close_btn, all_btn) = draw_comments_overlay(
-                    &mut self.canvas,
-                    &self.text,
-                    lay,
-                    0,
-                    &comment_view,
-                    &strokes,
-                    &replies,
-                    &[],
-                    is_loading,
-                );
+                let spec = OverlaySpec {
+                    view: &comment_view,
+                    replies: &replies,
+                    page_strokes: &strokes,
+                    tag: "C",
+                    place: "P01".into(),
+                    loading: is_loading.then(|| "ANALYZING HANDWRITING...".to_string()),
+                    interactive: false,
+                    composer: None,
+                    thread_pending: None,
+                    scroll: 0,
+                    left_limit: 0,
+                };
+                let out = draw_reply_overlay(&mut self.canvas, &self.text, lay, &spec);
                 if let Screen::Sketchpad(s) = &mut self.screen {
-                    s.comments_overlay_rect = Some(overlay_rect);
+                    s.comments_overlay_rect = Some(out.rect);
                 }
-                self.buttons.push(UiButton {
-                    rect: close_btn,
-                    action: UiAction::CloseComments,
-                });
-                if let Some(ab) = all_btn {
-                    self.buttons.push(UiButton {
-                        rect: ab,
-                        action: UiAction::ToggleCommentsAll,
-                    });
+                for (rect, action) in out.buttons {
+                    self.buttons.push(UiButton { rect, action });
                 }
             }
         }
@@ -6336,7 +6481,7 @@ impl App {
         let title_limit = if zoomed {
             zoom_r.x
         } else {
-            touch_toggle_r.map_or(undo_r.x, |r| r.x)
+            touch_toggle_r.map_or(self.reader_notes_rect(true).x, |r| r.x)
         };
         let max_title_w = title_limit.saturating_sub(title_x + 12) as f32;
         let title_sz = if lay.compact { 17.5 } else { 20.0 };
@@ -6382,6 +6527,12 @@ impl App {
             UiAction::Undo,
             register,
         );
+
+        // [NOTES] opens the side notes sheet (filled while it is open or hidden).
+        let notes_on =
+            matches!(&self.screen, Screen::Reader(r) if r.notes.view != NotesView::Closed);
+        let notes_r = self.reader_notes_rect(true);
+        self.draw_swiss_pill_opt(notes_r, "NOTES", notes_on, UiAction::ToggleNotes, register);
 
         // Pull-based [ASK AI] button
         self.draw_swiss_icon_label_btn_opt(
@@ -6716,326 +6867,6 @@ impl App {
             None,
         );
     }
-}
-
-/// Draws a compact, auto-sized floating AI Comments Overlay.
-/// - When `view == CommentView::Single(id)`: shows ONLY that single comment (`Q:` + `A:`), anchored
-///   vertically near its right-gutter `C` pin, with an `[ALL]` button if >1 comments exist.
-/// - When `view == CommentView::All`: shows all comments on this page cleanly stacked.
-///
-/// Returns `(actual_overlay_rect, close_btn_rect, optional_all_btn_rect)`.
-#[allow(clippy::too_many_arguments)]
-fn draw_comments_overlay(
-    canvas: &mut Canvas,
-    text: &TextRenderer,
-    lay: UiLayout,
-    page_idx: usize,
-    view: &CommentView,
-    page_strokes: &[Stroke],
-    replies: &[InlineReply],
-    queued: &[QueuedMarginNote],
-    is_loading: bool,
-) -> (Rect, Rect, Option<Rect>) {
-    let max_r = lay.comments_overlay_rect;
-    let header_h = 64u32;
-    let card_x = max_r.x + 18;
-    let card_w = max_r.w.saturating_sub(36);
-    let inner_w = card_w.saturating_sub(32) as f32;
-
-    // Filter to either the single selected comment or all comments on this page.
-    let visible_replies: Vec<(usize, &InlineReply)> = match view {
-        CommentView::Single(target_id) => {
-            let found: Vec<(usize, &InlineReply)> = replies
-                .iter()
-                .enumerate()
-                .filter(|(_, rep)| rep.id == *target_id)
-                .collect();
-            if found.is_empty() {
-                replies.iter().enumerate().collect()
-            } else {
-                found
-            }
-        }
-        _ => replies.iter().enumerate().collect(),
-    };
-    let is_single_mode = matches!(view, CommentView::Single(_)) && visible_replies.len() == 1;
-
-    let (font_px, line_h, gap) = if visible_replies.len() <= 3 {
-        (21.0f32, 28u32, 16u32)
-    } else {
-        (18.0f32, 24u32, 12u32)
-    };
-
-    struct CardLayout<'a> {
-        num: usize,
-        rep: &'a InlineReply,
-        q_lines: Vec<String>,
-        a_lines: Vec<String>,
-        card_h: u32,
-    }
-    let mut layouts = Vec::with_capacity(visible_replies.len());
-    for (idx, rep) in &visible_replies {
-        let q_lines: Vec<String> = rep
-            .handwriting_summary
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|q| text.wrap_text(&format!("Q: {q}"), 17.5, FontStyle::Mono, inner_w))
-            .unwrap_or_default();
-        let a_lines = text.wrap_text(&rep.reply_text, font_px, FontStyle::Sans, inner_w);
-        let q_block_h = if q_lines.is_empty() {
-            0
-        } else {
-            (q_lines.len() as u32) * 24 + 14
-        };
-        let a_block_h = (a_lines.len().max(1) as u32) * line_h;
-        let card_h = 46 + q_block_h + a_block_h + 18;
-        layouts.push(CardLayout {
-            num: idx + 1,
-            rep,
-            q_lines,
-            a_lines,
-            card_h,
-        });
-    }
-
-    let show_loading_card = is_loading && !is_single_mode;
-    let hint_lines = if layouts.is_empty() && !show_loading_card {
-        text.wrap_text(
-            "Write a question anywhere on this page and tap [ASK AI] in the top bar (or Lasso-circle any specific note -> ASK AI). Unasked personal notes are left untouched.",
-            21.0,
-            FontStyle::Sans,
-            inner_w,
-        )
-    } else {
-        Vec::new()
-    };
-
-    let mut content_h = header_h + 20;
-    if show_loading_card {
-        content_h += 66 + 16;
-    }
-    if !hint_lines.is_empty() {
-        content_h += (hint_lines.len() as u32) * 30 + 18;
-    } else {
-        for (i, lay) in layouts.iter().enumerate() {
-            content_h += lay.card_h;
-            if i + 1 < layouts.len() {
-                content_h += gap;
-            }
-        }
-        content_h += 22;
-    }
-    let actual_h = content_h.clamp(190, max_r.h);
-
-    // Anchor Single comment card vertically right next to its `C` pin (clamped cleanly on screen).
-    let overlay_y = if is_single_mode {
-        let rep = layouts[0].rep;
-        let anchor_y =
-            compute_strokes_bounds(page_strokes, &rep.stroke_ids, canvas.width, canvas.height)
-                .map(|b| b.y)
-                .unwrap_or(rep.placement.y);
-        let max_y = lay.h.saturating_sub(actual_h + 24);
-        anchor_y
-            .saturating_sub(32)
-            .clamp(max_r.y, max_y.max(max_r.y))
-    } else {
-        max_r.y
-    };
-    let r = Rect::new(max_r.x, overlay_y, max_r.w, actual_h);
-
-    // Industrial hard shadow + white card frame
-    canvas.fill_rect(Rect::new(r.x + 8, r.y + 8, r.w, r.h), 40);
-    canvas.fill_rect(r, 255);
-    canvas.stroke_rect(r, 3, 18);
-
-    // Dithered top header bar inside the overlay
-    fill_dither_light(
-        canvas,
-        Rect::new(r.x + 3, r.y + 3, r.w - 6, header_h - 3),
-        246,
-        200,
-    );
-    canvas.draw_hline(r.x, r.y + header_h, r.w, 2, 18);
-
-    let title = if is_single_mode {
-        format!("COMMENT C{} // P{:02}", layouts[0].num, page_idx + 1)
-    } else {
-        format!("COMMENTS // P{:02} [{:02}]", page_idx + 1, replies.len())
-    };
-    text.draw_text(
-        canvas,
-        (r.x + 20) as i32,
-        (r.y + 21) as i32,
-        &title,
-        21.0,
-        15,
-        FontStyle::Mono,
-        Some(r),
-    );
-
-    // Optional [ALL N] button when viewing a single comment on a page with multiple comments
-    let all_btn = if is_single_mode && replies.len() > 1 {
-        let ab = Rect::new(r.right() - 224, r.y + 12, 92, 40);
-        canvas.fill_rect(ab, 255);
-        canvas.stroke_rect(ab, 2, 18);
-        let lbl = format!("ALL {}", replies.len());
-        let tw = text.measure_width(&lbl, 17.5, FontStyle::Mono);
-        text.draw_text(
-            canvas,
-            (ab.x as f32 + (ab.w as f32 - tw) * 0.5).round() as i32,
-            (ab.y + 11) as i32,
-            &lbl,
-            17.5,
-            18,
-            FontStyle::Mono,
-            Some(ab),
-        );
-        Some(ab)
-    } else {
-        None
-    };
-
-    // Close button in top-right of the overlay
-    let close_btn = Rect::new(r.right() - 122, r.y + 12, 108, 40);
-    canvas.fill_rect(close_btn, 18);
-    let close_lbl = "CLOSE x";
-    let cw = text.measure_width(close_lbl, 18.0, FontStyle::Mono);
-    text.draw_text(
-        canvas,
-        (close_btn.x as f32 + (close_btn.w as f32 - cw) * 0.5).round() as i32,
-        (close_btn.y + 11) as i32,
-        close_lbl,
-        18.0,
-        255,
-        FontStyle::Mono,
-        Some(close_btn),
-    );
-
-    let mut y = r.y + header_h + 18;
-    let bot_limit = r.bottom().saturating_sub(14);
-
-    if show_loading_card {
-        let load_r = Rect::new(card_x, y, card_w, 66);
-        canvas.fill_rect(load_r, 242);
-        canvas.stroke_rect(load_r, 2, 18);
-        canvas.fill_rect(Rect::new(load_r.x, load_r.y, 8, load_r.h), 18);
-        let msg = if let Some(q) = queued.last() {
-            format!("C  ANALYZING HANDWRITING... [{}]", q.question_id)
-        } else {
-            "C  ANALYZING HANDWRITING...".to_string()
-        };
-        text.draw_text(
-            canvas,
-            (load_r.x + 20) as i32,
-            (load_r.y + 22) as i32,
-            &msg,
-            19.0,
-            18,
-            FontStyle::Mono,
-            Some(load_r),
-        );
-        y = load_r.bottom() + 16;
-    }
-
-    if !hint_lines.is_empty() {
-        for line in hint_lines {
-            text.draw_text(
-                canvas,
-                (card_x + 8) as i32,
-                y as i32,
-                &line,
-                21.0,
-                75,
-                FontStyle::Sans,
-                Some(r),
-            );
-            y += 30;
-        }
-        return (r, close_btn, all_btn);
-    }
-
-    for lay in layouts {
-        if y + 72 >= bot_limit {
-            break;
-        }
-        let card_h = lay.card_h.min(bot_limit.saturating_sub(y));
-        let card = Rect::new(card_x, y, card_w, card_h);
-
-        canvas.fill_rect(card, 248);
-        canvas.stroke_rect(card, 2, 24);
-        canvas.fill_rect(Rect::new(card.x, card.y, 6, card.h), 18);
-
-        let badge_w = (text.measure_width(&lay.rep.provider, 15.0, FontStyle::Mono) as u32 + 20)
-            .max(76)
-            .min(card.w.saturating_sub(80));
-        let badge_r = Rect::new(card.x + 16, card.y + 10, badge_w, 24);
-        canvas.fill_rect(badge_r, 18);
-        text.draw_text(
-            canvas,
-            (badge_r.x + 10) as i32,
-            (badge_r.y + 5) as i32,
-            &lay.rep.provider,
-            15.0,
-            255,
-            FontStyle::Mono,
-            Some(badge_r),
-        );
-        let idx_tag = format!("C{}", lay.num);
-        text.draw_text(
-            canvas,
-            (card.right() - 44) as i32,
-            (card.y + 13) as i32,
-            &idx_tag,
-            15.0,
-            100,
-            FontStyle::Mono,
-            Some(card),
-        );
-
-        let mut ty = card.y + 44;
-        if !lay.q_lines.is_empty() {
-            for line in lay.q_lines {
-                if ty + 22 > card.bottom() {
-                    break;
-                }
-                text.draw_text(
-                    canvas,
-                    (card.x + 16) as i32,
-                    ty as i32,
-                    &line,
-                    17.5,
-                    60,
-                    FontStyle::Mono,
-                    Some(card),
-                );
-                ty += 24;
-            }
-            canvas.draw_hline(card.x + 16, ty + 3, card.w - 32, 1, 185);
-            ty += 12;
-        }
-
-        for line in lay.a_lines {
-            if ty + line_h > card.bottom() + 4 {
-                break;
-            }
-            text.draw_text(
-                canvas,
-                (card.x + 16) as i32,
-                ty as i32,
-                &line,
-                font_px,
-                15,
-                FontStyle::Sans,
-                Some(card),
-            );
-            ty += line_h;
-        }
-
-        y = card.bottom() + gap;
-    }
-
-    (r, close_btn, all_btn)
 }
 
 /// Draws crisp, non-overlapping `C1` / `C2` / `C..` comment pins in the pristine right gutter
@@ -8213,6 +8044,8 @@ mod tests {
             reply_text: "Hello".into(),
             provider: "LOCAL".into(),
             created_at: "now".into(),
+            thread: Vec::new(),
+            highlights: Vec::new(),
         });
         app.screen = Screen::Sketchpad(Box::new(sk));
         app.render_screen(Some(90));
@@ -9079,6 +8912,8 @@ mod tests {
             reply_text: "Reply".into(),
             provider: "LOCAL".into(),
             created_at: "now".into(),
+            thread: Vec::new(),
+            highlights: Vec::new(),
         });
         app.screen = Screen::Reader(Box::new(reader));
         app.render_screen(Some(88));
@@ -9114,6 +8949,8 @@ mod tests {
             reply_text: "Hi".into(),
             provider: "LOCAL".into(),
             created_at: "now".into(),
+            thread: Vec::new(),
+            highlights: Vec::new(),
         });
         app.screen = Screen::Sketchpad(Box::new(sk));
         app.render_screen(Some(88));
