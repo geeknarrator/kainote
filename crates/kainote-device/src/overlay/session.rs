@@ -428,6 +428,8 @@ impl Annotator {
                     reply_text: resp.reply_text,
                     provider: resp.provider,
                     created_at: chrono::Utc::now().to_rfc3339(),
+                    thread: Vec::new(),
+                    highlights: Vec::new(),
                 });
                 self.changed = true;
                 let old_status = self.status_rect();

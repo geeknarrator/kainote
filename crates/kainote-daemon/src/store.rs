@@ -8,11 +8,12 @@ use std::time::{Duration, SystemTime};
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use kainote_protocol::auth::is_safe_id;
+use kainote_protocol::normalize_highlights;
 use kainote_protocol::{
     AgentReplyRequest, AskInlineRequest, AskInlineResponse, AutosaveRequest, DeviceId, DocCategory,
     DocKind, DocManifest, DocSearchResponse, DocStatus, DocSummary, InlineReply, PendingQuestion,
-    PushDocRequest, PushDocResponse, ReviewExport, ReviewSubmission, SketchAskRequest,
-    SketchAskResponse, SketchTaskStatus, Stroke,
+    PushDocRequest, PushDocResponse, ReplyHighlight, ReviewExport, ReviewSubmission,
+    SketchAskRequest, SketchAskResponse, SketchTaskStatus, Stroke, ThreadReplyRequest, ThreadTurn,
 };
 use uuid::Uuid;
 
@@ -824,6 +825,130 @@ impl Store {
         })
     }
 
+    /// Answers a handwritten reply to an AI reply and appends both to the reply's thread.
+    /// The bot is called without holding the document lock, so autosaves are never blocked.
+    pub fn reply_in_thread(
+        &self,
+        id: &str,
+        reply_id: &str,
+        cfg: &AppConfig,
+        req: ThreadReplyRequest,
+    ) -> Result<InlineReply> {
+        if cfg.reply.trim().is_empty() {
+            bail!("no reply bot configured: set `reply` in ~/.kainote/config.toml");
+        }
+        let bot = cfg.bot(&cfg.reply)?.clone();
+        let badge = cfg.reply.trim().to_ascii_uppercase();
+
+        let (prompt, images) = {
+            let doc_lock = self.doc_mutex(id);
+            let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let manifest = self.load_manifest_unlocked(id)?;
+            let sub = self
+                .load_submission_unlocked(id)?
+                .with_context(|| format!("document `{id}` has no replies"))?;
+            let reply = sub
+                .replies
+                .iter()
+                .find(|r| r.id == reply_id)
+                .with_context(|| format!("reply `{reply_id}` not found"))?;
+            let context = reply
+                .anchor_id
+                .as_deref()
+                .and_then(|aid| {
+                    manifest
+                        .pages
+                        .get(reply.page)
+                        .and_then(|p| p.blocks.iter().find(|b| b.id == aid))
+                })
+                .map(|b| b.text_excerpt.clone())
+                .unwrap_or_default();
+            let prompt =
+                crate::ai::build_thread_prompt(&manifest, reply, &context, cfg.reply_max_words);
+            let mut images = vec![crate::ai::render_reply_box_png(
+                &req.strokes,
+                req.box_w,
+                req.box_h,
+            )?];
+            // The crop the first question was asked with, when it is still on disk.
+            for dir in [self.answered_questions_dir(), self.pending_questions_dir()] {
+                if let Ok(bytes) = fs::read(dir.join(format!("{reply_id}.png"))) {
+                    images.push(bytes);
+                    break;
+                }
+            }
+            (prompt, images)
+        };
+
+        println!("[thread] id={id} reply={reply_id} asking {badge}...");
+        let raw = crate::bots::complete(
+            &bot,
+            &BotRequest {
+                system: "",
+                prompt: &prompt,
+                images: &images,
+                search: None,
+                max_output_tokens: 400,
+            },
+        )
+        .context("thread reply bot call failed")?;
+        let (user_text, answer) = parse_qa_reply(&raw, None);
+        if answer.trim().is_empty() {
+            bail!("the reply bot returned an empty answer");
+        }
+
+        let doc_lock = self.doc_mutex(id);
+        let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut manifest = self.load_manifest_unlocked(id)?;
+        let mut sub = self
+            .load_submission_unlocked(id)?
+            .with_context(|| format!("document `{id}` has no replies"))?;
+        let reply = sub
+            .replies
+            .iter_mut()
+            .find(|r| r.id == reply_id)
+            .with_context(|| format!("reply `{reply_id}` was removed"))?;
+        reply.thread.push(ThreadTurn {
+            id: Uuid::new_v4().to_string()[..8].to_string(),
+            strokes: req.strokes,
+            box_w: req.box_w,
+            box_h: req.box_h,
+            user_text,
+            reply_text: answer,
+            provider: badge,
+            created_at: Utc::now().to_rfc3339(),
+        });
+        let updated = reply.clone();
+        sub.submitted_at = Utc::now().to_rfc3339();
+        manifest.summary.updated_at = Utc::now().to_rfc3339();
+        self.save_submission_and_manifest_unlocked(id, &sub, &manifest)?;
+        Ok(updated)
+    }
+
+    /// Replaces the highlighted words of one AI reply.
+    pub fn set_reply_highlights(
+        &self,
+        id: &str,
+        reply_id: &str,
+        highlights: &[ReplyHighlight],
+    ) -> Result<InlineReply> {
+        let doc_lock = self.doc_mutex(id);
+        let _guard = doc_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let manifest = self.load_manifest_unlocked(id)?;
+        let mut sub = self
+            .load_submission_unlocked(id)?
+            .with_context(|| format!("document `{id}` has no replies"))?;
+        let reply = sub
+            .replies
+            .iter_mut()
+            .find(|r| r.id == reply_id)
+            .with_context(|| format!("reply `{reply_id}` not found"))?;
+        reply.highlights = clamp_highlights(reply, highlights);
+        let updated = reply.clone();
+        self.save_submission_and_manifest_unlocked(id, &sub, &manifest)?;
+        Ok(updated)
+    }
+
     /// Lists pending handwritten questions waiting for an independent agent to reply (FIFO order).
     pub fn list_pending_questions(&self) -> Result<Vec<PendingQuestion>> {
         let mut out = Vec::new();
@@ -917,6 +1042,8 @@ impl Store {
             reply_text: clean_text,
             provider: badge,
             created_at: Utc::now().to_rfc3339(),
+            thread: Vec::new(),
+            highlights: Vec::new(),
         };
 
         sub.replies.push(reply.clone());
@@ -977,8 +1104,16 @@ impl Store {
         }
         if let Ok(Some(existing)) = self.load_submission_unlocked(id) {
             for r in existing.replies {
-                if !submission.replies.iter().any(|cur| cur.id == r.id) {
-                    submission.replies.push(r);
+                match submission.replies.iter_mut().find(|cur| cur.id == r.id) {
+                    // Threads only grow on the daemon, so its copy is never behind the
+                    // tablet's; highlights are made on the tablet, so its copy wins.
+                    Some(cur) => {
+                        if r.thread.len() > cur.thread.len() {
+                            cur.thread = r.thread;
+                        }
+                        cur.highlights = clamp_highlights(cur, &cur.highlights.clone());
+                    }
+                    None => submission.replies.push(r),
                 }
             }
         }
@@ -1316,6 +1451,22 @@ impl Store {
     }
 }
 
+/// Drops highlight runs that point past the end of their answer and merges the rest.
+fn clamp_highlights(reply: &InlineReply, hs: &[ReplyHighlight]) -> Vec<ReplyHighlight> {
+    let clamped: Vec<ReplyHighlight> = hs
+        .iter()
+        .filter_map(|h| {
+            let words = reply.answer_text(h.turn)?.split_whitespace().count();
+            Some(ReplyHighlight {
+                turn: h.turn,
+                start_word: h.start_word.min(words),
+                end_word: h.end_word.min(words),
+            })
+        })
+        .collect();
+    normalize_highlights(&clamped)
+}
+
 fn load_saved_figures(figs_dir: &Path) -> HashMap<String, GrayBitmap> {
     let mut map = HashMap::new();
     let Ok(entries) = fs::read_dir(figs_dir) else {
@@ -1470,6 +1621,259 @@ mod tests {
         }
     }
 
+    fn notes_stroke(id: &str, sheet: usize, y: f32) -> Stroke {
+        Stroke {
+            id: id.to_string(),
+            page: kainote_protocol::notes_page(sheet),
+            tool: ToolKind::Pen,
+            width: 3.0,
+            points: vec![
+                StrokePoint {
+                    x: 40.0,
+                    y,
+                    pressure: 0.8,
+                },
+                StrokePoint {
+                    x: 400.0,
+                    y: y + 20.0,
+                    pressure: 0.8,
+                },
+            ],
+            timestamp_ms: 1,
+            author_is_ai: false,
+        }
+    }
+
+    #[test]
+    fn threads_highlights_and_notes_questions_survive_export() {
+        let tmp = std::env::temp_dir().join(format!("kainote_store_thread_{}", Uuid::new_v4()));
+        let store = Store::open(tmp.clone()).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.reply = cfg.bots.keys().next().cloned().unwrap();
+        let badge = cfg.reply.to_ascii_uppercase();
+        let pushed = store
+            .push_doc(PushDocRequest {
+                title: "Thread Doc".into(),
+                category: DocCategory::Plan,
+                source: None,
+                kind: DocKind::Markdown,
+                content: "# Joins\n\nGrace hash joins partition both inputs before joining.\n"
+                    .into(),
+                source_path: None,
+                source_url: None,
+                author: None,
+            })
+            .unwrap();
+        let id = pushed.id.clone();
+
+        // 1. A margin question on page 1, answered at once.
+        let q = make_margin_stroke("q1", 300.0, 1);
+        let first = crate::bots::with_mock(
+            |_, _| Ok("Q: why partition?\nA: So each part fits in memory.".into()),
+            || {
+                store.ask_inline_opt(
+                    &id,
+                    &cfg,
+                    AskInlineRequest {
+                        doc_id: id.clone(),
+                        page: 0,
+                        new_strokes: vec![q.clone()],
+                        all_page_strokes: vec![q.clone()],
+                        existing_replies: Vec::new(),
+                        device: None,
+                        notes: None,
+                    },
+                    true,
+                )
+            },
+        )
+        .unwrap()
+        .reply
+        .unwrap();
+
+        // 2. The user writes back under the answer; the reply joins the same thread.
+        let seen = std::rc::Rc::new(std::cell::RefCell::new((0usize, String::new())));
+        let seen2 = seen.clone();
+        let mut box_stroke = make_margin_stroke("b1", 40.0, 2);
+        for p in &mut box_stroke.points {
+            p.x -= 900.0;
+        }
+        let threaded = crate::bots::with_mock(
+            move |_, req| {
+                *seen2.borrow_mut() = (req.images.len(), req.prompt.to_string());
+                Ok("Q: what if it does not fit?\nA: Partition again, recursively.".into())
+            },
+            || {
+                store.reply_in_thread(
+                    &id,
+                    &first.id,
+                    &cfg,
+                    ThreadReplyRequest {
+                        strokes: vec![box_stroke.clone()],
+                        box_w: 1200,
+                        box_h: 400,
+                        device: None,
+                    },
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(threaded.thread.len(), 1);
+        let turn = &threaded.thread[0];
+        assert_eq!(turn.user_text.as_deref(), Some("what if it does not fit?"));
+        assert_eq!(turn.reply_text, "Partition again, recursively.");
+        assert_eq!(turn.provider, badge);
+        let (images, prompt) = seen.borrow().clone();
+        assert_eq!(images, 2, "reply box + the original question's crop");
+        assert!(prompt.contains("So each part fits in memory."));
+        assert!(prompt.contains("USER: why partition?"));
+
+        // 3. Highlights are clamped to the answer and merged.
+        let hl = store
+            .set_reply_highlights(
+                &id,
+                &first.id,
+                &[
+                    ReplyHighlight {
+                        turn: None,
+                        start_word: 1,
+                        end_word: 3,
+                    },
+                    ReplyHighlight {
+                        turn: None,
+                        start_word: 2,
+                        end_word: 4,
+                    },
+                    ReplyHighlight {
+                        turn: Some(0),
+                        start_word: 2,
+                        end_word: 99,
+                    },
+                    ReplyHighlight {
+                        turn: Some(7),
+                        start_word: 0,
+                        end_word: 1,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            hl.highlights,
+            vec![
+                ReplyHighlight {
+                    turn: None,
+                    start_word: 1,
+                    end_word: 4
+                },
+                ReplyHighlight {
+                    turn: Some(0),
+                    start_word: 2,
+                    end_word: 3
+                },
+            ]
+        );
+        assert_eq!(
+            hl.highlighted_passages(),
+            vec![
+                (None, "each part fits".to_string()),
+                (Some(0), "recursively.".to_string())
+            ]
+        );
+
+        // 4. A question asked on the notes sheet gets the reading page as context.
+        let n1 = notes_stroke("n1", 0, 60.0);
+        let seen_notes = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let seen_notes2 = seen_notes.clone();
+        let notes_reply = crate::bots::with_mock(
+            move |_, req| {
+                *seen_notes2.borrow_mut() = req.prompt.to_string();
+                Ok("Q: cost of a hash join?\nA: Linear in both inputs.".into())
+            },
+            || {
+                store.ask_inline_opt(
+                    &id,
+                    &cfg,
+                    AskInlineRequest {
+                        doc_id: id.clone(),
+                        page: kainote_protocol::notes_page(0),
+                        new_strokes: vec![n1.clone()],
+                        all_page_strokes: vec![n1.clone()],
+                        existing_replies: Vec::new(),
+                        device: None,
+                        notes: Some(kainote_protocol::NotesAskContext {
+                            reading_page: 0,
+                            sheet_w: 1250,
+                            sheet_h: 1200,
+                        }),
+                    },
+                    true,
+                )
+            },
+        )
+        .unwrap()
+        .reply
+        .unwrap();
+        assert!(notes_reply.is_notes());
+        assert_eq!(notes_reply.page, kainote_protocol::notes_page(0));
+        let np = seen_notes.borrow().clone();
+        assert!(np.contains("side notes"), "{np}");
+        assert!(np.contains("Grace hash joins partition"), "{np}");
+
+        // 5. The tablet exports with a stale copy of the reply (no thread yet) but its own
+        //    highlights: the thread is kept, and the tablet's highlights win.
+        let mut stale = first.clone();
+        stale.highlights = vec![ReplyHighlight {
+            turn: None,
+            start_word: 0,
+            end_word: 1,
+        }];
+        let sub = ReviewSubmission {
+            doc_id: id.clone(),
+            strokes: vec![q.clone(), n1.clone()],
+            stamps: Vec::new(),
+            replies: vec![stale],
+            submitted_at: String::new(),
+            device: None,
+        };
+        let export = store.submit_review(&id, sub).unwrap();
+        let saved = store.load_submission(&id).unwrap().unwrap();
+        let merged = saved.replies.iter().find(|r| r.id == first.id).unwrap();
+        assert_eq!(merged.thread.len(), 1);
+        assert_eq!(merged.highlights[0].end_word, 1);
+        assert!(saved.replies.iter().any(|r| r.id == notes_reply.id));
+
+        assert_eq!(export.notes.len(), 1);
+        assert_eq!(export.notes[0].replies.len(), 1);
+        assert_eq!(export.notes[0].stroke_count, 1);
+        let img = export.notes[0].image_file.clone().unwrap();
+        assert!(store.review_dir(&id).join(&img).exists());
+        // Notes ink never shows up as a page annotation.
+        assert!(export.items.iter().all(|i| i.page == 0));
+
+        let md = fs::read_to_string(store.review_dir(&id).join("review.md")).unwrap();
+        assert!(md.contains("## Side Notes"), "{md}");
+        assert!(md.contains("==So=="), "{md}");
+        assert!(
+            md.contains("**You replied:** what if it does not fit?"),
+            "{md}"
+        );
+        assert!(md.contains("Partition again, recursively."), "{md}");
+        assert!(md.contains("cost of a hash join?"), "{md}");
+        assert!(md.contains("Thread Replies:** 1"), "{md}");
+
+        let learn = crate::learnings::mechanical_sections(&export);
+        assert!(learn.contains("Highlighted in AI answers"), "{learn}");
+        assert!(learn.contains("notes sheet 1"), "{learn}");
+        let lp = crate::learnings::build_prompt(&export, None);
+        assert!(
+            lp.contains("Reader replied: what if it does not fit?"),
+            "{lp}"
+        );
+        assert!(lp.contains("Notes sheet 1"), "{lp}");
+
+        let _ = fs::remove_dir_all(tmp);
+    }
+
     #[test]
     fn concurrent_autosave_and_reply_never_lose_writes() {
         let tmp = std::env::temp_dir().join(format!("kainote_store_conc_{}", Uuid::new_v4()));
@@ -1515,6 +1919,7 @@ mod tests {
                         all_page_strokes: initial_strokes.clone(),
                         existing_replies: Vec::new(),
                         device: None,
+                        notes: None,
                     },
                 )
                 .unwrap();

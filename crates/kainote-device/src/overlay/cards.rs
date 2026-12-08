@@ -259,6 +259,8 @@ mod tests {
             reply_text: "x".into(),
             provider: "T".into(),
             created_at: String::new(),
+            thread: Vec::new(),
+            highlights: Vec::new(),
         };
         let replies = vec![mk(400), mk(900)];
         let grown = grow_to_cards(Rect::new(500, 450, 20, 20), &replies);

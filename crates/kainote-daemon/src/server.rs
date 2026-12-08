@@ -15,7 +15,7 @@ use kainote_protocol::auth::{
 use kainote_protocol::{
     AgentReplyRequest, AppInkRequest, ArchiveDocRequest, AskInlineRequest, AutosaveRequest,
     DocSearchRequest, HealthResponse, OverlayAskRequest, PushDocRequest, ReadingPositionRequest,
-    ReviewSubmission, SketchAskRequest, Stroke,
+    ReplyHighlightsRequest, ReviewSubmission, SketchAskRequest, Stroke, ThreadReplyRequest,
 };
 
 use crate::config::AppConfig;
@@ -443,6 +443,7 @@ fn validate_route_ids(segments: &[&str]) -> bool {
         return false;
     }
     match segments {
+        ["docs", id, "replies", rid, ..] => is_safe_id(id) && is_safe_id(rid),
         ["docs", id, ..] => is_safe_id(id),
         ["apps"] => true,
         ["apps", id, ..] => is_safe_id(id),
@@ -670,6 +671,63 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                 &serde_json::json!({ "error": e.to_string() }),
             ),
         },
+        ("POST", ["docs", id, "replies", rid, "thread"]) => {
+            let body: ThreadReplyRequest = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        &serde_json::json!({ "error": format!("invalid thread json: {e}") }),
+                    );
+                }
+            };
+            let _interactive_wait = state.reader.begin_interactive_wait();
+            let Some(_permit) = state.heavy_sem.try_acquire(state.heavy_wait_timeout) else {
+                return write_json(
+                    &mut stream,
+                    429,
+                    &serde_json::json!({ "error": "too many concurrent requests" }),
+                );
+            };
+            let fresh_cfg = AppConfig::load_or_create(store.root()).unwrap_or_else(|_| cfg.clone());
+            match store.reply_in_thread(id, rid, &fresh_cfg, body) {
+                Ok(reply) => {
+                    if let Some(t) = reply.thread.last() {
+                        println!(
+                            "[thread] id={id} reply={rid} [{}] -> {}",
+                            t.provider, t.reply_text
+                        );
+                    }
+                    write_json(&mut stream, 200, &reply)
+                }
+                Err(e) => write_json(
+                    &mut stream,
+                    400,
+                    &serde_json::json!({ "error": format!("{e:#}") }),
+                ),
+            }
+        }
+        ("POST", ["docs", id, "replies", rid, "highlights"]) => {
+            let body: ReplyHighlightsRequest = match serde_json::from_slice(&req.body) {
+                Ok(b) => b,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        &serde_json::json!({ "error": format!("invalid highlights json: {e}") }),
+                    );
+                }
+            };
+            match store.set_reply_highlights(id, rid, &body.highlights) {
+                Ok(reply) => write_json(&mut stream, 200, &reply),
+                Err(e) => write_json(
+                    &mut stream,
+                    404,
+                    &serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
         ("GET", ["questions", "pending"]) => match store.list_pending_questions() {
             Ok(qs) => write_json(&mut stream, 200, &qs),
             Err(e) => write_json(
@@ -767,12 +825,14 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
             match store.ask_inline_opt(id, &fresh_cfg, ask_req, req.wait_cli) {
                 Ok(resp) => {
                     if let Some(ref r) = resp.reply {
+                        let place = if r.is_notes() {
+                            format!("notes{}", kainote_protocol::notes_sheet(r.page) + 1)
+                        } else {
+                            format!("p{}", r.page + 1)
+                        };
                         println!(
-                            "[ask] id={} p{} [{}] -> {}",
-                            id,
-                            r.page + 1,
-                            r.provider,
-                            r.reply_text
+                            "[ask] id={} {place} [{}] -> {}",
+                            id, r.provider, r.reply_text
                         );
                     } else if let Some(ref qid) = resp.pending_question_id {
                         println!("[ask] id={} queued pending question qid={}", id, qid);
@@ -964,7 +1024,7 @@ pub(crate) fn handle_stream<R: BufRead, W: Write>(
                     let is_notes = store
                         .load_manifest(id)
                         .is_ok_and(|m| m.summary.category == kainote_protocol::DocCategory::Notes);
-                    if !export.items.is_empty() && !is_notes {
+                    if (!export.items.is_empty() || !export.notes.is_empty()) && !is_notes {
                         spawn_learnings(state, export.clone());
                     }
                     write_json(&mut stream, 200, &export)
@@ -1303,6 +1363,7 @@ mod tests {
             all_page_strokes: Vec::new(),
             existing_replies: Vec::new(),
             device: None,
+            notes: None,
         })
         .unwrap();
 

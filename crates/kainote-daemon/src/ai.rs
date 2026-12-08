@@ -5,8 +5,8 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use kainote_hal::{FontStyle, TextRenderer};
 use kainote_protocol::{
-    AskInlineRequest, BlockAnchor, BlockKind, DeviceId, DocManifest, InlineReply, PendingQuestion,
-    Rect, Stroke, ToolKind, MARGIN_DIVIDER_X,
+    AskInlineRequest, BlockAnchor, BlockKind, DeviceId, DocManifest, InlineReply, NotesAskContext,
+    PendingQuestion, Rect, Stroke, ToolKind, MARGIN_DIVIDER_X,
 };
 use uuid::Uuid;
 
@@ -52,6 +52,12 @@ pub fn prepare_inline_ask(
     doc_dir: &Path,
     req: &AskInlineRequest,
 ) -> Result<PreparedInlineAsk> {
+    if let Some(notes) = req
+        .notes
+        .filter(|_| kainote_protocol::is_notes_page(req.page))
+    {
+        return prepare_notes_ask(cfg, data_dir, manifest, req, notes);
+    }
     let page_meta = manifest
         .pages
         .get(req.page)
@@ -146,6 +152,234 @@ pub fn prepare_inline_ask(
         prompt,
         context,
     })
+}
+
+/// A question written on a side-notes sheet: the sheet has no page image behind it, so the
+/// AI sees the handwriting on white, and the text of the page being read as context.
+fn prepare_notes_ask(
+    cfg: &AppConfig,
+    data_dir: &Path,
+    manifest: &DocManifest,
+    req: &AskInlineRequest,
+    notes: NotesAskContext,
+) -> Result<PreparedInlineAsk> {
+    let active_strokes: Vec<&Stroke> = req
+        .new_strokes
+        .iter()
+        .filter(|s| s.tool != ToolKind::Eraser && !s.points.is_empty())
+        .collect();
+    if active_strokes.is_empty() {
+        bail!("no ink strokes supplied for the notes question");
+    }
+    let sw = notes.sheet_w.clamp(64, 4096);
+    let sh = notes.sheet_h.clamp(64, 4096);
+    let mut new_bounds = Rect::new(0, 0, 0, 0);
+    for s in &active_strokes {
+        if let Some(b) = s.bounds_for(sw, sh) {
+            new_bounds = new_bounds.union(&b);
+        }
+    }
+    let all_refs: Vec<&Stroke> = req
+        .all_page_strokes
+        .iter()
+        .filter(|s| s.tool != ToolKind::Eraser && !s.points.is_empty())
+        .collect();
+    // Earlier notes above the question are context too; keep the crop to the inked area.
+    let mut ink_bounds = new_bounds;
+    for s in &all_refs {
+        if let Some(b) = s.bounds_for(sw, sh) {
+            ink_bounds = ink_bounds.union(&b);
+        }
+    }
+    let crop_rect = ink_bounds.expand(36, sw, sh);
+    let white = vec![255u8; (sw * sh) as usize];
+    let strokes_for_image = if all_refs.is_empty() {
+        active_strokes.clone()
+    } else {
+        all_refs
+    };
+    let crop_png_bytes =
+        render_annotated_crop_png_for_ai(sw, sh, &white, crop_rect, &strokes_for_image, &[])?;
+
+    let sheet = kainote_protocol::notes_sheet(req.page);
+    let page_text = page_text_excerpt(manifest, notes.reading_page, 1800);
+    let qid = Uuid::new_v4().to_string()[..8].to_string();
+    let crop_path = data_dir
+        .join("questions/pending")
+        .join(format!("{qid}.png"));
+    let prompt = build_notes_prompt(
+        manifest,
+        notes.reading_page,
+        &page_text,
+        &req.existing_replies,
+        cfg.reply_max_words,
+    );
+    let question = PendingQuestion {
+        id: qid,
+        doc_id: manifest.summary.id.clone(),
+        doc_title: manifest.summary.title.clone(),
+        page: req.page,
+        anchor_id: None,
+        anchor_text: Some(format!(
+            "Side notes, sheet {}, written while reading page {}",
+            sheet + 1,
+            notes.reading_page + 1
+        )),
+        source_file: manifest.summary.source_path.clone(),
+        source_url: manifest.summary.source_url.clone(),
+        stroke_ids: active_strokes.iter().map(|s| s.id.clone()).collect(),
+        stroke_bounds: new_bounds,
+        crop_image_path: crop_path.display().to_string(),
+        prior_replies: req.existing_replies.clone(),
+        created_at: Utc::now().to_rfc3339(),
+        device: req.device,
+    };
+    let pending_rect = compute_pending_pill_rect_in(new_bounds, &req.existing_replies, sw, sh);
+    Ok(PreparedInlineAsk {
+        question,
+        pending_rect,
+        crop_png_bytes,
+        prompt,
+        context: String::new(),
+    })
+}
+
+/// The text of one page of the document, block by block, cut to `max_chars`.
+pub fn page_text_excerpt(manifest: &DocManifest, page: usize, max_chars: usize) -> String {
+    let Some(meta) = manifest.pages.get(page) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for b in &meta.blocks {
+        let t = b.text_excerpt.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(t);
+        if out.chars().count() >= max_chars {
+            out = out.chars().take(max_chars).collect();
+            out.push_str("...");
+            break;
+        }
+    }
+    out
+}
+
+fn build_notes_prompt(
+    manifest: &DocManifest,
+    reading_page: usize,
+    page_text: &str,
+    existing_replies: &[InlineReply],
+    max_words: usize,
+) -> String {
+    let mut p = format!(
+        "You are a research assistant on the user's e-ink tablet. While reading a document they \
+keep handwritten side notes on a separate sheet, and they are asking you about them.\n\
+Document title: \"{}\"\n",
+        manifest.summary.title
+    );
+    if !page_text.is_empty() {
+        p.push_str(&format!(
+            "Text of the page they are reading (page {}):\n\"\"\"\n{page_text}\n\"\"\"\n\n",
+            reading_page + 1
+        ));
+    }
+    if !existing_replies.is_empty() {
+        p.push_str("Earlier questions and answers on this notes sheet:\n");
+        for r in existing_replies.iter().rev().take(3).rev() {
+            if let Some(q) = &r.handwriting_summary {
+                p.push_str(&format!("- Q: {q}\n"));
+            }
+            p.push_str(&format!("  A: {}\n", r.reply_text));
+        }
+        p.push('\n');
+    }
+    p.push_str(&format!(
+        "The attached image shows their notes sheet with their handwriting in RED INK (highlighter in yellow). \
+The newest writing is the question; earlier notes on the sheet are context.\n\
+Respond in EXACTLY this 2-line format:\n\
+Q: <concise transcription of their newest handwritten question or note, max 16 words>\n\
+A: <direct, clear answer, grounded in the document where it helps, max {max_words} words>\n\
+Rules:\n\
+- Plain text only (no markdown headings, bold asterisks, or code fences).\n\
+- Always include both the Q: line and the A: line."
+    ));
+    p
+}
+
+/// Builds the prompt for a follow-up the user handwrote under an AI reply.
+pub fn build_thread_prompt(
+    manifest: &DocManifest,
+    reply: &InlineReply,
+    context: &str,
+    max_words: usize,
+) -> String {
+    let mut p = format!(
+        "You are a research assistant on the user's e-ink tablet. Earlier you answered a \
+handwritten question of theirs, and now they have handwritten a reply to your answer.\n\
+Document title: \"{}\"\n",
+        manifest.summary.title
+    );
+    if !context.trim().is_empty() {
+        p.push_str(&format!(
+            "Passage the conversation is about:\n\"\"\"\n{}\n\"\"\"\n\n",
+            context.trim()
+        ));
+    }
+    p.push_str("Conversation so far:\n");
+    if let Some(q) = &reply.handwriting_summary {
+        p.push_str(&format!("USER: {q}\n"));
+    }
+    p.push_str(&format!("YOU: {}\n", reply.reply_text));
+    for t in &reply.thread {
+        p.push_str(&format!(
+            "USER: {}\n",
+            t.user_text.as_deref().unwrap_or("(handwritten reply)")
+        ));
+        p.push_str(&format!("YOU: {}\n", t.reply_text));
+    }
+    let marked = reply.highlighted_passages();
+    if !marked.is_empty() {
+        p.push_str("Parts of your answers the user highlighted:\n");
+        for (_, h) in marked.iter().take(6) {
+            p.push_str(&format!("- \"{h}\"\n"));
+        }
+    }
+    p.push_str(&format!(
+        "\nThe first attached image is the user's new handwritten reply, in RED INK. \
+A second image, when present, shows the place in the document where the conversation started.\n\
+Read their reply and respond in EXACTLY this 2-line format:\n\
+Q: <concise transcription of their handwritten reply, max 20 words>\n\
+A: <your answer to it, continuing the conversation, max {max_words} words>\n\
+Rules:\n\
+- Plain text only (no markdown headings, bold asterisks, or code fences).\n\
+- Always include both the Q: line and the A: line."
+    ));
+    p
+}
+
+/// Renders handwriting from a reply box on white, for the AI to read.
+pub fn render_reply_box_png(strokes: &[Stroke], box_w: u32, box_h: u32) -> Result<Vec<u8>> {
+    let w = box_w.clamp(64, 4096);
+    let h = box_h.clamp(64, 4096);
+    let ink: Vec<&Stroke> = strokes
+        .iter()
+        .filter(|s| s.tool != ToolKind::Eraser && !s.points.is_empty())
+        .collect();
+    if ink.is_empty() {
+        bail!("the reply box is empty");
+    }
+    let mut bounds = Rect::new(0, 0, 0, 0);
+    for s in &ink {
+        if let Some(b) = s.bounds_for(w, h) {
+            bounds = bounds.union(&b);
+        }
+    }
+    let white = vec![255u8; (w * h) as usize];
+    render_annotated_crop_png_for_ai(w, h, &white, bounds.expand(28, w, h), &ink, &[])
 }
 
 /// Parses structured `Q: ...` / `A: ...` output from an AI reply into `(handwriting_summary, answer)`.
@@ -396,6 +630,7 @@ mod tests {
                     all_page_strokes: vec![stroke1.clone()],
                     existing_replies: vec![],
                     device: None,
+                    notes: None,
                 },
             )
             .unwrap();
@@ -463,6 +698,7 @@ mod tests {
                     all_page_strokes: vec![stroke1, stroke2],
                     existing_replies: vec![reply1.clone()],
                     device: None,
+                    notes: None,
                 },
             )
             .unwrap();
@@ -545,6 +781,7 @@ mod tests {
                             all_page_strokes: vec![stroke_ok],
                             existing_replies: vec![],
                             device: None,
+                            notes: None,
                         },
                         true,
                     )
@@ -595,6 +832,7 @@ mod tests {
                         all_page_strokes: vec![stroke_err],
                         existing_replies: vec![rep.clone()],
                         device: None,
+                        notes: None,
                     },
                     true,
                 )
@@ -676,6 +914,7 @@ mod tests {
                 all_page_strokes: vec![stroke],
                 existing_replies: vec![],
                 device: None,
+                notes: None,
             },
             true,
         );
@@ -744,6 +983,7 @@ mod tests {
                     all_page_strokes: vec![stroke],
                     existing_replies: vec![],
                     device: Some(DeviceId::KindlePw3),
+                    notes: None,
                 },
             )
             .unwrap();

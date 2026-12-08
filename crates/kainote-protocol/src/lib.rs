@@ -514,6 +514,160 @@ pub struct InlineReply {
     /// Provider badge (e.g. "CLAUDE", "GEMINI", "GROK", "LOCAL").
     pub provider: String,
     pub created_at: String,
+    /// Follow-up exchanges: the user's handwritten replies and the AI's answers, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thread: Vec<ThreadTurn>,
+    /// Words of the AI's answers the user highlighted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlights: Vec<ReplyHighlight>,
+}
+
+impl InlineReply {
+    /// The AI text of one answer in this reply: `None` is the first answer, `Some(i)` is
+    /// `thread[i]`.
+    pub fn answer_text(&self, turn: Option<usize>) -> Option<&str> {
+        match turn {
+            None => Some(&self.reply_text),
+            Some(i) => self.thread.get(i).map(|t| t.reply_text.as_str()),
+        }
+    }
+
+    /// True when the reply sits on a side-notes sheet rather than a page of the document.
+    pub fn is_notes(&self) -> bool {
+        is_notes_page(self.page)
+    }
+
+    /// The highlighted passages of each answer, in order, as text (adjacent words joined).
+    /// Each item is `(turn, passage)`.
+    pub fn highlighted_passages(&self) -> Vec<(Option<usize>, String)> {
+        let mut out = Vec::new();
+        let turns = std::iter::once(None).chain((0..self.thread.len()).map(Some));
+        for turn in turns {
+            let Some(text) = self.answer_text(turn) else {
+                continue;
+            };
+            let words: Vec<&str> = text.split_whitespace().collect();
+            let mut marked = vec![false; words.len()];
+            for h in self.highlights.iter().filter(|h| h.turn == turn) {
+                for m in marked
+                    .iter_mut()
+                    .take(h.end_word.min(words.len()))
+                    .skip(h.start_word)
+                {
+                    *m = true;
+                }
+            }
+            let mut i = 0;
+            while i < words.len() {
+                if !marked[i] {
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i < words.len() && marked[i] {
+                    i += 1;
+                }
+                out.push((turn, words[start..i].join(" ")));
+            }
+        }
+        out
+    }
+}
+
+/// One follow-up under an AI reply: what the user wrote back, and the AI's answer to it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadTurn {
+    pub id: String,
+    /// The user's handwriting, in the coordinates of the reply box it was written in.
+    #[serde(default)]
+    pub strokes: Vec<Stroke>,
+    #[serde(default)]
+    pub box_w: u32,
+    #[serde(default)]
+    pub box_h: u32,
+    /// The AI's reading of the user's handwriting.
+    #[serde(default)]
+    pub user_text: Option<String>,
+    pub reply_text: String,
+    pub provider: String,
+    pub created_at: String,
+}
+
+/// A run of highlighted words `[start_word, end_word)` in one answer of a reply. Words are the
+/// answer text split on whitespace. `turn` is `None` for the first answer, `Some(i)` for
+/// `thread[i]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyHighlight {
+    #[serde(default)]
+    pub turn: Option<usize>,
+    pub start_word: usize,
+    pub end_word: usize,
+}
+
+/// Normalises highlight runs: drops empty ones, merges overlapping or touching runs of the
+/// same answer, and sorts them.
+pub fn normalize_highlights(hs: &[ReplyHighlight]) -> Vec<ReplyHighlight> {
+    let mut v: Vec<ReplyHighlight> = hs
+        .iter()
+        .copied()
+        .filter(|h| h.end_word > h.start_word)
+        .collect();
+    v.sort_by_key(|h| (h.turn.map_or(0, |t| t + 1), h.start_word, h.end_word));
+    let mut out: Vec<ReplyHighlight> = Vec::with_capacity(v.len());
+    for h in v {
+        match out.last_mut() {
+            Some(last) if last.turn == h.turn && h.start_word <= last.end_word => {
+                last.end_word = last.end_word.max(h.end_word);
+            }
+            _ => out.push(h),
+        }
+    }
+    out
+}
+
+/// Side notes live on sheets numbered from this page index up, so they travel with the
+/// document's ink (autosave, journal, undo) without ever matching a real page.
+pub const NOTES_PAGE_BASE: usize = 1 << 20;
+
+pub const fn is_notes_page(page: usize) -> bool {
+    page >= NOTES_PAGE_BASE
+}
+
+/// Page index of notes sheet `sheet` (0-based).
+pub const fn notes_page(sheet: usize) -> usize {
+    NOTES_PAGE_BASE + sheet
+}
+
+/// Notes sheet number (0-based) of a notes page index.
+pub const fn notes_sheet(page: usize) -> usize {
+    page.saturating_sub(NOTES_PAGE_BASE)
+}
+
+/// Extra context when the question was written on a notes sheet instead of on a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotesAskContext {
+    /// The page the user was reading when they asked (0-based).
+    pub reading_page: usize,
+    /// Size of the notes sheet the strokes are drawn on.
+    pub sheet_w: u32,
+    pub sheet_h: u32,
+}
+
+/// `POST /docs/{id}/replies/{reply_id}/thread`: the user wrote a reply to an AI answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadReplyRequest {
+    /// Handwriting in reply-box coordinates.
+    pub strokes: Vec<Stroke>,
+    pub box_w: u32,
+    pub box_h: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceId>,
+}
+
+/// `POST /docs/{id}/replies/{reply_id}/highlights`: replaces the reply's highlights.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReplyHighlightsRequest {
+    pub highlights: Vec<ReplyHighlight>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -529,6 +683,9 @@ pub struct AskInlineRequest {
     /// Target device profile that captured these coordinates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<DeviceId>,
+    /// Set when `page` is a notes sheet (see `NOTES_PAGE_BASE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<NotesAskContext>,
 }
 
 /// Ask AI about a page of a book in the stock Kindle reader (Kindle overlay). The Kindle sends
@@ -637,6 +794,30 @@ pub struct ReviewExport {
     pub submitted_at: String,
     pub review_markdown_path: String,
     pub items: Vec<AnnotatedItem>,
+    /// Side-notes sheets with ink or AI answers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<NotesSheetExport>,
+}
+
+/// One side-notes sheet in an export: an image of the handwriting and the AI answers to it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotesSheetExport {
+    /// 0-based sheet number.
+    pub sheet: usize,
+    pub stroke_count: usize,
+    /// Image of the sheet, relative to the review directory (`None` when it has no ink).
+    pub image_file: Option<String>,
+    pub replies: Vec<InlineReply>,
+}
+
+impl ReviewExport {
+    /// Every AI reply in the export, page replies first, then notes replies.
+    pub fn all_replies(&self) -> impl Iterator<Item = &InlineReply> {
+        self.items
+            .iter()
+            .flat_map(|i| i.replies.iter())
+            .chain(self.notes.iter().flat_map(|n| n.replies.iter()))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

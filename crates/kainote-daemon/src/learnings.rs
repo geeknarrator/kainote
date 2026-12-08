@@ -87,11 +87,51 @@ pub fn build_prompt(export: &ReviewExport, source_url: Option<&str>) -> String {
                 let _ = writeln!(p, "  Reader asked: {}", q.trim());
             }
             let _ = writeln!(p, "  AI answered: {}", r.reply_text.trim());
+            write_thread_lines(&mut p, r);
         }
         p.push('\n');
     }
+    if !export.notes.is_empty() {
+        let _ = writeln!(
+            p,
+            "Side notes the reader handwrote on separate sheets while reading (images after the region images, in sheet order):\n"
+        );
+        for sheet in &export.notes {
+            let _ = writeln!(p, "Notes sheet {}:", sheet.sheet + 1);
+            for r in &sheet.replies {
+                if let Some(q) = r
+                    .handwriting_summary
+                    .as_deref()
+                    .filter(|q| !q.trim().is_empty())
+                {
+                    let _ = writeln!(p, "  Reader asked: {}", q.trim());
+                }
+                let _ = writeln!(p, "  AI answered: {}", r.reply_text.trim());
+                write_thread_lines(&mut p, r);
+            }
+            p.push('\n');
+        }
+    }
     p.push_str(INSTRUCTIONS);
     p
+}
+
+/// Follow-up replies and highlighted answer passages of one AI reply, for the prompt.
+fn write_thread_lines(p: &mut String, r: &kainote_protocol::InlineReply) {
+    for t in &r.thread {
+        let _ = writeln!(
+            p,
+            "  Reader replied: {}",
+            t.user_text
+                .as_deref()
+                .unwrap_or("(handwritten reply)")
+                .trim()
+        );
+        let _ = writeln!(p, "  AI answered: {}", t.reply_text.trim());
+    }
+    for (_, h) in r.highlighted_passages() {
+        let _ = writeln!(p, "  Reader highlighted in the answer: \"{h}\"");
+    }
 }
 
 /// Highlights and Q&A sections written by the daemon from the export itself.
@@ -119,7 +159,19 @@ pub fn mechanical_sections(export: &ReviewExport) -> String {
         md.push_str("None.\n\n");
     }
 
-    let replies: Vec<_> = export.items.iter().flat_map(|i| &i.replies).collect();
+    let answer_marks: Vec<String> = export
+        .all_replies()
+        .flat_map(|r| r.highlighted_passages())
+        .map(|(_, h)| h)
+        .collect();
+    if !answer_marks.is_empty() {
+        md.push_str("## Highlighted in AI answers\n\n");
+        for h in answer_marks {
+            let _ = writeln!(md, "> {h}\n");
+        }
+    }
+
+    let replies: Vec<_> = export.all_replies().collect();
     if !replies.is_empty() {
         md.push_str("## Questions I asked the AI\n\n");
         for r in replies {
@@ -129,12 +181,32 @@ pub fn mechanical_sections(export: &ReviewExport) -> String {
                 .map(str::trim)
                 .filter(|q| !q.is_empty())
                 .unwrap_or("(handwritten question)");
+            let place = if r.is_notes() {
+                format!(
+                    " _(notes sheet {})_",
+                    kainote_protocol::notes_sheet(r.page) + 1
+                )
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 md,
-                "- **Q:** {q}\n  **A ({}):** {}",
+                "- **Q:** {q}{place}\n  **A ({}):** {}",
                 r.provider,
                 r.reply_text.trim()
             );
+            for t in &r.thread {
+                let _ = writeln!(
+                    md,
+                    "  - **Me:** {}\n    **{}:** {}",
+                    t.user_text
+                        .as_deref()
+                        .unwrap_or("(handwritten reply)")
+                        .trim(),
+                    t.provider,
+                    t.reply_text.trim()
+                );
+            }
         }
         md.push('\n');
     }
@@ -143,7 +215,7 @@ pub fn mechanical_sections(export: &ReviewExport) -> String {
 
 /// Calls the learnings bot and returns the full `learnings.md` text.
 pub fn generate(store: &Store, cfg: &AppConfig, export: &ReviewExport) -> Result<String> {
-    if export.items.is_empty() {
+    if export.items.is_empty() && export.notes.is_empty() {
         bail!("no annotations to summarize");
     }
     let bot_name =
@@ -157,6 +229,17 @@ pub fn generate(store: &Store, cfg: &AppConfig, export: &ReviewExport) -> Result
     for item in export.items.iter().take(MAX_CROP_IMAGES) {
         let path = review_dir.join(&item.crop_image_file);
         images.push(fs::read(&path).with_context(|| format!("failed reading {}", path.display()))?);
+    }
+    for sheet in &export.notes {
+        if images.len() >= MAX_CROP_IMAGES {
+            break;
+        }
+        if let Some(rel) = &sheet.image_file {
+            let path = review_dir.join(rel);
+            images.push(
+                fs::read(&path).with_context(|| format!("failed reading {}", path.display()))?,
+            );
+        }
     }
 
     let prompt = build_prompt(export, source_url);
@@ -273,8 +356,11 @@ mod tests {
                     reply_text: "When the model replies without a tool call.".into(),
                     provider: "CLAUDE".into(),
                     created_at: String::new(),
+                    thread: Vec::new(),
+                    highlights: Vec::new(),
                 }],
             }],
+            notes: Vec::new(),
         }
     }
 
