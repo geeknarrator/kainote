@@ -502,7 +502,13 @@ pub fn decode_entities(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after[..after.len().min(14)].find(';') {
+        // Entities are short, so only look a few bytes ahead for the `;`, stopping on a
+        // character boundary: the text after a bare `&` can be any UTF-8 (curly quotes...).
+        let mut window = after.len().min(14);
+        while !after.is_char_boundary(window) {
+            window -= 1;
+        }
+        if let Some(semi) = after[..window].find(';') {
             if let Some(dec) = decode_single_entity(&after[..semi]) {
                 out.push_str(&dec);
                 rest = &after[semi + 1..];
@@ -1781,6 +1787,28 @@ mod tests {
 
     const ARTICLE_FIXTURE: &str =
         include_str!("../../tests/fixtures/reader/article_with_boilerplate.html");
+
+    #[test]
+    fn decode_entities_survives_multibyte_text_after_an_ampersand() {
+        // The text that crashed the reader: the 14-byte look-ahead after `&` ended inside a
+        // curly quote.
+        let s = "lt;TYPED&gt;” markers in user_speech (”change it to &lt;TYPED&gt;”, ”switch";
+        assert_eq!(
+            decode_entities(s),
+            "lt;TYPED>” markers in user_speech (”change it to <TYPED>”, ”switch"
+        );
+        // A bare `&` followed by multi-byte characters at every offset up to the window.
+        for pad in 0..16 {
+            let s = format!("A &{}”“é ok &amp; done", "x".repeat(pad));
+            let out = decode_entities(&s);
+            assert!(out.ends_with("ok & done"), "{pad}: {out}");
+            assert!(out.contains("”“é"));
+        }
+        assert_eq!(
+            decode_entities("café &ldquo;hi&#8221; &#x201D;"),
+            "café \"hi” ”"
+        );
+    }
 
     #[test]
     fn canonicalizes_urls_strips_tracking_and_prefers_canonical_hint() {
